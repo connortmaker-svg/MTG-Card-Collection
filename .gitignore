@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Build & packaging outputs
+dist/
+release/
+
+# Local user vault, personal collection & API caches (NEVER commit)
+data/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Generated local binaries, shortcuts & OCR language downloads
+*.lnk
+*.traineddata
+
+# Logs & OS clutter
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor directories
+.vscode/
+.idea/

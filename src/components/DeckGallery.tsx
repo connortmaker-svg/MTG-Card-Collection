@@ -1,0 +1,499 @@
+import React, { useMemo, useState } from 'react';
+import { Swords, Plus, Link2, Trash2, Crown, X, FlaskConical, GitBranch } from 'lucide-react';
+import type { ArchidektCardMeta, CollectionEntry, CommanderDeck, DeckKind } from '../types';
+import { ColorIdentityPips } from './ManaCost';
+import { computeDeckStats, formatUsd, getDeckKind } from '../utils/mtg';
+
+interface DeckGalleryProps {
+  decks: CommanderDeck[];
+  collection: Record<string, CollectionEntry>;
+  cardMeta: Record<string, ArchidektCardMeta>;
+  galleryTab: DeckKind;
+  onChangeGalleryTab: (tab: DeckKind) => void;
+  onSelectDeck: (deckId: string) => void;
+  onCreateDeck: (name: string, kind: DeckKind) => Promise<void>;
+  onCreateWhatIfDeck: (sourceDeck: CommanderDeck) => Promise<void>;
+  onDeleteDeck: (deckId: string) => Promise<void>;
+  onOpenArchidektImport: () => void;
+}
+
+const MINI_BAR_SEGMENTS = [
+  { k: 'Creatures', c: '#2f6e3a' },
+  { k: 'Instants', c: '#2b5276' },
+  { k: 'Sorceries', c: '#b54a24' },
+  { k: 'Artifacts', c: '#6b7280' },
+  { k: 'Enchantments', c: '#7c3f8a' },
+  { k: 'Planeswalkers', c: '#b8861d' },
+  { k: 'Lands', c: '#7a5428' },
+] as const;
+
+export const DeckGallery: React.FC<DeckGalleryProps> = ({
+  decks,
+  collection,
+  cardMeta,
+  galleryTab,
+  onChangeGalleryTab,
+  onSelectDeck,
+  onCreateDeck,
+  onCreateWhatIfDeck,
+  onDeleteDeck,
+  onOpenArchidektImport,
+}) => {
+  const [newDeckModal, setNewDeckModal] = useState(false);
+  const [newDeckName, setNewDeckName] = useState('');
+  const [newDeckKind, setNewDeckKind] = useState<DeckKind>('collection');
+
+  const collectionDecks = useMemo(
+    () => decks.filter((d) => getDeckKind(d) === 'collection'),
+    [decks]
+  );
+  const sandboxDecks = useMemo(
+    () => decks.filter((d) => getDeckKind(d) === 'sandbox'),
+    [decks]
+  );
+  const displayedDecks = galleryTab === 'collection' ? collectionDecks : sandboxDecks;
+
+  // Memoize stats per deck so modal typing / tab switching never recomputes all decks
+  const statsByDeckId = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof computeDeckStats>>();
+    for (const d of decks) {
+      map.set(d.id, computeDeckStats(d, collection, cardMeta));
+    }
+    return map;
+  }, [decks, collection, cardMeta]);
+
+  const handleCreateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newDeckName.trim()) return;
+    await onCreateDeck(newDeckName.trim(), newDeckKind);
+    setNewDeckName('');
+    setNewDeckModal(false);
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="font-arena text-2xl font-black text-[#f3dc8f] flex items-center gap-2.5 tracking-wider drop-shadow-[0_1px_0_#000]">
+            {galleryTab === 'collection' ? (
+              <Swords className="w-6 h-6 text-[#c9a24a]" />
+            ) : (
+              <FlaskConical className="w-6 h-6 text-[#9cc7ea]" />
+            )}
+            {galleryTab === 'collection' ? 'PHYSICAL DECKS' : 'WHAT-IF DECKS'}
+          </h1>
+          <p className="text-sm text-[#e0cba0] mt-1">
+            {galleryTab === 'collection'
+              ? 'Your real paper Commander decks built strictly from cards and land printings you own.'
+              : 'Commander Playground for What-If copies of your physical decks and testing any Commander-legal card.'}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          <button
+            onClick={onOpenArchidektImport}
+            className="arena-btn-cyan px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+          >
+            <Link2 className="w-4 h-4" />
+            IMPORT COMMANDER DECK
+          </button>
+          <button
+            onClick={() => {
+              setNewDeckKind(galleryTab);
+              setNewDeckModal(true);
+            }}
+            className="arena-btn-primary px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            {galleryTab === 'collection' ? 'NEW PHYSICAL DECK' : 'NEW WHAT-IF DECK'}
+          </button>
+        </div>
+      </div>
+
+      {/* Category Switcher: PHYSICAL DECKS vs PLAYGROUND DECKS */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <button
+          onClick={() => onChangeGalleryTab('collection')}
+          className={`p-4 text-left transition-all flex items-center justify-between gap-3 cursor-pointer ${
+            galleryTab === 'collection'
+              ? 'arena-panel-gold ring-2 ring-[#f3dc8f]'
+              : 'arena-panel opacity-80 hover:opacity-100'
+          }`}
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-[3px] bg-[#c9a24a]/30 border border-[#6e5018] flex items-center justify-center shrink-0">
+              <Swords className="w-5 h-5 text-[#4a2c0c]" />
+            </div>
+            <div>
+              <div className="font-arena text-sm font-bold tracking-wider text-[#2a1606]">
+                PHYSICAL COMMANDER DECKS
+              </div>
+              <div className="text-xs text-[#5a4325]">
+                Built exclusively from cards &amp; land printings you own
+              </div>
+            </div>
+          </div>
+          <span className="plaque-gilt px-2.5 py-1 text-sm font-mono-num font-bold">
+            {collectionDecks.length}
+          </span>
+        </button>
+
+        <button
+          onClick={() => onChangeGalleryTab('sandbox')}
+          className={`p-4 text-left transition-all flex items-center justify-between gap-3 cursor-pointer ${
+            galleryTab === 'sandbox'
+              ? 'arena-panel-gold ring-2 ring-[#9cc7ea]'
+              : 'arena-panel opacity-80 hover:opacity-100'
+          }`}
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-[3px] bg-[#2b5276] border border-[#1d3c5c] flex items-center justify-center shrink-0">
+              <FlaskConical className="w-5 h-5 text-[#e8f4ff]" />
+            </div>
+            <div>
+              <div className="font-arena text-sm font-bold tracking-wider text-[#1d3c5c]">
+                WHAT-IF DECKS (THEORYCRAFT)
+              </div>
+              <div className="text-xs text-[#5a4325]">
+                What-If copies of physical decks &amp; theorycrafting with any Commander card
+              </div>
+            </div>
+          </div>
+          <span className="px-2.5 py-1 rounded-[2px] bg-[#2b5276] border border-[#1d3c5c] text-sm font-mono-num font-bold text-[#f3f7fc]">
+            {sandboxDecks.length}
+          </span>
+        </button>
+      </div>
+
+      {/* Deck Boxes Grid */}
+      {displayedDecks.length === 0 ? (
+        <div className="arena-panel py-16 px-6 text-center space-y-4">
+          <div className="w-16 h-16 mx-auto rounded-full bg-[#e6d5ad] border border-[#8a682a] flex items-center justify-center">
+            {galleryTab === 'collection' ? (
+              <Swords className="w-8 h-8 text-[#7a5428]" />
+            ) : (
+              <FlaskConical className="w-8 h-8 text-[#2b5276]" />
+            )}
+          </div>
+          <div className="space-y-1">
+            <h2 className="font-arena text-xl font-bold text-[#2a1606]">
+              {galleryTab === 'collection' ? 'No Physical Decks Yet' : 'No What-If Decks Yet'}
+            </h2>
+            <p className="text-[15px] text-[#5a4325] max-w-lg mx-auto">
+              {galleryTab === 'collection'
+                ? 'Create a physical Commander deck using only cards & land printings from your Collection, or import a deck.'
+                : 'Open any Physical Deck and click "Create What-If Copy" to test upgrades freely, or create a brand-new What-If Deck.'}
+            </p>
+          </div>
+          <div className="flex flex-wrap justify-center gap-3 pt-2">
+            <button
+              onClick={() => {
+                setNewDeckKind(galleryTab);
+                setNewDeckModal(true);
+              }}
+              className="arena-btn-primary px-5 py-2.5 text-xs flex items-center gap-2 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              {galleryTab === 'collection' ? 'CREATE PHYSICAL DECK' : 'CREATE WHAT-IF DECK'}
+            </button>
+            <button
+              onClick={onOpenArchidektImport}
+              className="arena-btn-secondary px-5 py-2.5 text-xs flex items-center gap-2 cursor-pointer"
+            >
+              <Link2 className="w-4 h-4" />
+              IMPORT COMMANDER DECK
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
+          {displayedDecks.map((deck) => {
+            const st = statsByDeckId.get(deck.id)!;
+            const kind = getDeckKind(deck);
+            const commanders = deck.cards.filter((c) => c.isCommander);
+            const cover =
+              deck.coverArt ||
+              commanders[0]?.card.artCrop ||
+              deck.cards[0]?.card.artCrop ||
+              deck.cards[0]?.card.imageNormal;
+            const pct = Math.min(100, Math.round((st.totalCards / 100) * 100));
+            const ownPct = st.totalCards > 0 ? Math.round((st.ownedCardsCount / st.totalCards) * 100) : 0;
+
+            return (
+              <div
+                key={deck.id}
+                onClick={() => onSelectDeck(deck.id)}
+                className="rounded-[3px] overflow-hidden group cursor-pointer transition-transform hover:-translate-y-1 flex flex-col border-2 border-[#6e5018] hover:border-[#f3dc8f] shadow-[0_8px_22px_rgba(0,0,0,.6)] bg-[#f0e4c6]"
+              >
+                <div className="relative h-44 bg-[#1a1007] overflow-hidden">
+                  {cover ? (
+                    <img
+                      src={cover}
+                      alt={deck.name}
+                      decoding="async"
+                      className="w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-300"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-[#2b5440] to-[#0c1b13]">
+                      {kind === 'sandbox' ? (
+                        <FlaskConical className="w-12 h-12 text-[#9cc7ea]/45" />
+                      ) : (
+                        <Swords className="w-12 h-12 text-[#c9a24a]/45" />
+                      )}
+                    </div>
+                  )}
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#1a1007] via-[#1a1007]/45 to-transparent" />
+
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (window.confirm(`Delete "${deck.name}"?`)) {
+                        onDeleteDeck(deck.id);
+                      }
+                    }}
+                    title="Delete Deck"
+                    className="absolute top-2.5 right-2.5 p-1.5 rounded-[2px] bg-[#1f130a]/85 text-[#f0e4c6] hover:text-white hover:bg-[#752718] opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+
+                  <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
+                    <div className="bg-[#1f130a]/90 px-2 py-1 rounded-[2px] border border-[#6e5018]">
+                      <ColorIdentityPips colors={st.colorIdentity} size="sm" />
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded-[2px] font-arena text-[9px] font-bold uppercase tracking-wider border ${
+                        kind === 'sandbox'
+                          ? 'bg-[#2b5276] text-[#f3f7fc] border-[#9cc7ea]'
+                          : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
+                      }`}
+                    >
+                      {kind === 'sandbox'
+                        ? deck.derivedFromDeckId
+                          ? 'What-If'
+                          : 'Playground'
+                        : 'Physical'}
+                    </span>
+                  </div>
+
+                  <div className="absolute bottom-2.5 left-3.5 right-3.5">
+                    <h3 className="font-arena text-lg font-bold text-[#f3dc8f] truncate drop-shadow-[0_1px_2px_#000]">
+                      {deck.name}
+                    </h3>
+                    <div className="text-xs text-[#f0e4c6] truncate flex items-center gap-1">
+                      <Crown className="w-3 h-3 text-[#f3dc8f] shrink-0" />
+                      {commanders.length > 0
+                        ? commanders.map((c) => c.card.name).join(' & ')
+                        : 'No Commander Assigned'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="p-3.5 space-y-2.5 flex-1 flex flex-col justify-between bg-gradient-to-b from-[#f0e4c6] to-[#e0cba0] border-t border-[#6e5018]">
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs font-mono-num">
+                      <span className={st.totalCards === 100 ? 'text-[#2f6e3a] font-bold' : 'text-[#8a5a10] font-bold'}>
+                        {st.totalCards} / 100 Cards
+                      </span>
+                      <span className="text-[11px] text-[#2b5276] font-bold">
+                        Avg {st.avgCmc.toFixed(1)} MV
+                      </span>
+                      <span className="text-[#2f6e3a] font-bold">{formatUsd(st.estimatedValue)}</span>
+                    </div>
+
+                    {st.totalCards > 0 ? (
+                      <div className="space-y-1.5">
+                        <div className="h-2 rounded-full bg-[#d4be8e] border border-[#8a682a]/60 overflow-hidden flex">
+                          {MINI_BAR_SEGMENTS.map((seg) => {
+                            const count = st.typeCounts[seg.k] || 0;
+                            if (count <= 0) return null;
+                            return (
+                              <div
+                                key={seg.k}
+                                title={`${seg.k}: ${count}`}
+                                style={{ width: `${(count / st.totalCards) * 100}%`, backgroundColor: seg.c }}
+                              />
+                            );
+                          })}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-[#5a4325] font-mono-num">
+                          <span><strong className="text-[#2f6e3a]">{st.typeCounts['Creatures'] || 0}</strong> Cr</span>
+                          <span><strong className="text-[#2b5276]">{(st.typeCounts['Instants'] || 0) + (st.typeCounts['Sorceries'] || 0)}</strong> Sp</span>
+                          <span><strong className="text-[#7c3f8a]">{(st.typeCounts['Artifacts'] || 0) + (st.typeCounts['Enchantments'] || 0)}</strong> Art/Ench</span>
+                          <span><strong className="text-[#7a5428]">{st.landCount}</strong> Land</span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="h-1.5 rounded-full bg-[#d4be8e] overflow-hidden">
+                        <div className="h-full rounded-full bg-[#8a5a14]" style={{ width: `${pct}%` }} />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] pt-1.5 border-t border-[#a9874f]/60 text-[#5a4325]">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span
+                        className={`px-1.5 py-0.5 rounded-[2px] font-arena text-[9px] font-bold border ${
+                          st.legality.isLegal
+                            ? 'bg-[#dcecd8] border-[#2f6e3a] text-[#1e4d26]'
+                            : 'bg-[#f8d7d0] border-[#9e2a1e] text-[#7a1d14]'
+                        }`}
+                      >
+                        {st.legality.isLegal ? 'Legal' : 'Not Legal'}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded-[2px] font-arena text-[9px] font-bold bg-[#f6e3b0] border border-[#8a6518] text-[#5c3a08]">
+                        Bracket {st.bracket.level}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded-[2px] font-mono-num text-[10px] font-bold bg-[#fbf3dc] border border-[#a9874f] text-[#7a1d14]">
+                        Salt {st.saltScore.toFixed(2)}
+                      </span>
+                    </div>
+                    {kind === 'collection' ? (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onCreateWhatIfDeck(deck);
+                        }}
+                        title="Create a What-If Deck copy to add/cut cards freely"
+                        className="px-2 py-0.5 rounded-[2px] bg-[#2b5276] hover:bg-[#3c6f9c] text-[#f3f7fc] border border-[#1d3c5c] text-[10px] font-arena font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <GitBranch className="w-3 h-3" />
+                        What-If
+                      </button>
+                    ) : deck.derivedFromDeckName ? (
+                      <span className="text-[10px] font-semibold text-[#1d3c5c] truncate max-w-[140px]" title={`Derived from ${deck.derivedFromDeckName}`}>
+                        From: {deck.derivedFromDeckName}
+                      </span>
+                    ) : st.missingCardsCount > 0 ? (
+                      <span className="text-[#9e2a1e] font-bold">{st.missingCardsCount} missing</span>
+                    ) : st.totalCards > 0 ? (
+                      <span className="text-[#2f6e3a] font-bold">{ownPct}% Owned</span>
+                    ) : (
+                      <span className="italic">Empty</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+
+          <button
+            onClick={() => {
+              setNewDeckKind(galleryTab);
+              setNewDeckModal(true);
+            }}
+            className="rounded-[3px] border-2 border-dashed border-[#c9a24a]/60 hover:border-[#f3dc8f] bg-[#2c1a0c]/75 hover:bg-[#3b2413]/90 min-h-[260px] flex flex-col items-center justify-center gap-2.5 text-[#f0e4c6] hover:text-[#f3dc8f] transition-colors cursor-pointer"
+          >
+            <div className="w-12 h-12 rounded-full bg-[#3b2413] border border-[#c9a24a] flex items-center justify-center">
+              <Plus className="w-6 h-6 text-[#f3dc8f]" />
+            </div>
+            <span className="font-arena text-sm font-bold tracking-wider">
+              {galleryTab === 'collection' ? 'NEW PHYSICAL DECK' : 'NEW WHAT-IF DECK'}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {/* Create New Deck Modal */}
+      {newDeckModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm"
+          onClick={() => setNewDeckModal(false)}
+        >
+          <form
+            onSubmit={handleCreateSubmit}
+            onClick={(e) => e.stopPropagation()}
+            className="arena-panel-gold w-full max-w-md rounded-[3px] overflow-hidden"
+          >
+            <div className="px-5 py-3.5 wood-bar flex items-center justify-between">
+              <h3 className="font-arena text-base font-bold text-[#f3dc8f] tracking-wider">
+                CREATE NEW COMMANDER DECK
+              </h3>
+              <button
+                type="button"
+                onClick={() => setNewDeckModal(false)}
+                className="text-[#f0e4c6] hover:text-[#f3dc8f] cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4">
+              <div>
+                <label className="block text-xs font-arena font-bold uppercase tracking-wider text-[#4a2c0c] mb-1.5">
+                  Deck Category
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setNewDeckKind('collection')}
+                    className={`p-3 rounded-[3px] border text-left transition-all cursor-pointer ${
+                      newDeckKind === 'collection'
+                        ? 'bg-[#f8e7b8] border-[#6b4c14] text-[#2a1c0d] ring-1 ring-[#c9a24a]'
+                        : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325]'
+                    }`}
+                  >
+                    <div className="font-arena text-xs font-bold flex items-center gap-1.5 text-[#4a2c0c]">
+                      <Swords className="w-3.5 h-3.5 text-[#8a6518]" />
+                      PHYSICAL DECK
+                    </div>
+                    <div className="text-xs text-[#5a4325] mt-1">
+                      Only cards &amp; lands from your Collection
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewDeckKind('sandbox')}
+                    className={`p-3 rounded-[3px] border text-left transition-all cursor-pointer ${
+                      newDeckKind === 'sandbox'
+                        ? 'bg-[#dce8f5] border-[#2b5276] text-[#172b3e] ring-1 ring-[#2b5276]'
+                        : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325]'
+                    }`}
+                  >
+                    <div className="font-arena text-xs font-bold flex items-center gap-1.5 text-[#1d3c5c]">
+                      <FlaskConical className="w-3.5 h-3.5 text-[#2b5276]" />
+                      WHAT-IF DECK
+                    </div>
+                    <div className="text-xs text-[#5a4325] mt-1">
+                      Test any Commander-legal card freely
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-arena font-bold uppercase tracking-wider text-[#4a2c0c] mb-1.5">
+                  Deck Name
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  value={newDeckName}
+                  onChange={(e) => setNewDeckName(e.target.value)}
+                  placeholder="e.g., Zimone X-Spells, Atraxa Superfriends..."
+                  className="parch-input w-full px-3.5 py-2 text-[15px]"
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setNewDeckModal(false)}
+                  className="arena-btn-secondary px-4 py-2 text-xs cursor-pointer"
+                >
+                  CANCEL
+                </button>
+                <button
+                  type="submit"
+                  disabled={!newDeckName.trim()}
+                  className="arena-btn-primary px-5 py-2 text-xs cursor-pointer"
+                >
+                  CREATE
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

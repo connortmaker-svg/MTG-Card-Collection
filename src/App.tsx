@@ -1,0 +1,816 @@
+import React, { Component, Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import { Loader2, AlertCircle, RotateCcw } from 'lucide-react';
+import { api } from './api';
+import type {
+  ActiveTab,
+  ArchidektCardMeta,
+  ArchidektPreview,
+  CardData,
+  CommanderDeck,
+  DeckCardEntry,
+  DeckKind,
+  VaultData,
+  WantListItem,
+} from './types';
+import { TopNav } from './components/TopNav';
+import { HomeView } from './views/HomeView';
+import {
+  getDeckKind,
+  getExactOwnedCount,
+  getOwnershipSummary,
+  getPrimaryCardType,
+} from './utils/mtg';
+
+// Code-split heavy views and modals (keeps tesseract.js & modals out of the initial startup bundle)
+const CollectionView = lazy(() =>
+  import('./views/CollectionView').then((m) => ({ default: m.CollectionView }))
+);
+const DecksView = lazy(() =>
+  import('./views/DecksView').then((m) => ({ default: m.DecksView }))
+);
+const ExplorerView = lazy(() =>
+  import('./views/ExplorerView').then((m) => ({ default: m.ExplorerView }))
+);
+const WantListView = lazy(() =>
+  import('./views/WantListView').then((m) => ({ default: m.WantListView }))
+);
+const CardModal = lazy(() =>
+  import('./components/CardModal').then((m) => ({ default: m.CardModal }))
+);
+const ArchidektImportModal = lazy(() =>
+  import('./components/ArchidektImportModal').then((m) => ({ default: m.ArchidektImportModal }))
+);
+const CameraScannerModal = lazy(() =>
+  import('./components/CameraScannerModal').then((m) => ({ default: m.CameraScannerModal }))
+);
+
+interface ErrorBoundaryState {
+  error: Error | null;
+}
+
+class AppErrorBoundary extends Component<
+  { children: React.ReactNode; onReset?: () => void },
+  ErrorBoundaryState
+> {
+  state: ErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { error };
+  }
+
+  componentDidCatch(error: Error) {
+    const msg = error?.message || '';
+    const isStaleChunk =
+      /Failed to fetch dynamically imported module|Importing a module script failed|Loading chunk/i.test(
+        msg
+      );
+    if (isStaleChunk) {
+      const key = 'mtg_chunk_reload_once';
+      if (!sessionStorage.getItem(key)) {
+        sessionStorage.setItem(key, '1');
+        window.location.reload();
+        return;
+      }
+      sessionStorage.removeItem(key);
+    }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="arena-panel p-6 max-w-lg mx-auto my-12 text-center space-y-3">
+          <AlertCircle className="w-8 h-8 text-[#9e2a1e] mx-auto" />
+          <h2 className="font-arena text-lg text-[#4a2c0c] font-bold">Something Went Wrong</h2>
+          <p className="text-sm text-[#5a4325] break-words">
+            {this.state.error.message || 'An unexpected display error occurred.'}
+          </p>
+          <div className="flex items-center justify-center gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => {
+                this.setState({ error: null });
+                this.props.onReset?.();
+              }}
+              className="arena-btn-secondary px-4 py-2 text-xs cursor-pointer"
+            >
+              TRY AGAIN
+            </button>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="arena-btn-primary px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              RELOAD APP
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export function App() {
+  const [vault, setVault] = useState<VaultData>({
+    version: 1,
+    collection: {},
+    decks: [],
+    wantList: [],
+  });
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<ActiveTab>('home');
+  const [selectedDeckId, setSelectedDeckId] = useState<string | null>(null);
+  const [archidektOpen, setArchidektOpen] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [cardMeta, setCardMeta] = useState<Record<string, ArchidektCardMeta>>({});
+
+  // Global Card Inspector / Printings Modal State
+  const [inspected, setInspected] = useState<{
+    card: CardData;
+    tab: 'details' | 'printings';
+    onSwapPrinting?: (newCard: CardData) => void;
+  } | null>(null);
+
+  const [globalToast, setGlobalToast] = useState<string | null>(null);
+
+  const flashToast = (msg: string) => {
+    setGlobalToast(msg);
+    window.setTimeout(() => setGlobalToast(null), 2600);
+  };
+
+  useEffect(() => {
+    api
+      .getVault()
+      .then((data) => {
+        setVault(data);
+        // Sync Card Kingdom (Archidekt default) market prices in the background
+        api
+          .syncArchidektPrices(false)
+          .then((res) => {
+            if (res.ok && res.updatedCards > 0 && res.vault) {
+              setVault(res.vault);
+            }
+          })
+          .catch(() => {
+            // graceful fallback if offline
+          });
+      })
+      .catch((err) => setLoadError(err.message || 'Could not reach local Vault server'))
+      .finally(() => setLoading(false));
+  }, []);
+
+  // Fetch & cache exact EDHREC/Archidekt salt + bracket metadata for all cards in decks
+  useEffect(() => {
+    const missingUids = new Set<string>();
+    for (const deck of vault.decks) {
+      for (const entry of deck.cards) {
+        if (entry.card.id && !cardMeta[entry.card.id]) {
+          missingUids.add(entry.card.id);
+        }
+      }
+    }
+    if (missingUids.size === 0) return;
+    let cancelled = false;
+    api
+      .getArchidektCardMeta([...missingUids])
+      .then((res) => {
+        if (!cancelled && res.meta && Object.keys(res.meta).length > 0) {
+          setCardMeta((prev) => ({ ...prev, ...res.meta }));
+        }
+      })
+      .catch(() => {
+        // graceful fallback to local estimates if offline
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [vault.decks]);
+
+  const totalOwnedCount = useMemo(
+    () =>
+      Object.values(vault.collection).reduce(
+        (sum, e) => sum + (e.quantity || 0) + (e.foilQuantity || 0),
+        0
+      ),
+    [vault.collection]
+  );
+
+  // Collection handlers
+  const handleUpdateCollection = async (
+    card: CardData,
+    quantity: number,
+    foilQuantity: number,
+    options?: {
+      purchasePriceUsd?: number | null;
+      copyPrices?: (number | null)[];
+      addedCopyPriceUsd?: number | null;
+    }
+  ) => {
+    const res = await api.updateCollection(card.id, {
+      card,
+      quantity,
+      foilQuantity,
+      ...(options?.purchasePriceUsd !== undefined
+        ? { purchasePriceUsd: options.purchasePriceUsd }
+        : {}),
+      ...(options?.copyPrices !== undefined ? { copyPrices: options.copyPrices } : {}),
+      ...(options?.addedCopyPriceUsd !== undefined
+        ? { addedCopyPriceUsd: options.addedCopyPriceUsd }
+        : {}),
+    });
+    setVault((prev) => ({ ...prev, collection: res.collection }));
+  };
+
+  const handleSwapCollectionPrinting = async (fromCardId: string | null, toCard: CardData) => {
+    const res = await api.swapCollectionPrinting(fromCardId, toCard);
+    setVault((prev) => ({ ...prev, collection: res.collection }));
+    flashToast(
+      fromCardId
+        ? `Collection printing switched to ${toCard.setCode} #${toCard.collectorNumber}`
+        : `Added ${toCard.name} (${toCard.setCode} #${toCard.collectorNumber}) to Collection`
+    );
+  };
+
+  const handleQuickAddCollection = async (
+    card: CardData,
+    isFoil: boolean,
+    purchasePriceUsd?: number | null
+  ) => {
+    const existing = vault.collection[card.id];
+    const nextQty = (existing?.quantity || 0) + (isFoil ? 0 : 1);
+    const nextFoil = (existing?.foilQuantity || 0) + (isFoil ? 1 : 0);
+    await handleUpdateCollection(
+      card,
+      nextQty,
+      nextFoil,
+      purchasePriceUsd !== undefined ? { addedCopyPriceUsd: purchasePriceUsd } : undefined
+    );
+    flashToast(`Added ${card.name} (${card.setCode}${isFoil ? ' Foil' : ''}) to Collection`);
+  };
+
+  const handleBulkAddScannedItems = async (
+    items: { card: CardData; quantity: number; foilQuantity: number; purchasePriceUsd?: number | null }[],
+    totalBulkCost?: number | null
+  ) => {
+    const res = await api.bulkAddCollectionItems(items, totalBulkCost);
+    setVault((prev) => ({ ...prev, collection: res.collection }));
+    if (totalBulkCost !== undefined && totalBulkCost !== null && res.addedCount > 0) {
+      const perCard = totalBulkCost / res.addedCount;
+      flashToast(
+        `Added ${res.addedCount} scanned cards ($${totalBulkCost.toFixed(2)} ÷ ${res.addedCount} = $${perCard.toFixed(2)}/card)`
+      );
+    } else {
+      flashToast(`Added ${res.addedCount} scanned cards to Collection`);
+    }
+    return { addedCount: res.addedCount, perCardCost: res.perCardCost ?? null };
+  };
+
+  const handleBulkAddText = async (lines: string) => {
+    const res = await api.bulkAddCollectionText(lines);
+    setVault((prev) => ({ ...prev, collection: res.collection }));
+    return { addedCount: res.addedCount, notFound: res.notFound };
+  };
+
+  // Deck handlers
+  const handleCreateDeck = async (name: string, kind: DeckKind = 'collection') => {
+    const res = await api.createDeck({ name, kind, cards: [] });
+    setVault((prev) => ({ ...prev, decks: res.decks }));
+    return res.deck;
+  };
+
+  const handleCreateWhatIfDeck = async (sourceDeck: CommanderDeck) => {
+    const existingCount = vault.decks.filter(
+      (d) => getDeckKind(d) === 'sandbox' && d.derivedFromDeckId === sourceDeck.id
+    ).length;
+    const baseName = `${sourceDeck.name} — What If`;
+    const name = existingCount > 0 ? `${baseName} #${existingCount + 1}` : baseName;
+    const clonedCards = sourceDeck.cards.map((entry) => ({
+      ...entry,
+      card: { ...entry.card },
+    }));
+    const clonedTokens = (sourceDeck.tokens || []).map((t) => ({
+      ...t,
+      card: { ...t.card },
+      createdBy: [...t.createdBy],
+    }));
+    const res = await api.createDeck({
+      name,
+      kind: 'sandbox',
+      derivedFromDeckId: sourceDeck.id,
+      derivedFromDeckName: sourceDeck.name,
+      description: `What-If Playground copy derived from "${sourceDeck.name}".`,
+      coverArt: sourceDeck.coverArt,
+      cards: clonedCards,
+      tokens: clonedTokens.length > 0 ? clonedTokens : undefined,
+    });
+    setVault((prev) => ({ ...prev, decks: res.decks }));
+    setSelectedDeckId(res.deck.id);
+    flashToast(`Created Playground What-If deck "${res.deck.name}"`);
+    return res.deck;
+  };
+
+  const handleUpdateDeck = async (deckId: string, patch: Partial<CommanderDeck>) => {
+    const res = await api.updateDeck(deckId, patch);
+    setVault((prev) => ({ ...prev, decks: res.decks }));
+  };
+
+  const handleDeleteDeck = async (deckId: string) => {
+    const res = await api.deleteDeck(deckId);
+    setVault((prev) => ({ ...prev, decks: res.decks }));
+    if (selectedDeckId === deckId) setSelectedDeckId(null);
+  };
+
+  // Strict 1-of singleton add (replaces printing if same card name already in deck; enforces collection-only for real decks)
+  const handleAddSingletonToDeck = async (deckId: string, card: CardData) => {
+    const deck = vault.decks.find((d) => d.id === deckId);
+    if (!deck) return;
+    const isRealDeck = getDeckKind(deck) === 'collection';
+    if (isRealDeck && getExactOwnedCount(card.id, vault.collection) <= 0) {
+      flashToast(`Add ${card.name} (${card.setCode} #${card.collectorNumber}) to your Collection first.`);
+      return;
+    }
+
+    const nameLower = card.name.toLowerCase();
+    const existingIdx = deck.cards.findIndex(
+      (c) =>
+        !c.isMaybeboard &&
+        ((card.oracleId && c.card.oracleId === card.oracleId) ||
+          c.card.name.toLowerCase() === nameLower)
+    );
+    const nextCards = [...deck.cards];
+    if (existingIdx !== -1) {
+      nextCards[existingIdx] = { ...nextCards[existingIdx], card, quantity: 1 };
+      await handleUpdateDeck(deckId, { cards: nextCards });
+      flashToast(`Switched ${card.name} in ${deck.name} to ${card.setCode} #${card.collectorNumber}`);
+    } else {
+      nextCards.push({
+        card,
+        quantity: 1,
+        category: getPrimaryCardType(card.typeLine),
+        isCommander: false,
+        isMaybeboard: false,
+      });
+      await handleUpdateDeck(deckId, { cards: nextCards });
+      flashToast(`Added ${card.name} to ${deck.name}`);
+    }
+  };
+
+  const handleRemoveCardFromDeck = async (deckId: string, card: CardData) => {
+    const deck = vault.decks.find((d) => d.id === deckId);
+    if (!deck) return;
+    const nameLower = card.name.toLowerCase();
+    const nextCards = deck.cards.filter(
+      (c) =>
+        c.isMaybeboard ||
+        !(
+          c.card.id === card.id ||
+          (card.oracleId && c.card.oracleId === card.oracleId) ||
+          c.card.name.toLowerCase() === nameLower
+        )
+    );
+    await handleUpdateDeck(deckId, { cards: nextCards });
+    flashToast(`Removed ${card.name} from ${deck.name}`);
+  };
+
+  const handleSetDeckPrintingQty = async (deckId: string, card: CardData, exactQty: number) => {
+    const deck = vault.decks.find((d) => d.id === deckId);
+    if (!deck) return;
+    const targetQty = Math.max(0, Math.floor(exactQty));
+    const nextCards = [...deck.cards];
+    const idx = nextCards.findIndex((c) => c.card.id === card.id && !c.isMaybeboard);
+    if (idx !== -1) {
+      if (targetQty <= 0) {
+        nextCards.splice(idx, 1);
+      } else {
+        nextCards[idx] = { ...nextCards[idx], quantity: targetQty };
+      }
+    } else if (targetQty > 0) {
+      nextCards.push({
+        card,
+        quantity: targetQty,
+        category: getPrimaryCardType(card.typeLine),
+        isCommander: false,
+        isMaybeboard: false,
+      });
+    }
+    await handleUpdateDeck(deckId, { cards: nextCards });
+  };
+
+  const handleApplyOwnedPrintingsToDeck = async (
+    deckId: string,
+    cardRef: CardData,
+    mode: 'put_all' | 'fill_existing'
+  ) => {
+    const deck = vault.decks.find((d) => d.id === deckId);
+    if (!deck) return;
+    const own = getOwnershipSummary(cardRef, vault.collection);
+    if (own.ownedPrintings.length === 0) return;
+
+    const targetName = cardRef.name.toLowerCase();
+    const isSameCard = (c: CardData) =>
+      (cardRef.oracleId && c.oracleId === cardRef.oracleId) ||
+      c.name.toLowerCase() === targetName;
+
+    const existingSameCards = deck.cards.filter((e) => !e.isMaybeboard && isSameCard(e.card));
+    const existingTotal = existingSameCards.reduce((s, e) => s + e.quantity, 0);
+    const otherCards = deck.cards.filter((e) => e.isMaybeboard || !isSameCard(e.card));
+
+    const newLandEntries: DeckCardEntry[] = [];
+    if (mode === 'put_all' || existingTotal === 0) {
+      for (const oe of own.ownedPrintings) {
+        const qty = (oe.quantity || 0) + (oe.foilQuantity || 0);
+        if (qty <= 0) continue;
+        newLandEntries.push({
+          card: oe.card,
+          quantity: qty,
+          isFoil: oe.quantity === 0 && oe.foilQuantity > 0,
+          category: getPrimaryCardType(oe.card.typeLine),
+          isCommander: false,
+          isMaybeboard: false,
+        });
+      }
+      await handleUpdateDeck(deckId, { cards: [...otherCards, ...newLandEntries] });
+      flashToast(
+        `Put all ${own.anyPrintingTotal} owned ${cardRef.name} (${own.ownedPrintings.length} printing${own.ownedPrintings.length === 1 ? '' : 's'}) into ${deck.name}`
+      );
+      return;
+    }
+
+    // mode === 'fill_existing': keep the deck's exact total count of this basic land,
+    // filling with all owned printings first and keeping leftover placeholder copies if needed
+    let remainingSlots = existingTotal;
+    for (const oe of own.ownedPrintings) {
+      if (remainingSlots <= 0) break;
+      const ownedQty = (oe.quantity || 0) + (oe.foilQuantity || 0);
+      const take = Math.min(ownedQty, remainingSlots);
+      if (take <= 0) continue;
+      newLandEntries.push({
+        card: oe.card,
+        quantity: take,
+        isFoil: oe.quantity === 0 && oe.foilQuantity > 0,
+        category: getPrimaryCardType(oe.card.typeLine),
+        isCommander: false,
+        isMaybeboard: false,
+      });
+      remainingSlots -= take;
+    }
+
+    if (remainingSlots > 0) {
+      const placeholder =
+        existingSameCards.find((e) => !newLandEntries.some((n) => n.card.id === e.card.id)) ||
+        existingSameCards[0];
+      if (placeholder) {
+        const existingNewIdx = newLandEntries.findIndex((n) => n.card.id === placeholder.card.id);
+        if (existingNewIdx !== -1) {
+          newLandEntries[existingNewIdx] = {
+            ...newLandEntries[existingNewIdx],
+            quantity: newLandEntries[existingNewIdx].quantity + remainingSlots,
+          };
+        } else {
+          newLandEntries.push({
+            ...placeholder,
+            quantity: remainingSlots,
+          });
+        }
+      }
+    }
+
+    await handleUpdateDeck(deckId, { cards: [...otherCards, ...newLandEntries] });
+    flashToast(`Filled ${cardRef.name} slots in ${deck.name} using your owned printings`);
+  };
+
+  const handleAddDeckToCollection = async (deck: CommanderDeck) => {
+    const items = deck.cards
+      .filter((c) => !c.isMaybeboard)
+      .map((entry) => ({
+        card: entry.card,
+        quantity: entry.isFoil ? 0 : entry.quantity,
+        foilQuantity: entry.isFoil ? entry.quantity : 0,
+      }));
+    const res = await api.bulkAddCollectionItems(items);
+    setVault((prev) => ({ ...prev, collection: res.collection }));
+    return res.addedCount;
+  };
+
+  // Want list handlers
+  const handleAddWantItem = async (payload: {
+    card: CardData;
+    quantity?: number;
+    preferFoil?: boolean;
+    anyPrinting?: boolean;
+    priority?: 'high' | 'medium' | 'low';
+    targetDeckId?: string;
+    targetDeckName?: string;
+  }) => {
+    const res = await api.addToWantList(payload);
+    setVault((prev) => ({ ...prev, wantList: res.wantList }));
+    flashToast(`Added ${payload.card.name} to Cards I Want`);
+  };
+
+  const handleUpdateWantItem = async (itemId: string, patch: Partial<WantListItem>) => {
+    const res = await api.updateWantListItem(itemId, patch);
+    setVault((prev) => ({ ...prev, wantList: res.wantList }));
+  };
+
+  const handleDeleteWantItem = async (itemId: string) => {
+    const res = await api.deleteWantListItem(itemId);
+    setVault((prev) => ({ ...prev, wantList: res.wantList }));
+  };
+
+  const handleAcquireWantItem = async (itemId: string, purchasePriceUsd?: number | null) => {
+    const target = vault.wantList.find((w) => w.id === itemId);
+    const res = await api.acquireWantListItem(itemId, purchasePriceUsd);
+    setVault((prev) => ({ ...prev, collection: res.collection, wantList: res.wantList }));
+    if (target) flashToast(`Moved ${target.card.name} into your Collection!`);
+  };
+
+  const handleSendMissingToWantList = async (
+    deck: CommanderDeck,
+    missing: { entry: DeckCardEntry; needed: number }[]
+  ) => {
+    const res = await api.bulkAddToWantList(
+      missing.map((m) => ({
+        card: m.entry.card,
+        quantity: m.needed,
+        preferFoil: Boolean(m.entry.isFoil),
+        anyPrinting: true,
+        priority: 'medium',
+        targetDeckId: deck.id,
+        targetDeckName: deck.name,
+      }))
+    );
+    setVault((prev) => ({ ...prev, wantList: res.wantList }));
+    return res.added;
+  };
+
+  // Archidekt import confirm
+  const handleConfirmArchidektImport = async (
+    preview: ArchidektPreview,
+    options: {
+      addMissingToWantList: boolean;
+      addAllToCollection: boolean;
+      deckName: string;
+      kind: DeckKind;
+    }
+  ) => {
+    const createdRes = await api.createDeck({
+      name: options.deckName,
+      kind: options.kind,
+      description: preview.description,
+      sourceUrl: preview.sourceUrl,
+      archidektId: preview.archidektId,
+      coverArt: preview.coverArt,
+      cards: preview.cards,
+    });
+    const newDeck = createdRes.deck;
+    let nextCollection = vault.collection;
+    let nextWantList = vault.wantList;
+
+    if (options.addAllToCollection) {
+      const items = preview.cards
+        .filter((c) => !c.isMaybeboard)
+        .map((c) => ({
+          card: c.card,
+          quantity: c.isFoil ? 0 : c.quantity,
+          foilQuantity: c.isFoil ? c.quantity : 0,
+        }));
+      const colRes = await api.bulkAddCollectionItems(items);
+      nextCollection = colRes.collection;
+    } else if (options.addMissingToWantList) {
+      const missingItems: {
+        card: CardData;
+        quantity: number;
+        preferFoil: boolean;
+        anyPrinting: boolean;
+        priority: 'medium';
+        targetDeckId: string;
+        targetDeckName: string;
+      }[] = [];
+      for (const entry of preview.cards.filter((c) => !c.isMaybeboard)) {
+        const own = getOwnershipSummary(entry.card, nextCollection);
+        const need = Math.max(0, entry.quantity - own.anyPrintingTotal);
+        if (need > 0) {
+          missingItems.push({
+            card: entry.card,
+            quantity: need,
+            preferFoil: Boolean(entry.isFoil),
+            anyPrinting: true,
+            priority: 'medium',
+            targetDeckId: newDeck.id,
+            targetDeckName: newDeck.name,
+          });
+        }
+      }
+      if (missingItems.length > 0) {
+        const wRes = await api.bulkAddToWantList(missingItems);
+        nextWantList = wRes.wantList;
+      }
+    }
+
+    setVault((prev) => ({
+      ...prev,
+      decks: createdRes.decks,
+      collection: nextCollection,
+      wantList: nextWantList,
+    }));
+    setSelectedDeckId(newDeck.id);
+    setActiveTab('decks');
+    flashToast(`Imported "${newDeck.name}" from Archidekt!`);
+  };
+
+  // Backup export/import
+  const handleExportBackup = () => {
+    window.location.href = '/api/vault/backup/export';
+  };
+
+  const handleImportBackupFile = async (file: File) => {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as VaultData;
+      if (!window.confirm('Restore this Vault backup? This will replace your current local collection, decks, and want list.')) {
+        return;
+      }
+      const res = await api.importBackup(parsed);
+      setVault(res.vault);
+      setSelectedDeckId(null);
+      flashToast('Vault backup restored!');
+    } catch {
+      alert('Invalid JSON backup file.');
+    }
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      <TopNav
+        activeTab={activeTab}
+        onSelectTab={(tab) => {
+          setActiveTab(tab);
+          if (tab !== 'decks') setSelectedDeckId(null);
+        }}
+        collectionCount={totalOwnedCount}
+        decksCount={vault.decks.length}
+        wantListCount={vault.wantList.length}
+      />
+
+      <main className="flex-1 max-w-[1680px] w-full mx-auto px-3 sm:px-4 lg:px-6 py-4 sm:py-6 pb-24 md:pb-8">
+        {loading ? (
+          <div className="py-28 flex flex-col items-center justify-center gap-3">
+            <Loader2 className="w-10 h-10 animate-spin text-[#f3dc8f]" />
+            <div className="font-arena text-sm tracking-widest text-[#f3dc8f]">
+              OPENING MY MTG COLLECTION...
+            </div>
+          </div>
+        ) : loadError ? (
+          <div className="arena-panel p-6 max-w-lg mx-auto mt-12 text-center space-y-3">
+            <AlertCircle className="w-8 h-8 text-[#9e2a1e] mx-auto" />
+            <h2 className="font-arena text-lg text-[#4a2c0c] font-bold">Vault Server Unavailable</h2>
+            <p className="text-sm text-[#5a4325]">{loadError}</p>
+          </div>
+        ) : (
+          <AppErrorBoundary
+            onReset={() => {
+              setInspected(null);
+              setArchidektOpen(false);
+              setScannerOpen(false);
+            }}
+          >
+            <Suspense
+              fallback={
+                <div className="py-20 flex flex-col items-center justify-center gap-2 text-[#f3dc8f]">
+                  <Loader2 className="w-7 h-7 animate-spin" />
+                </div>
+              }
+            >
+              {activeTab === 'home' ? (
+              <HomeView
+                collection={vault.collection}
+                decks={vault.decks}
+                wantList={vault.wantList}
+                onNavigate={(tab) => setActiveTab(tab)}
+                onOpenDeck={(deckId) => {
+                  setSelectedDeckId(deckId);
+                  setActiveTab('decks');
+                }}
+                onOpenArchidektImport={() => setArchidektOpen(true)}
+                onInspectCard={(card, tab = 'details') => setInspected({ card, tab })}
+              />
+            ) : activeTab === 'collection' ? (
+              <CollectionView
+                collection={vault.collection}
+                decks={vault.decks}
+                onInspectCard={(card, tab = 'printings') => setInspected({ card, tab })}
+                onUpdateCollection={handleUpdateCollection}
+                onCollectionReplaced={(nextCol) =>
+                  setVault((prev) => ({ ...prev, collection: nextCol }))
+                }
+                onBulkAddText={handleBulkAddText}
+                onOpenCameraScanner={() => setScannerOpen(true)}
+                onOpenArchidektImport={() => setArchidektOpen(true)}
+                onExportBackup={handleExportBackup}
+                onImportBackupFile={handleImportBackupFile}
+              />
+            ) : activeTab === 'decks' ? (
+              <DecksView
+                decks={vault.decks}
+                collection={vault.collection}
+                cardMeta={cardMeta}
+                selectedDeckId={selectedDeckId}
+                onSelectDeck={setSelectedDeckId}
+                onCreateDeck={handleCreateDeck}
+                onCreateWhatIfDeck={handleCreateWhatIfDeck}
+                onUpdateDeck={handleUpdateDeck}
+                onDeleteDeck={handleDeleteDeck}
+                onOpenArchidektImport={() => setArchidektOpen(true)}
+                onInspectDeckCard={(card, tab, onSwap) =>
+                  setInspected({ card, tab, onSwapPrinting: onSwap })
+                }
+                onSendMissingToWantList={handleSendMissingToWantList}
+                onAddDeckToCollection={handleAddDeckToCollection}
+              />
+            ) : activeTab === 'explorer' ? (
+              <ExplorerView
+                collection={vault.collection}
+                onInspectCard={(card, tab = 'details') => setInspected({ card, tab })}
+                onQuickAddCollection={handleQuickAddCollection}
+                onAddToWantList={(card) => handleAddWantItem({ card })}
+              />
+            ) : (
+              <WantListView
+                wantList={vault.wantList}
+                decks={vault.decks}
+                onInspectCard={(card, tab = 'printings') => setInspected({ card, tab })}
+                onAddWantItem={handleAddWantItem}
+                onUpdateWantItem={handleUpdateWantItem}
+                onDeleteWantItem={handleDeleteWantItem}
+                onAcquireWantItem={handleAcquireWantItem}
+              />
+            )}
+            </Suspense>
+          </AppErrorBoundary>
+        )}
+      </main>
+
+      {/* Global Toast */}
+      {globalToast && (
+        <div className="fixed bottom-20 md:bottom-5 left-3 right-3 sm:left-auto sm:right-5 max-w-md z-50 arena-panel-gold px-4 py-2.5 text-sm font-semibold text-[#2a1c0d] shadow-2xl">
+          {globalToast}
+        </div>
+      )}
+
+      {/* Lazy-Mounted Modals (only downloaded & mounted when opened) */}
+      <AppErrorBoundary
+        onReset={() => {
+          setInspected(null);
+          setArchidektOpen(false);
+          setScannerOpen(false);
+        }}
+      >
+        <Suspense fallback={null}>
+          {inspected && (
+          <CardModal
+            card={inspected.card}
+            initialTab={inspected.tab}
+            collection={vault.collection}
+            decks={vault.decks}
+            activeDeckId={selectedDeckId}
+            activeDeck={vault.decks.find((d) => d.id === selectedDeckId) || null}
+            onClose={() => setInspected(null)}
+            onUpdateCollection={handleUpdateCollection}
+            onSwapCollectionPrinting={handleSwapCollectionPrinting}
+            onAddToWantList={(card, preferFoil) => handleAddWantItem({ card, preferFoil })}
+            onAddSingletonToDeck={handleAddSingletonToDeck}
+            onRemoveCardFromDeck={handleRemoveCardFromDeck}
+            onSetDeckPrintingQty={handleSetDeckPrintingQty}
+            onApplyOwnedPrintingsToDeck={handleApplyOwnedPrintingsToDeck}
+            onSwapPrintingInDeck={inspected.onSwapPrinting}
+          />
+        )}
+
+        {archidektOpen && (
+          <ArchidektImportModal
+            open={archidektOpen}
+            collection={vault.collection}
+            onClose={() => setArchidektOpen(false)}
+            onConfirmImport={handleConfirmArchidektImport}
+          />
+        )}
+
+        {scannerOpen && (
+          <CameraScannerModal
+            open={scannerOpen}
+            collection={vault.collection}
+            onClose={() => setScannerOpen(false)}
+            onAddCollection={handleQuickAddCollection}
+            onBulkAddCollection={handleBulkAddScannedItems}
+            onInspectCard={(card, tab = 'printings') => setInspected({ card, tab })}
+          />
+        )}
+        </Suspense>
+      </AppErrorBoundary>
+    </div>
+  );
+}
+
+export default App;

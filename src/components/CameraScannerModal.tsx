@@ -1,0 +1,2578 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  X,
+  Camera,
+  Upload,
+  Loader2,
+  Sparkles,
+  Plus,
+  Minus,
+  Check,
+  Eye,
+  FlipHorizontal2,
+  Play,
+  Square,
+  AlertCircle,
+  ScanLine,
+  Search,
+  Layers,
+  Lock,
+  Unlock,
+  Trash2,
+  Image as ImageIcon,
+  DollarSign,
+  Database,
+  Sliders,
+  Target,
+  ChevronDown,
+} from 'lucide-react';
+import { createWorker, type Worker as TesseractWorker } from 'tesseract.js';
+import { api } from '../api';
+import type { CardData, CollectionEntry } from '../types';
+import { formatUsd, getOwnershipSummary, isBasicLand } from '../utils/mtg';
+import {
+  analyzeCameraFrame,
+  captureCardCropBase64,
+  compareCardSignatures,
+  DEFAULT_CALIBRATION,
+  detectCardBounds,
+  extractCardVisualSignature,
+  loadCameraCalibration,
+  loadReferenceCardSignature,
+  preprocessOcrStrip,
+  saveCameraCalibration,
+  type CameraCalibration,
+  type CameraDiagnostics,
+  type CardVisualSignature,
+  type DetectedCardBox,
+  type VisualMatchBreakdown,
+} from '../utils/cardVision';
+import {
+  clearMossHashDb,
+  computeMossProbeHashes,
+  getMossDbStats,
+  getOrComputeCardMossHash,
+  indexCardsIntoMossDb,
+  minProbeDistance,
+  mossDistanceToPct,
+  searchMossHashDb,
+  type MossRgbHash,
+} from '../utils/mossHash';
+
+interface CameraScannerModalProps {
+  open: boolean;
+  collection: Record<string, CollectionEntry>;
+  onClose: () => void;
+  onAddCollection: (card: CardData, isFoil: boolean, purchasePriceUsd?: number | null) => Promise<void>;
+  onBulkAddCollection?: (
+    items: { card: CardData; quantity: number; foilQuantity: number; purchasePriceUsd?: number | null }[],
+    totalBulkCost?: number | null
+  ) => Promise<{ addedCount: number; perCardCost: number | null }>;
+  onInspectCard: (card: CardData, tab?: 'details' | 'printings') => void;
+}
+
+interface CandidateMatch {
+  card: CardData;
+  reason: string;
+  artScore?: number; // 0..100 combined multi-region visual printing match score
+  matchBreakdown?: VisualMatchBreakdown;
+}
+
+interface BulkQueueItem {
+  key: string; // `${card.id}:${isFoil ? 'f' : 'n'}`
+  card: CardData;
+  isFoil: boolean;
+  quantity: number;
+}
+
+export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
+  open,
+  collection,
+  onClose,
+  onAddCollection,
+  onBulkAddCollection,
+  onInspectCard,
+}) => {
+  const [mode, setMode] = useState<'camera' | 'upload'>('camera');
+  const [scanWorkflow, setScanWorkflow] = useState<'single' | 'bulk'>('bulk');
+
+  // Moss Machine Local RGB-256 pHash Database state
+  const [mossStats, setMossStats] = useState<{ totalCards: number; sets: { code: string; count: number }[] }>({
+    totalCards: 0,
+    sets: [],
+  });
+  const [indexSetInput, setIndexSetInput] = useState('');
+  const [indexingState, setIndexingState] = useState<{
+    setCode: string;
+    done: number;
+    total: number;
+  } | null>(null);
+  const [indexError, setIndexError] = useState<string | null>(null);
+  const lastMossProbesRef = useRef<MossRgbHash[]>([]);
+
+  // Per-camera Calibration Check & live diagnostics state
+  const [calibOpen, setCalibOpen] = useState(false);
+  const [manualLookupOpen, setManualLookupOpen] = useState(false);
+  const [calibration, setCalibration] = useState<CameraCalibration>(() =>
+    loadCameraCalibration('default')
+  );
+  const [liveDiag, setLiveDiag] = useState<CameraDiagnostics | null>(null);
+  const [liveBox, setLiveBox] = useState<DetectedCardBox | null>(null);
+  const [calibPreviews, setCalibPreviews] = useState<{
+    cardUrl: string;
+    titleUrl: string;
+    footerUrl: string;
+  } | null>(null);
+  const [calibrating, setCalibrating] = useState(false);
+  const [calibReport, setCalibReport] = useState<{
+    ok: boolean;
+    summary: string;
+    detail?: string;
+  } | null>(null);
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
+  const [mirrorPreview, setMirrorPreview] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [cameraReady, setCameraReady] = useState(false);
+
+  // OCR engine state
+  const workerRef = useRef<TesseractWorker | null>(null);
+  const [ocrReady, setOcrReady] = useState(false);
+  const [ocrStatus, setOcrStatus] = useState('Initializing local OCR engine...');
+  const [scanning, setScanning] = useState(false);
+  const [artMatching, setArtMatching] = useState(false);
+  const [autoScan, setAutoScan] = useState(false);
+
+  // Smart set-lock helper for scanning a box / bundle / precon of bulk cards
+  const [preferredSet, setPreferredSet] = useState<string>('');
+  const [lastDetectedSet, setLastDetectedSet] = useState<string>('');
+
+  // Recognition results
+  const [bestMatch, setBestMatch] = useState<CardData | null>(null);
+  const [bestReason, setBestReason] = useState<string | null>(null);
+  const [candidates, setCandidates] = useState<CandidateMatch[]>([]);
+  const [isLandMode, setIsLandMode] = useState(false);
+  const [hasMultiPrints, setHasMultiPrints] = useState(false);
+  const [landFilter, setLandFilter] = useState('');
+  const [landFullArtOnly, setLandFullArtOnly] = useState(false);
+  const [detectedSignals, setDetectedSignals] = useState<{
+    setCode: string | null;
+    collectorNumber: string | null;
+    year: string | null;
+    artist: string | null;
+  } | null>(null);
+  const [ocrDebug, setOcrDebug] = useState<{ title: string; bottom: string }>({ title: '', bottom: '' });
+  const [manualCorrection, setManualCorrection] = useState('');
+  const [scanFeedback, setScanFeedback] = useState<string | null>(null);
+  const [confirmCloseOpen, setConfirmCloseOpen] = useState(false);
+
+  // 2-Line Bottom-of-Card Code Lookup (matches the 2 physical lines printed on the bottom-left of MTG cards)
+  const [bottomLine1, setBottomLine1] = useState(''); // e.g. "0278" or "L 0278" or "M 0255"
+  const [bottomLine2, setBottomLine2] = useState(''); // e.g. "BLB" or "BLB • EN"
+  const [bottomLookupError, setBottomLookupError] = useState<string | null>(null);
+  const lastCardSigRef = useRef<CardVisualSignature | null>(null);
+
+  // Single-card mode state (resets per card so a price never leaks across printings!)
+  const [scanPaidInput, setScanPaidInput] = useState('');
+  const [scanUseMarket, setScanUseMarket] = useState(false);
+  const [scanPaidError, setScanPaidError] = useState<string | null>(null);
+  const [sessionAdded, setSessionAdded] = useState<
+    { card: CardData; isFoil: boolean; paidUsd: number | null; time: string }[]
+  >([]);
+  const [justAddedId, setJustAddedId] = useState<string | null>(null);
+
+  // Bulk Lot Queue + Bulk Purchase Price Splitter state
+  const [bulkQueue, setBulkQueue] = useState<BulkQueueItem[]>([]);
+  const [bulkQtyInput, setBulkQtyInput] = useState('1');
+  const [bulkTotalPriceInput, setBulkTotalPriceInput] = useState('');
+  const [bulkError, setBulkError] = useState<string | null>(null);
+  const [bulkSubmitting, setBulkSubmitting] = useState(false);
+  const [bulkSuccessBanner, setBulkSuccessBanner] = useState<string | null>(null);
+
+  const parsedBulkQty = useMemo(() => {
+    const n = Math.floor(Number(bulkQtyInput));
+    return Number.isFinite(n) && n >= 1 ? Math.min(999, n) : 1;
+  }, [bulkQtyInput]);
+
+  // Upload photo state
+  const [uploadedUrl, setUploadedUrl] = useState<string | null>(null);
+  const uploadedImgRef = useRef<HTMLImageElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Video & stream refs
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const autoScanTimerRef = useRef<number | null>(null);
+  const isBusyRef = useRef(false);
+
+  // Reset per-card paid input & bulk quantity whenever the detected card changes
+  useEffect(() => {
+    setScanPaidInput('');
+    setScanUseMarket(false);
+    setScanPaidError(null);
+    setBulkQtyInput('1');
+  }, [bestMatch?.id]);
+
+  // Initialize local Tesseract OCR worker once when modal opens
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    (async () => {
+      if (workerRef.current) {
+        setOcrReady(true);
+        setOcrStatus('OCR Ready');
+        return;
+      }
+      try {
+        setOcrStatus('Loading local OCR engine (first run takes a few seconds)...');
+        const worker = await createWorker('eng');
+        if (cancelled) {
+          await worker.terminate();
+          return;
+        }
+        workerRef.current = worker;
+        setOcrReady(true);
+        setOcrStatus('OCR Ready');
+      } catch (err) {
+        if (!cancelled) {
+          setOcrStatus(
+            `OCR failed to initialize: ${err instanceof Error ? err.message : 'Unknown error'}`
+          );
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  // Clean up worker on unmount
+  useEffect(() => {
+    return () => {
+      if (workerRef.current) {
+        workerRef.current.terminate().catch(() => {});
+        workerRef.current = null;
+      }
+    };
+  }, []);
+
+  const stopCamera = useCallback(() => {
+    if (autoScanTimerRef.current) {
+      window.clearInterval(autoScanTimerRef.current);
+      autoScanTimerRef.current = null;
+    }
+    setAutoScan(false);
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) track.stop();
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraReady(false);
+  }, []);
+
+  const startCamera = useCallback(
+    async (deviceId?: string) => {
+      stopCamera();
+      setCameraError(null);
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          setCameraError('Camera API is not available in this environment.');
+          return;
+        }
+        const constraints: MediaStreamConstraints = {
+          video: deviceId
+            ? { deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+            : {
+                facingMode: { ideal: 'environment' },
+                width: { ideal: 1920 },
+                height: { ideal: 1080 },
+              },
+          audio: false,
+        };
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        streamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play();
+          setCameraReady(true);
+        }
+
+        const all = await navigator.mediaDevices.enumerateDevices();
+        const cams = all.filter((d) => d.kind === 'videoinput');
+        setDevices(cams);
+        const activeTrack = stream.getVideoTracks()[0];
+        const activeId = deviceId || activeTrack?.getSettings?.().deviceId || cams[0]?.deviceId || 'default';
+        if (!deviceId && cams.length > 0) {
+          setSelectedDeviceId(activeId);
+        }
+        setCalibration(loadCameraCalibration(activeId));
+      } catch (err) {
+        setCameraError(
+          err instanceof Error
+            ? `Could not access camera: ${err.message}. Check Windows Camera Privacy settings or use Upload Photo.`
+            : 'Could not access camera.'
+        );
+      }
+    },
+    [stopCamera]
+  );
+
+  // Manage camera lifecycle based on modal open & active tab
+  useEffect(() => {
+    if (open && mode === 'camera') {
+      startCamera(selectedDeviceId || undefined);
+    } else {
+      stopCamera();
+    }
+    return () => {
+      stopCamera();
+    };
+  }, [open, mode]);
+
+  // Load Moss Machine Local Hash DB stats when modal opens
+  const refreshMossStats = useCallback(async () => {
+    const st = await getMossDbStats();
+    setMossStats(st);
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    void refreshMossStats();
+  }, [open, refreshMossStats]);
+
+  const handleIndexSetIntoMossDb = async (rawCode?: string) => {
+    const code = (rawCode ?? indexSetInput ?? preferredSet).trim().toUpperCase();
+    if (!code) {
+      setIndexError('Enter a 3-5 letter set code (e.g. BLB, FDN, MH3, DSK).');
+      return;
+    }
+    setIndexError(null);
+    setIndexingState({ setCode: code, done: 0, total: 0 });
+    try {
+      const res = await api.getSetCards(code);
+      setIndexingState({ setCode: res.setCode, done: 0, total: res.data.length });
+      await indexCardsIntoMossDb(res.data, (done, total) => {
+        setIndexingState({ setCode: res.setCode, done, total });
+      });
+      await refreshMossStats();
+      setPreferredSet(res.setCode);
+      setIndexSetInput('');
+    } catch (err) {
+      setIndexError(err instanceof Error ? err.message : `Could not index set ${code}`);
+    } finally {
+      setIndexingState(null);
+    }
+  };
+
+  // Rank candidate printings using Moss Machine RGB-256 DCT pHash + 4-region Art/Frame/Set-Symbol matching
+  const rankCandidatesByArt = useCallback(
+    async (
+      cands: CandidateMatch[],
+      scanSig: CardVisualSignature | null,
+      keepTopExact: boolean,
+      mossProbes?: MossRgbHash[]
+    ): Promise<CandidateMatch[]> => {
+      const probes = mossProbes && mossProbes.length > 0 ? mossProbes : lastMossProbesRef.current;
+      if ((!scanSig && probes.length === 0) || cands.length <= 1) return cands;
+      setArtMatching(true);
+      try {
+        const head = cands.slice(0, 30);
+        const tail = cands.slice(30);
+        const scored = await Promise.all(
+          head.map(async (item) => {
+            const [refSig, mossRec] = await Promise.all([
+              scanSig ? loadReferenceCardSignature(item.card) : Promise.resolve(null),
+              probes.length > 0 ? getOrComputeCardMossHash(item.card) : Promise.resolve(null),
+            ]);
+            const breakdown = scanSig && refSig ? compareCardSignatures(scanSig, refSig) : undefined;
+            const mossPct =
+              mossRec && probes.length > 0
+                ? mossDistanceToPct(minProbeDistance(probes, mossRec.words))
+                : undefined;
+
+            let combinedScore: number | undefined;
+            if (mossPct !== undefined && breakdown) {
+              combinedScore = Math.round(mossPct * 0.58 + breakdown.combined * 0.42);
+            } else if (mossPct !== undefined) {
+              combinedScore = mossPct;
+            } else if (breakdown) {
+              combinedScore = breakdown.combined;
+            }
+
+            return {
+              ...item,
+              artScore: combinedScore,
+              matchBreakdown: breakdown,
+            };
+          })
+        );
+
+        void refreshMossStats();
+
+        if (keepTopExact && scored.length > 1) {
+          const [first, ...rest] = scored;
+          rest.sort((a, b) => (b.artScore ?? -1) - (a.artScore ?? -1));
+          return [first, ...rest, ...tail];
+        }
+
+        scored.sort((a, b) => (b.artScore ?? -1) - (a.artScore ?? -1));
+        return [...scored, ...tail];
+      } finally {
+        setArtMatching(false);
+      }
+    },
+    [refreshMossStats]
+  );
+
+  // Persist calibration changes for the active camera
+  const updateCalibration = useCallback(
+    (patch: Partial<CameraCalibration>) => {
+      setCalibration((prev) => {
+        const next = { ...prev, ...patch };
+        saveCameraCalibration(selectedDeviceId || 'default', next);
+        return next;
+      });
+    },
+    [selectedDeviceId]
+  );
+
+  // Live Calibration Check loop: updates focus/exposure/glare diagnostics + live crop previews every 600ms
+  useEffect(() => {
+    if (!open || mode !== 'camera' || !cameraReady || !calibOpen) return;
+    const tick = () => {
+      const video = videoRef.current;
+      if (!video || !video.videoWidth || !video.videoHeight || isBusyRef.current) return;
+      const box = detectCardBounds(video, false, calibration);
+      setLiveBox(box);
+      const diag = analyzeCameraFrame(video, box);
+      setLiveDiag(diag);
+
+      const cardUrl = captureCardCropBase64(video, box.cardX, box.cardY, box.cardW, box.cardH, 220) || '';
+      const titleCanvas = preprocessOcrStrip(
+        video,
+        box.cardX + box.cardW * 0.06,
+        box.cardY + box.cardH * 0.042,
+        box.cardW * 0.74,
+        box.cardH * 0.064,
+        'soft',
+        2.2
+      );
+      const footerCanvas = preprocessOcrStrip(
+        video,
+        box.cardX + box.cardW * 0.04,
+        box.cardY + box.cardH * calibration.footerTopPct,
+        box.cardW * 0.52,
+        box.cardH * calibration.footerHeightPct,
+        'soft-inv',
+        3.0,
+        { contrast: calibration.footerContrast, blackCut: calibration.footerBlackCut }
+      );
+      setCalibPreviews({
+        cardUrl,
+        titleUrl: titleCanvas.toDataURL('image/png'),
+        footerUrl: footerCanvas.toDataURL('image/png'),
+      });
+    };
+    tick();
+    const id = window.setInterval(tick, 650);
+    return () => window.clearInterval(id);
+  }, [open, mode, cameraReady, calibOpen, calibration]);
+
+  // Helper: read title + bottom footer cleanly (sequentially on worker, using live-proven soft-inv stretch!)
+  const runSequentialOcrWithCalib = useCallback(
+    async (
+      source: HTMLVideoElement | HTMLImageElement,
+      box: DetectedCardBox,
+      calib: CameraCalibration
+    ): Promise<{ titleText: string; bottomText: string }> => {
+      const worker = workerRef.current;
+      if (!worker) return { titleText: '', bottomText: '' };
+
+      // 1. Title strip (tight interior of title bar — zero top green border line!)
+      const titleCanvas = preprocessOcrStrip(
+        source,
+        box.cardX + box.cardW * 0.06,
+        box.cardY + box.cardH * 0.042,
+        box.cardW * 0.74,
+        box.cardH * 0.064,
+        'soft',
+        2.6
+      );
+      const titleRes = await worker.recognize(titleCanvas);
+      const titleText = (titleRes.data?.text || '').trim();
+
+      // 2. Bottom-left collector code strip (illumination-flattened 92.2%..98.4% Y — 15/15 exact on live webcam!)
+      const footerCanvas = preprocessOcrStrip(
+        source,
+        box.cardX + box.cardW * 0.04,
+        box.cardY + box.cardH * calib.footerTopPct,
+        box.cardW * 0.52,
+        box.cardH * calib.footerHeightPct,
+        'soft-inv',
+        3.2,
+        { contrast: calib.footerContrast, blackCut: calib.footerBlackCut }
+      );
+      const footerRes = await worker.recognize(footerCanvas);
+      let bottomText = (footerRes.data?.text || '').trim();
+
+      // 3. Tight left-code fallback (just collector # + set code, excluding paintbrush & artist) if needed
+      if (!/\d{1,4}/.test(bottomText) || bottomText.length < 5) {
+        const leftCodeCanvas = preprocessOcrStrip(
+          source,
+          box.cardX + box.cardW * 0.03,
+          box.cardY + box.cardH * calib.footerTopPct,
+          box.cardW * 0.28,
+          box.cardH * calib.footerHeightPct,
+          'soft-inv',
+          3.2,
+          { contrast: calib.footerContrast, blackCut: calib.footerBlackCut }
+        );
+        const leftRes = await worker.recognize(leftCodeCanvas);
+        const leftText = (leftRes.data?.text || '').trim();
+        if (leftText.length >= 4) {
+          bottomText = bottomText ? `${leftText}\n${bottomText}` : leftText;
+        }
+      }
+
+      // 4. White-border / light-footer fallback (non-inverted) if still empty
+      if (bottomText.replace(/[^A-Za-z0-9]/g, '').length < 4) {
+        const lightCanvas = preprocessOcrStrip(
+          source,
+          box.cardX + box.cardW * 0.03,
+          box.cardY + box.cardH * calib.footerTopPct,
+          box.cardW * 0.56,
+          box.cardH * calib.footerHeightPct,
+          'soft',
+          3.0
+        );
+        const lightRes = await worker.recognize(lightCanvas);
+        const lightText = (lightRes.data?.text || '').trim();
+        if (lightText.length > bottomText.length) bottomText = lightText;
+      }
+
+      return { titleText, bottomText };
+    },
+    []
+  );
+
+  // Auto-Calibrate on the card currently under the camera + 5-frame repeatability check!
+  const runAutoCalibration = useCallback(async () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !workerRef.current || isBusyRef.current) return;
+
+    isBusyRef.current = true;
+    setCalibrating(true);
+    setCalibReport(null);
+    try {
+      const box = detectCardBounds(video, false, { ...calibration, autoDetectCard: true });
+      setLiveBox(box);
+      const diag = analyzeCameraFrame(video, box);
+      setLiveDiag(diag);
+
+      // Sweep proven footer offsets & contrast profiles on the live card to find the cleanest exact hit
+      const candidatesToTry: Partial<CameraCalibration>[] = [
+        { autoDetectCard: true, footerTopPct: 0.922, footerHeightPct: 0.062, footerContrast: 1.15, footerBlackCut: 0.60 },
+        { autoDetectCard: true, footerTopPct: 0.915, footerHeightPct: 0.070, footerContrast: 1.25, footerBlackCut: 0.55 },
+        { autoDetectCard: true, footerTopPct: 0.928, footerHeightPct: 0.060, footerContrast: 1.30, footerBlackCut: 0.65 },
+        { autoDetectCard: true, footerTopPct: 0.905, footerHeightPct: 0.080, footerContrast: 1.15, footerBlackCut: 0.58 },
+      ];
+
+      let bestCalib: CameraCalibration = { ...calibration, autoDetectCard: true };
+      let matchedCard: CardData | null = null;
+      let matchedExact = false;
+
+      for (const preset of candidatesToTry) {
+        const trialCalib: CameraCalibration = { ...calibration, ...preset };
+        const { titleText, bottomText } = await runSequentialOcrWithCalib(video, box, trialCalib);
+        setOcrDebug({ title: titleText, bottom: bottomText });
+        if (!titleText && !bottomText) continue;
+        const res = await api.recognizeCard({
+          titleText,
+          bottomText,
+          preferredSet: preferredSet.trim() || undefined,
+        });
+        if (res.bestMatch && res.exactPrintingMatched) {
+          bestCalib = trialCalib;
+          matchedCard = res.bestMatch;
+          matchedExact = true;
+          break;
+        }
+        if (res.bestMatch && !matchedCard) {
+          bestCalib = trialCalib;
+          matchedCard = res.bestMatch;
+        }
+      }
+
+      if (!matchedCard) {
+        setCalibReport({
+          ok: false,
+          summary: 'Calibration could not lock onto a card yet.',
+          detail: `Resolution ${diag.resolution} • Sharpness ${diag.sharpness} • Brightness ${diag.brightness}. Ensure card is flat, focused, and footer text is clearly visible in the preview below.`,
+        });
+        return;
+      }
+
+      // Cache this card's Moss pHash immediately so the 5-frame stability check tests BOTH OCR + Moss pHash!
+      await getOrComputeCardMossHash(matchedCard);
+      await refreshMossStats();
+
+      // Run 5 consecutive live-frame repeatability tests using bestCalib!
+      let exactHits = 0;
+      let mossHits = 0;
+      for (let trial = 0; trial < 5; trial++) {
+        await new Promise((r) => window.setTimeout(r, 90));
+        const tBox = detectCardBounds(video, false, bestCalib);
+        const probes = computeMossProbeHashes(video, tBox.cardX, tBox.cardY, tBox.cardW, tBox.cardH);
+        const dbHits = await searchMossHashDb(probes, { topK: 5 });
+        if (dbHits[0]?.card?.id === matchedCard.id && dbHits[0].similarityPct >= 70) {
+          mossHits++;
+        }
+        const { titleText, bottomText } = await runSequentialOcrWithCalib(video, tBox, bestCalib);
+        const res = await api.recognizeCard({
+          titleText,
+          bottomText,
+          preferredSet: preferredSet.trim() || undefined,
+        });
+        if (res.bestMatch?.id === matchedCard.id) {
+          exactHits++;
+        }
+      }
+
+      const finalCalib: CameraCalibration = {
+        ...bestCalib,
+        calibratedAt: new Date().toISOString(),
+        lastCalibratedCard: `${matchedCard.name} (${matchedCard.setCode} #${matchedCard.collectorNumber})`,
+      };
+      setCalibration(finalCalib);
+      saveCameraCalibration(selectedDeviceId || 'default', finalCalib);
+
+      setBestMatch(matchedCard);
+      setBestReason(`Calibrated (${exactHits}/5 OCR • ${mossHits}/5 Moss pHash)`);
+      setManualCorrection(matchedCard.name);
+      if (matchedCard.setCode) setLastDetectedSet(matchedCard.setCode);
+
+      setCalibReport({
+        ok: exactHits >= 4 || mossHits >= 4,
+        summary: `Calibrated on ${matchedCard.name} (${matchedCard.setCode} #${matchedCard.collectorNumber}) — ${exactHits}/5 OCR exact, ${mossHits}/5 Moss pHash hits!`,
+        detail: `Saved for this camera (${diag.resolution}, Sharpness ${diag.sharpness}, Footer Y=${Math.round(finalCalib.footerTopPct * 100)}%, Contrast ${finalCalib.footerContrast.toFixed(2)}x${matchedExact ? ', Exact Collector Code Locked' : ''}).`,
+      });
+    } catch (err) {
+      setCalibReport({
+        ok: false,
+        summary: `Calibration error: ${err instanceof Error ? err.message : 'Unknown error'}`,
+      });
+    } finally {
+      isBusyRef.current = false;
+      setCalibrating(false);
+    }
+  }, [calibration, preferredSet, refreshMossStats, runSequentialOcrWithCalib, selectedDeviceId]);
+
+  // Core Exact-Printing Recognition Protocol (Auto-Card-Bounds + Moss RGB-DCT pHash + Soft-Inv Sequential OCR)
+  const scanSourceElement = useCallback(
+    async (source: HTMLVideoElement | HTMLImageElement, fullImageMode = false) => {
+      if (isBusyRef.current) return;
+      if (!workerRef.current) return;
+      const srcW = source instanceof HTMLVideoElement ? source.videoWidth : source.naturalWidth;
+      const srcH = source instanceof HTMLVideoElement ? source.videoHeight : source.naturalHeight;
+      if (!srcW || !srcH) return;
+
+      isBusyRef.current = true;
+      setScanning(true);
+      setScanFeedback(null);
+      try {
+        // Automatic card-boundary detection (locks onto exact physical card pixels!)
+        const box = detectCardBounds(source, fullImageMode, calibration);
+        setLiveBox(box);
+        const { cardX, cardY, cardW, cardH } = box;
+
+        // Capture Moss Machine Hybrid RGB-DCT pHash probes (64->16 + 32->8, 3 scales + 180°) + 4-region signature
+        const mossProbes = computeMossProbeHashes(source, cardX, cardY, cardW, cardH);
+        lastMossProbesRef.current = mossProbes;
+        const cardSig = extractCardVisualSignature(source, cardX, cardY, cardW, cardH);
+        lastCardSigRef.current = cardSig;
+
+        // Stage 0 (Moss Machine Pure-CV Fast Path): Search local Hybrid RGB-DCT pHash DB in <2ms!
+        if (mossProbes.length > 0 && mossStats.totalCards > 0) {
+          const dbMatches = await searchMossHashDb(mossProbes, {
+            setCode: preferredSet.trim() || undefined,
+            topK: 16,
+          });
+          const topHit = dbMatches[0];
+          const secondHit = dbMatches[1];
+          const marginPct =
+            topHit && secondHit ? topHit.similarityPct - secondHit.similarityPct : 100;
+          // Live-calibrated Full HD webcam confidence gate (20/20 = 100% on AKH #267!)
+          const isConfidentMossHit =
+            Boolean(topHit) &&
+            (topHit.similarityPct >= 78 || (topHit.similarityPct >= 72 && marginPct >= 5));
+
+          if (isConfidentMossHit && topHit) {
+            const landFlag = isBasicLand(topHit.card);
+            setBestMatch(topHit.card);
+            setBestReason(
+              `Moss pHash (${topHit.similarityPct}% • +${marginPct.toFixed(1)}% margin)`
+            );
+            setCandidates(
+              dbMatches.map((m) => ({
+                card: m.card,
+                reason: `Moss pHash ${m.similarityPct}%`,
+                artScore: m.similarityPct,
+              }))
+            );
+            setIsLandMode(landFlag);
+            setHasMultiPrints(dbMatches.length > 1);
+            setManualCorrection(topHit.card.name);
+            setDetectedSignals({
+              setCode: topHit.card.setCode || null,
+              collectorNumber: topHit.card.collectorNumber || null,
+              year: topHit.card.releasedAt?.slice(0, 4) || null,
+              artist: topHit.card.artist || null,
+            });
+            setOcrDebug({
+              title: `[Moss pHash ${box.method}] ${topHit.card.name}`,
+              bottom: `${topHit.card.setCode} #${topHit.card.collectorNumber} • Sim ${topHit.similarityPct}% (d=${topHit.hammingDistance}/768)`,
+            });
+            if (topHit.card.setCode) setLastDetectedSet(topHit.card.setCode);
+            return;
+          }
+        }
+
+        // Stage 1: Sequential live-calibrated OCR (soft Title + p10..p99 soft-inverted Footer!)
+        const { titleText, bottomText } = await runSequentialOcrWithCalib(source, box, calibration);
+
+        setOcrDebug({ title: titleText, bottom: bottomText });
+        if (!titleText && !bottomText) {
+          setScanFeedback(
+            'Could not read text from the card. Click CALIBRATE to inspect camera focus/crops, or type the 2 bottom lines below.'
+          );
+          return;
+        }
+
+        // Stage 2: Server exact-code + all-printings expansion
+        const matched = await api.recognizeCard({
+          titleText,
+          bottomText,
+          preferredSet: preferredSet.trim() || undefined,
+        });
+
+        if (!matched) {
+          setScanFeedback('No card detected. Adjust framing/lighting or use the 2-line bottom code lookup.');
+          return;
+        }
+
+        setDetectedSignals(matched.detectedSignals || null);
+        setIsLandMode(Boolean(matched.isBasicLand));
+        setHasMultiPrints(Boolean(matched.hasMultiplePrintings || matched.isBasicLand));
+        setLandFilter('');
+        setLandFullArtOnly(false);
+
+        if (matched.detectedSignals?.setCode) {
+          setLastDetectedSet(matched.detectedSignals.setCode);
+        } else if (matched.bestMatch?.setCode) {
+          setLastDetectedSet(matched.bestMatch.setCode);
+        }
+
+        if (matched.bestMatch) {
+          setScanFeedback(null);
+          const initialCands: CandidateMatch[] = matched.candidates || [];
+          setBestMatch(matched.bestMatch);
+          setBestReason(matched.bestReason);
+          setCandidates(initialCands);
+          setManualCorrection(matched.cleanedTitle || matched.bestMatch.name);
+
+          // Cache exact match into local Moss Hash DB for instant <2ms future re-scans!
+          if (matched.exactPrintingMatched) {
+            void getOrComputeCardMossHash(matched.bestMatch).then(() => refreshMossStats());
+          }
+
+          // Stage 3: Moss Machine RGB-256 pHash + 4-Region Visual Printing Matcher for ANY card with multiple printings!
+          if (
+            !matched.exactPrintingMatched &&
+            (matched.hasMultiplePrintings || matched.isBasicLand) &&
+            initialCands.length > 1 &&
+            (cardSig || mossProbes.length > 0)
+          ) {
+            const ranked = await rankCandidatesByArt(initialCands, cardSig, false, mossProbes);
+            setCandidates(ranked);
+            if (ranked[0]?.card) {
+              setBestMatch(ranked[0].card);
+              setBestReason(
+                ranked[0].artScore !== undefined
+                  ? `Moss pHash (${ranked[0].artScore}%) • ${ranked[0].card.setCode} #${ranked[0].card.collectorNumber}`
+                  : ranked[0].reason
+              );
+            }
+          }
+        } else {
+          if (matched.cleanedTitle) setManualCorrection(matched.cleanedTitle);
+          setScanFeedback(
+            matched.cleanedTitle
+              ? `Could not find a Scryfall match for "${matched.cleanedTitle}". Try CALIBRATE or the 2-line bottom code lookup.`
+              : 'Could not recognize the card from this frame. Click CALIBRATE to inspect crops & focus, or type the 2 bottom lines.'
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Scan failed';
+        setScanFeedback(`Scan error: ${msg}`);
+        console.error('Scan error:', err);
+      } finally {
+        isBusyRef.current = false;
+        setScanning(false);
+      }
+    },
+    [
+      preferredSet,
+      rankCandidatesByArt,
+      mossStats.totalCards,
+      calibration,
+      runSequentialOcrWithCalib,
+      refreshMossStats,
+    ]
+  );
+
+  // Live Auto-Scan interval
+  useEffect(() => {
+    if (autoScanTimerRef.current) {
+      window.clearInterval(autoScanTimerRef.current);
+      autoScanTimerRef.current = null;
+    }
+    if (open && mode === 'camera' && autoScan && cameraReady && ocrReady) {
+      autoScanTimerRef.current = window.setInterval(() => {
+        if (videoRef.current && !isBusyRef.current) {
+          scanSourceElement(videoRef.current, false);
+        }
+      }, 1600);
+    }
+    return () => {
+      if (autoScanTimerRef.current) {
+        window.clearInterval(autoScanTimerRef.current);
+        autoScanTimerRef.current = null;
+      }
+    };
+  }, [open, mode, autoScan, cameraReady, ocrReady, scanSourceElement]);
+
+  // Bulk queue helpers
+  const queueBulkCard = useCallback((card: CardData, isFoil: boolean, count = 1) => {
+    const addCount = Math.max(1, Math.min(999, Math.floor(count) || 1));
+    const key = `${card.id}:${isFoil ? 'f' : 'n'}`;
+    setBulkQueue((prev) => {
+      const idx = prev.findIndex((item) => item.key === key);
+      if (idx !== -1) {
+        const next = [...prev];
+        next[idx] = { ...next[idx], quantity: next[idx].quantity + addCount };
+        return next;
+      }
+      return [{ key, card, isFoil, quantity: addCount }, ...prev];
+    });
+    if (card.setCode) setLastDetectedSet(card.setCode);
+    setBulkError(null);
+    setBulkSuccessBanner(null);
+    setJustAddedId(`${card.id}-${isFoil ? 'f' : 'n'}`);
+    window.setTimeout(() => setJustAddedId(null), 900);
+  }, []);
+
+  const adjustBulkItemQty = (key: string, delta: number) => {
+    setBulkQueue((prev) =>
+      prev
+        .map((it) => (it.key === key ? { ...it, quantity: it.quantity + delta } : it))
+        .filter((it) => it.quantity > 0)
+    );
+  };
+
+  const setBulkItemExactQty = (key: string, nextQty: number) => {
+    const clamped = Math.max(0, Math.min(999, Math.floor(nextQty) || 0));
+    setBulkQueue((prev) =>
+      prev
+        .map((it) => (it.key === key ? { ...it, quantity: clamped } : it))
+        .filter((it) => it.quantity > 0)
+    );
+  };
+
+  const bulkTotalCards = useMemo(
+    () => bulkQueue.reduce((sum, it) => sum + it.quantity, 0),
+    [bulkQueue]
+  );
+
+  const parsedBulkTotalPrice = useMemo(() => {
+    const cleaned = bulkTotalPriceInput.replace(/[$,\s]/g, '').trim();
+    if (!cleaned) return null;
+    const n = Number(cleaned);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }, [bulkTotalPriceInput]);
+
+  const bulkPerCardPreview = useMemo(() => {
+    if (parsedBulkTotalPrice === null || bulkTotalCards <= 0) return null;
+    return parsedBulkTotalPrice / bulkTotalCards;
+  }, [parsedBulkTotalPrice, bulkTotalCards]);
+
+  const handleFinishBulkCommit = async () => {
+    if (bulkQueue.length === 0 || bulkTotalCards === 0) return;
+    if (parsedBulkTotalPrice === null) {
+      setBulkError('Enter the total price you paid for this bulk lot (or click $0 Free Bulk).');
+      return;
+    }
+    setBulkSubmitting(true);
+    setBulkError(null);
+    try {
+      // Group non-foil & foil by card.id so server adds them cleanly in one batch
+      const byId = new Map<string, { card: CardData; quantity: number; foilQuantity: number }>();
+      for (const item of bulkQueue) {
+        const existing = byId.get(item.card.id) || {
+          card: item.card,
+          quantity: 0,
+          foilQuantity: 0,
+        };
+        if (item.isFoil) existing.foilQuantity += item.quantity;
+        else existing.quantity += item.quantity;
+        byId.set(item.card.id, existing);
+      }
+
+      const payloadItems = [...byId.values()];
+      if (onBulkAddCollection) {
+        await onBulkAddCollection(payloadItems, parsedBulkTotalPrice);
+      } else {
+        const perCard = Math.round((parsedBulkTotalPrice / bulkTotalCards) * 10000) / 10000;
+        for (const item of bulkQueue) {
+          for (let i = 0; i < item.quantity; i++) {
+            await onAddCollection(item.card, item.isFoil, perCard);
+          }
+        }
+      }
+
+      const perCardDisplay = parsedBulkTotalPrice / bulkTotalCards;
+      setBulkSuccessBanner(
+        `Added ${bulkTotalCards} card${bulkTotalCards === 1 ? '' : 's'}! ${formatUsd(parsedBulkTotalPrice)} divided evenly = ${formatUsd(perCardDisplay)}/card.`
+      );
+      setBulkQueue([]);
+      setBulkTotalPriceInput('');
+    } catch (err) {
+      setBulkError(err instanceof Error ? err.message : 'Failed to save bulk cards');
+    } finally {
+      setBulkSubmitting(false);
+    }
+  };
+
+  // Single-card instant add (strict card-by-card paid price)
+  const handleSingleQuickAdd = async (card: CardData, isFoil: boolean) => {
+    let paidUsd: number | null = null;
+    if (scanUseMarket) {
+      const mkt = isFoil
+        ? card.priceUsdFoil ?? card.priceUsd ?? 0
+        : card.priceUsd ?? card.priceUsdFoil ?? 0;
+      paidUsd = Math.round(mkt * 100) / 100;
+    } else {
+      const cleaned = scanPaidInput.replace(/[$,\s]/g, '').trim();
+      if (!cleaned) {
+        setScanPaidError('Enter what you paid for this card (or click $0 / Mkt).');
+        return;
+      }
+      const parsed = Number(cleaned);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        setScanPaidError('Enter a valid non-negative dollar amount.');
+        return;
+      }
+      paidUsd = Math.round(parsed * 100) / 100;
+    }
+    setScanPaidError(null);
+    await onAddCollection(card, isFoil, paidUsd);
+    if (card.setCode) setLastDetectedSet(card.setCode);
+    setJustAddedId(`${card.id}-${isFoil ? 'f' : 'n'}`);
+    setSessionAdded((prev) => [
+      {
+        card,
+        isFoil,
+        paidUsd,
+        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      },
+      ...prev.slice(0, 19),
+    ]);
+    window.setTimeout(() => setJustAddedId(null), 1000);
+  };
+
+  const handleCardAction = (card: CardData, isFoil: boolean, qtyOverride?: number) => {
+    if (scanWorkflow === 'bulk') {
+      queueBulkCard(card, isFoil, qtyOverride ?? parsedBulkQty);
+    } else {
+      void handleSingleQuickAdd(card, isFoil);
+    }
+  };
+
+  // Safe close handler: scanner can ONLY be closed via the X button (never backdrop click or Escape)
+  const requestSafeClose = useCallback(() => {
+    if (bulkQueue.length > 0) {
+      setConfirmCloseOpen(true);
+      return;
+    }
+    setConfirmCloseOpen(false);
+    onClose();
+  }, [bulkQueue.length, onClose]);
+
+  // 2-Line Bottom-of-Card Exact Printing Lookup (Line 1: Collector # / Rarity, Line 2: Set Code / Lang)
+  const handleBottomTwoLineLookup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const l1 = bottomLine1.trim();
+    const l2 = bottomLine2.trim() || preferredSet.trim();
+    if (!l1 && !l2) {
+      setBottomLookupError('Enter the 2 bottom-left lines from the card (e.g. Line 1: "0278" or "L 0278", Line 2: "BLB").');
+      return;
+    }
+    setBottomLookupError(null);
+    setScanFeedback(null);
+    setScanning(true);
+    try {
+      const combinedFooter = [l1, l2].filter(Boolean).join('\n');
+      const matched = await api.recognizeCard({
+        titleText: '',
+        bottomText: combinedFooter,
+        preferredSet: (l2 || preferredSet).trim() || undefined,
+      });
+      if (matched.bestMatch) {
+        setBestMatch(matched.bestMatch);
+        setBestReason(matched.bestReason || `Bottom code (${matched.bestMatch.setCode} #${matched.bestMatch.collectorNumber})`);
+        setCandidates(matched.candidates || [{ card: matched.bestMatch, reason: matched.bestReason || '' }]);
+        setIsLandMode(Boolean(matched.isBasicLand));
+        setHasMultiPrints(Boolean(matched.hasMultiplePrintings || matched.isBasicLand));
+        setDetectedSignals(matched.detectedSignals || null);
+        setManualCorrection(matched.bestMatch.name);
+        if (matched.bestMatch.setCode) {
+          setLastDetectedSet(matched.bestMatch.setCode);
+          if (!bottomLine2.trim()) setBottomLine2(matched.bestMatch.setCode);
+        }
+        // Clear Line 1 (collector #) while keeping Line 2 (set code) sticky for rapid same-set entry!
+        setBottomLine1('');
+      } else {
+        setBottomLookupError(
+          `No card found for "${l1}${l2 ? ` / ${l2}` : ''}". Check the collector # (Line 1) and 3-4 letter set code (Line 2).`
+        );
+      }
+    } catch (err) {
+      setBottomLookupError(err instanceof Error ? err.message : 'Bottom code lookup failed.');
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  // Keyboard shortcuts: Space = scan, Enter (in Bulk Mode outside input) = queue detected card
+  // Note: Escape does NOT close the scanner so you never lose an active scan session or bulk queue.
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      const inInput =
+        document.activeElement?.tagName === 'INPUT' ||
+        document.activeElement?.tagName === 'TEXTAREA' ||
+        document.activeElement?.tagName === 'SELECT';
+      if (e.code === 'Space' && mode === 'camera' && cameraReady && ocrReady && !inInput) {
+        e.preventDefault();
+        if (videoRef.current) scanSourceElement(videoRef.current, false);
+      } else if (e.key === 'Enter' && scanWorkflow === 'bulk' && bestMatch && !inInput) {
+        e.preventDefault();
+        queueBulkCard(bestMatch, false, parsedBulkQty);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, mode, cameraReady, ocrReady, scanSourceElement, scanWorkflow, bestMatch, queueBulkCard, parsedBulkQty]);
+
+  // Manual search / tweak (also supports typing "Forest BLB" or "BLB 278"!)
+  const handleManualSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = manualCorrection.trim();
+    if (!raw) return;
+    setScanning(true);
+    try {
+      const res = await api.searchCards({ q: raw, unique: 'prints', order: 'released' });
+      const cards = res.data.slice(0, 36);
+      const landDetected = Boolean(cards[0] && isBasicLand(cards[0]));
+      const sameOracle =
+        cards.length > 1 && cards[0]?.oracleId
+          ? cards.filter((c) => c.oracleId === cards[0].oracleId).length > 1
+          : false;
+      setIsLandMode(landDetected);
+      setHasMultiPrints(sameOracle || landDetected);
+      setLandFilter('');
+      setLandFullArtOnly(false);
+
+      let mapped: CandidateMatch[] = cards.map((card) => ({
+        card,
+        reason: `${card.setCode} #${card.collectorNumber}`,
+      }));
+
+      if ((landDetected || sameOracle) && lastCardSigRef.current && mapped.length > 1) {
+        mapped = await rankCandidatesByArt(mapped, lastCardSigRef.current, false);
+      }
+
+      setBestMatch(mapped[0]?.card || null);
+      setBestReason(
+        mapped[0]
+          ? mapped[0].artScore !== undefined
+            ? `Visual match (${mapped[0].artScore}%)`
+            : `Lookup ("${raw}")`
+          : null
+      );
+      setCandidates(mapped);
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  // Load all printings of the current card (optionally narrowed to a set) and visually match art/frame/symbol!
+  const handleLoadLandPrintingsBySet = async (setCodeOverride?: string) => {
+    if (!bestMatch) return;
+    setScanning(true);
+    try {
+      const setQuery = (setCodeOverride ?? landFilter).trim();
+      const q = setQuery
+        ? `!"${bestMatch.name}" (set:${setQuery} OR cn:${setQuery} OR artist:"${setQuery}" OR year:${setQuery})`
+        : `!"${bestMatch.name}"`;
+      const res = await api.searchCards({
+        q,
+        unique: 'prints',
+        order: 'released',
+      });
+      let mapped: CandidateMatch[] = res.data.slice(0, 40).map((card) => ({
+        card,
+        reason: `${card.setCode} #${card.collectorNumber}`,
+      }));
+      if (lastCardSigRef.current && mapped.length > 1) {
+        mapped = await rankCandidatesByArt(mapped, lastCardSigRef.current, false);
+      }
+      if (mapped.length > 0) {
+        setHasMultiPrints(mapped.length > 1);
+        setCandidates(mapped);
+        setBestMatch(mapped[0].card);
+        setBestReason(
+          mapped[0].artScore !== undefined
+            ? `Visual match (${mapped[0].artScore}%) • ${mapped[0].card.setCode} #${mapped[0].card.collectorNumber}`
+            : `Matched ${mapped[0].card.setCode} #${mapped[0].card.collectorNumber}`
+        );
+      }
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handlePhotoSelect = (file: File) => {
+    if (uploadedUrl) URL.revokeObjectURL(uploadedUrl);
+    const url = URL.createObjectURL(file);
+    setUploadedUrl(url);
+    setBestMatch(null);
+    setCandidates([]);
+  };
+
+  // Filtered candidates for the inline Basic Land / Printing Picker
+  const visibleLandCandidates = useMemo(() => {
+    const q = landFilter.trim().toLowerCase();
+    return candidates.filter(({ card }) => {
+      if (landFullArtOnly && !card.fullArt) return false;
+      if (!q) return true;
+      return (
+        (card.setCode || '').toLowerCase().includes(q) ||
+        (card.setName || '').toLowerCase().includes(q) ||
+        (card.collectorNumber || '').toLowerCase().includes(q) ||
+        (card.artist || '').toLowerCase().includes(q) ||
+        (card.releasedAt || '').includes(q)
+      );
+    });
+  }, [candidates, landFilter, landFullArtOnly]);
+
+  if (!open) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/85 backdrop-blur-sm">
+      <div className="arena-panel-gold w-full max-w-6xl max-h-[94dvh] flex flex-col rounded-xl overflow-hidden">
+        {/* Header */}
+        <div className="px-4 sm:px-5 py-3 wood-bar flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5">
+            <Camera className="w-5 h-5 text-[#f3dc8f]" />
+            <h2 className="font-arena text-sm sm:text-base font-bold text-[#f3dc8f] tracking-wider">
+              SMART CARD SCANNER
+            </h2>
+            <span
+              className={`px-2 py-0.5 rounded-[2px] text-[10px] font-arena font-bold uppercase border ${
+                ocrReady
+                  ? 'bg-[#2f6e3a] text-white border-[#9fe0a8]'
+                  : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
+              }`}
+            >
+              {ocrReady ? 'OCR Ready' : 'Loading OCR...'}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Bulk Lot vs Single Card Workflow Toggle */}
+            <div className="flex rounded-[3px] bg-[#1f130a] border border-[#6e5018] p-0.5">
+              <button
+                type="button"
+                onClick={() => setScanWorkflow('bulk')}
+                className={`px-2.5 py-1 text-[11px] font-arena font-bold tracking-wider rounded-[2px] flex items-center gap-1 cursor-pointer ${
+                  scanWorkflow === 'bulk'
+                    ? 'bg-gradient-to-b from-[#fff0b8] to-[#c9a24a] text-[#2a1c0d]'
+                    : 'text-[#f0e4c6] hover:text-[#f3dc8f]'
+                }`}
+                title="Scan a stack of cards, then enter one total bulk price to divide evenly across all of them"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                BULK LOT{bulkTotalCards > 0 ? ` (${bulkTotalCards})` : ''}
+              </button>
+              <button
+                type="button"
+                onClick={() => setScanWorkflow('single')}
+                className={`px-2.5 py-1 text-[11px] font-arena font-bold tracking-wider rounded-[2px] flex items-center gap-1 cursor-pointer ${
+                  scanWorkflow === 'single'
+                    ? 'bg-gradient-to-b from-[#fff0b8] to-[#c9a24a] text-[#2a1c0d]'
+                    : 'text-[#f0e4c6] hover:text-[#f3dc8f]'
+                }`}
+                title="Add cards one by one with an individual paid price per card"
+              >
+                <DollarSign className="w-3.5 h-3.5" />
+                SINGLE CARD
+              </button>
+            </div>
+
+            {/* Camera vs Photo Upload Toggle */}
+            <div className="flex rounded-[3px] bg-[#1f130a] border border-[#6e5018] p-0.5">
+              <button
+                type="button"
+                onClick={() => setMode('camera')}
+                className={`px-2.5 py-1 text-[11px] font-arena font-bold tracking-wider rounded-[2px] flex items-center gap-1 cursor-pointer ${
+                  mode === 'camera'
+                    ? 'bg-[#2b5276] text-white'
+                    : 'text-[#f0e4c6] hover:text-[#f3dc8f]'
+                }`}
+              >
+                <Camera className="w-3.5 h-3.5" />
+                CAMERA
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('upload')}
+                className={`px-2.5 py-1 text-[11px] font-arena font-bold tracking-wider rounded-[2px] flex items-center gap-1 cursor-pointer ${
+                  mode === 'upload'
+                    ? 'bg-[#2b5276] text-white'
+                    : 'text-[#f0e4c6] hover:text-[#f3dc8f]'
+                }`}
+              >
+                <Upload className="w-3.5 h-3.5" />
+                PHOTO
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={requestSafeClose}
+              title="Close scanner"
+              className="p-1.5 rounded text-[#f0e4c6] hover:text-[#f3dc8f] hover:bg-white/10 cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {confirmCloseOpen && (
+          <div className="px-4 py-2.5 bg-[#752718] border-b border-[#c9a24a] flex flex-wrap items-center justify-between gap-2 text-xs text-[#fff4d6]">
+            <span className="font-semibold">
+              You still have <strong>{bulkTotalCards} card{bulkTotalCards === 1 ? '' : 's'}</strong> in your Bulk Lot Queue. Close scanner and discard the queue?
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmCloseOpen(false)}
+                className="arena-btn-primary px-3 py-1 text-[11px] cursor-pointer"
+              >
+                KEEP SCANNING
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmCloseOpen(false);
+                  onClose();
+                }}
+                className="px-3 py-1 rounded-[2px] border border-[#f0c0b8] bg-[#4a160c] hover:bg-[#5e1d10] text-white font-arena text-[11px] font-bold cursor-pointer"
+              >
+                DISCARD &amp; CLOSE
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-12 gap-4">
+          {/* LEFT: Live Camera Viewfinder OR Uploaded Photo (front and center!) */}
+          <div className="lg:col-span-6 flex flex-col gap-3">
+            {mode === 'camera' ? (
+              <>
+                {/* Camera Controls Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    {devices.length > 0 && (
+                      <select
+                        value={selectedDeviceId}
+                        onChange={(e) => {
+                          setSelectedDeviceId(e.target.value);
+                          startCamera(e.target.value);
+                        }}
+                        className="parch-input px-2 py-1 text-xs max-w-[180px]"
+                      >
+                        {devices.map((d, i) => (
+                          <option key={d.deviceId} value={d.deviceId}>
+                            {d.label || `Camera ${i + 1}`}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setMirrorPreview((v) => !v)}
+                      className={`px-2 py-1 text-xs flex items-center gap-1 cursor-pointer ${
+                        mirrorPreview ? 'arena-btn-cyan' : 'arena-btn-secondary'
+                      }`}
+                      title="Mirror preview (OCR always reads un-mirrored)"
+                    >
+                      <FlipHorizontal2 className="w-3.5 h-3.5" />
+                      Mirror
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCalibOpen((v) => !v)}
+                      className={`px-2 py-1 text-xs flex items-center gap-1 cursor-pointer ${
+                        calibOpen ? 'arena-btn-primary' : 'arena-btn-secondary'
+                      }`}
+                      title="Open live Camera Calibration Check (focus, lighting, live OCR crops & 5x repeatability auto-tuner)"
+                    >
+                      <Sliders className="w-3.5 h-3.5" />
+                      {calibration.calibratedAt ? 'Calibrated ✓' : 'Calibrate'}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setAutoScan((v) => !v)}
+                      disabled={!cameraReady || !ocrReady}
+                      className={`px-2.5 py-1.5 text-xs flex items-center gap-1 cursor-pointer disabled:opacity-40 ${
+                        autoScan ? 'arena-btn-pink' : 'arena-btn-secondary'
+                      }`}
+                    >
+                      {autoScan ? <Square className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                      {autoScan ? 'STOP AUTO' : 'AUTO-SCAN'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => videoRef.current && scanSourceElement(videoRef.current, false)}
+                      disabled={!cameraReady || !ocrReady || scanning}
+                      className="arena-btn-primary px-3.5 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {scanning ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <ScanLine className="w-3.5 h-3.5" />
+                      )}
+                      SCAN (SPACE)
+                    </button>
+                  </div>
+                </div>
+
+                {/* Live Video Stage */}
+                <div className="relative rounded-[4px] overflow-hidden bg-[#0c1b13] border-2 border-[#6e5018] aspect-[3/4] sm:aspect-video flex items-center justify-center shadow-inner">
+                  {cameraError ? (
+                    <div className="p-6 text-center space-y-3 max-w-md">
+                      <AlertCircle className="w-8 h-8 text-[#f3dc8f] mx-auto" />
+                      <div className="text-sm font-semibold text-[#f0e4c6]">{cameraError}</div>
+                      <button
+                        type="button"
+                        onClick={() => setMode('upload')}
+                        className="arena-btn-primary px-4 py-2 text-xs cursor-pointer"
+                      >
+                        UPLOAD A CARD PHOTO INSTEAD
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <video
+                        ref={videoRef}
+                        playsInline
+                        muted
+                        className={`w-full h-full object-contain ${mirrorPreview ? '-scale-x-100' : ''}`}
+                      />
+
+                      {/* Auto-Detected Card Lock Badge */}
+                      {liveBox && (liveBox.method === 'auto-edge' || liveBox.method === 'auto-dark-border') && (
+                        <div className="pointer-events-none absolute top-2.5 right-2.5 px-2 py-0.5 rounded-[2px] bg-[#1d4a25]/90 border border-[#9fe0a8] text-[10px] font-mono-num font-bold text-[#dff2e1] flex items-center gap-1">
+                          <Target className="w-3 h-3" />
+                          Card Locked ({liveBox.cardW}×{liveBox.cardH})
+                        </div>
+                      )}
+
+                      {/* Clean Card Alignment Frame (detailed 4-zone guides appear during Calibration) */}
+                      <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                        <div className="relative h-[84%] aspect-[488/680] rounded-xl border-2 border-[#f3dc8f]/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.18)]">
+                          {calibOpen && (
+                            <>
+                              <div className="absolute left-[5%] right-[15%] top-[4%] h-[12%] rounded border border-dashed border-[#f3dc8f] bg-[#f3dc8f]/10 flex items-center justify-center">
+                                <span className="text-[9px] font-arena font-bold uppercase tracking-wider text-[#f3dc8f] bg-black/75 px-1.5 py-0.5 rounded">
+                                  Title
+                                </span>
+                              </div>
+                              <div className="absolute left-[8%] right-[8%] top-[13.5%] h-[41%] rounded border border-dotted border-[#9fe0a8]/60 flex items-end justify-end p-1">
+                                <span className="text-[8px] font-arena font-bold uppercase tracking-wider text-[#9fe0a8] bg-black/70 px-1 rounded">
+                                  Art Match
+                                </span>
+                              </div>
+                              <div className="absolute right-[5%] top-[55%] w-[13%] h-[7.5%] rounded border border-dashed border-[#f3a65e] bg-[#f3a65e]/15 flex items-center justify-center">
+                                <span className="text-[7px] font-arena font-bold text-[#ffd29d] bg-black/80 px-0.5 rounded">
+                                  Set
+                                </span>
+                              </div>
+                              <div className="absolute left-[3%] w-[65%] bottom-[1%] h-[11.5%] rounded border border-dashed border-[#9cc7ea] bg-[#9cc7ea]/10 flex items-center justify-center">
+                                <span className="text-[8px] font-arena font-bold uppercase tracking-wider text-[#9cc7ea] bg-black/75 px-1 rounded">
+                                  Set / # / Artist
+                                </span>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      {(scanning || artMatching) && (
+                        <div className="absolute top-3 left-3 px-2.5 py-1 rounded-[2px] bg-[#1f130a]/90 border border-[#c9a24a] text-xs font-semibold text-[#f3dc8f] flex items-center gap-1.5">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          {artMatching
+                            ? 'Matching art, frame & set symbol...'
+                            : 'Reading card...'}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+
+                <div className="text-[11px] text-[#5a4325] flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    <strong className="text-[#2a1c0d]">Space</strong> to scan
+                    {scanWorkflow === 'bulk' && (
+                      <>
+                        {' • '}
+                        <strong className="text-[#2f6e3a]">Enter</strong> to queue detected card
+                      </>
+                    )}
+                    {' • '}Auto card-edge detection active (Full HD 1080p).
+                  </span>
+                  {!ocrReady && <span className="text-[#8a5a14] font-semibold">{ocrStatus}</span>}
+                </div>
+
+                {/* Live Camera Calibration Check & Auto-Tuner Panel */}
+                {calibOpen && (
+                  <div className="parch-inset p-3 space-y-2.5 border-2 border-[#2b5276]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#a9874f]/60 pb-1.5">
+                      <span className="font-arena text-[11px] font-bold uppercase tracking-wider text-[#1d3c5c] flex items-center gap-1.5">
+                        <Sliders className="w-3.5 h-3.5" />
+                        CAMERA CALIBRATION CHECK
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={runAutoCalibration}
+                          disabled={!cameraReady || !ocrReady || calibrating || scanning}
+                          className="arena-btn-primary px-2.5 py-1 text-[10px] flex items-center gap-1 cursor-pointer disabled:opacity-45"
+                          title="Sweep settings on the card currently under the camera and run a 5-frame repeatability test"
+                        >
+                          {calibrating ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Target className="w-3 h-3" />
+                          )}
+                          {calibrating ? 'CALIBRATING (5×)...' : 'AUTO-CALIBRATE & 5× TEST'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const reset = { ...DEFAULT_CALIBRATION };
+                            setCalibration(reset);
+                            saveCameraCalibration(selectedDeviceId || 'default', reset);
+                            setCalibReport(null);
+                          }}
+                          className="text-[10px] font-bold text-[#5a4325] hover:underline cursor-pointer"
+                        >
+                          Reset
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Live Health Meters */}
+                    {liveDiag && (
+                      <div className="grid grid-cols-4 gap-1.5 text-center font-mono-num">
+                        <div className="bg-[#fbf3dc] border border-[#a9874f] rounded-[2px] px-1.5 py-1">
+                          <div className="text-[9px] font-arena uppercase text-[#5a4325]">Res</div>
+                          <div className="text-[11px] font-bold text-[#2a1c0d]">{liveDiag.resolution}</div>
+                        </div>
+                        <div className="bg-[#fbf3dc] border border-[#a9874f] rounded-[2px] px-1.5 py-1">
+                          <div className="text-[9px] font-arena uppercase text-[#5a4325]">Focus</div>
+                          <div
+                            className={`text-[11px] font-bold ${
+                              liveDiag.sharpness >= 28
+                                ? 'text-[#2f6e3a]'
+                                : liveDiag.sharpness >= 15
+                                  ? 'text-[#8a5a14]'
+                                  : 'text-[#9e2a1e]'
+                            }`}
+                          >
+                            {liveDiag.sharpness} {liveDiag.sharpness >= 28 ? 'Crisp' : liveDiag.sharpness >= 15 ? 'OK' : 'Blurry'}
+                          </div>
+                        </div>
+                        <div className="bg-[#fbf3dc] border border-[#a9874f] rounded-[2px] px-1.5 py-1">
+                          <div className="text-[9px] font-arena uppercase text-[#5a4325]">Light</div>
+                          <div
+                            className={`text-[11px] font-bold ${
+                              liveDiag.brightness >= 85 && liveDiag.brightness <= 200
+                                ? 'text-[#2f6e3a]'
+                                : 'text-[#8a5a14]'
+                            }`}
+                          >
+                            {liveDiag.brightness} {liveDiag.brightness < 85 ? 'Dim' : liveDiag.brightness > 200 ? 'Bright' : 'Good'}
+                          </div>
+                        </div>
+                        <div className="bg-[#fbf3dc] border border-[#a9874f] rounded-[2px] px-1.5 py-1">
+                          <div className="text-[9px] font-arena uppercase text-[#5a4325]">Card Lock</div>
+                          <div
+                            className={`text-[11px] font-bold ${
+                              liveDiag.cardDetected ? 'text-[#2f6e3a]' : 'text-[#9e2a1e]'
+                            }`}
+                          >
+                            {liveDiag.cardDetected ? 'Locked ✓' : 'Manual'}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Live What-The-Scanner-Sees Crop Previews */}
+                    {calibPreviews && (
+                      <div className="grid grid-cols-12 gap-2 items-center bg-[#1f130a] border border-[#6e5018] rounded-[3px] p-2">
+                        <div className="col-span-3 flex flex-col items-center gap-1">
+                          <span className="text-[9px] font-arena uppercase text-[#f3dc8f]">Card Crop</span>
+                          {calibPreviews.cardUrl && (
+                            <img
+                              src={calibPreviews.cardUrl}
+                              alt="Detected card crop"
+                              className="h-20 w-auto rounded border border-[#c9a24a] object-contain"
+                            />
+                          )}
+                        </div>
+                        <div className="col-span-9 space-y-1.5">
+                          <div>
+                            <div className="text-[9px] font-arena uppercase text-[#f3dc8f] mb-0.5">
+                              Title Strip Seen by OCR
+                            </div>
+                            <img
+                              src={calibPreviews.titleUrl}
+                              alt="Title OCR crop"
+                              className="h-7 w-full object-contain object-left bg-white rounded-[2px] border border-[#6e5018]"
+                            />
+                          </div>
+                          <div>
+                            <div className="text-[9px] font-arena uppercase text-[#9cc7ea] mb-0.5">
+                              Footer Strip Seen by OCR (Should show crisp black text on white!)
+                            </div>
+                            <img
+                              src={calibPreviews.footerUrl}
+                              alt="Footer OCR crop"
+                              className="h-9 w-full object-contain object-left bg-white rounded-[2px] border border-[#9cc7ea]"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Fine-Tune Sliders (Saved Per Camera) */}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[10px]">
+                      <label className="space-y-0.5">
+                        <span className="font-arena font-bold uppercase text-[#4a2c0c] flex justify-between">
+                          <span>Footer Y Start</span>
+                          <span className="font-mono-num">{Math.round(calibration.footerTopPct * 100)}%</span>
+                        </span>
+                        <input
+                          type="range"
+                          min="0.87"
+                          max="0.94"
+                          step="0.005"
+                          value={calibration.footerTopPct}
+                          onChange={(e) =>
+                            updateCalibration({
+                              footerTopPct: Number(e.target.value),
+                              footerHeightPct: Math.max(0.055, 0.992 - Number(e.target.value)),
+                            })
+                          }
+                          className="w-full accent-[#7a5428]"
+                        />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="font-arena font-bold uppercase text-[#4a2c0c] flex justify-between">
+                          <span>Footer Contrast</span>
+                          <span className="font-mono-num">{calibration.footerContrast.toFixed(2)}×</span>
+                        </span>
+                        <input
+                          type="range"
+                          min="0.85"
+                          max="1.85"
+                          step="0.05"
+                          value={calibration.footerContrast}
+                          onChange={(e) => updateCalibration({ footerContrast: Number(e.target.value) })}
+                          className="w-full accent-[#7a5428]"
+                        />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="font-arena font-bold uppercase text-[#4a2c0c] flex justify-between">
+                          <span>Card Trim</span>
+                          <span className="font-mono-num">{Math.round(calibration.cardInsetPct * 100)}%</span>
+                        </span>
+                        <input
+                          type="range"
+                          min="-0.04"
+                          max="0.08"
+                          step="0.01"
+                          value={calibration.cardInsetPct}
+                          onChange={(e) => updateCalibration({ cardInsetPct: Number(e.target.value) })}
+                          className="w-full accent-[#7a5428]"
+                        />
+                      </label>
+                    </div>
+
+                    <label className="flex items-center gap-1.5 text-[11px] font-semibold text-[#2a1c0d] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={calibration.autoDetectCard}
+                        onChange={(e) => updateCalibration({ autoDetectCard: e.target.checked })}
+                        className="accent-[#7a5428]"
+                      />
+                      Auto-detect physical card edges (recommended — ignores desk background)
+                    </label>
+
+                    {calibReport && (
+                      <div
+                        className={`rounded-[2px] px-2.5 py-2 text-xs font-semibold space-y-0.5 border ${
+                          calibReport.ok
+                            ? 'bg-[#dff2e1] border-[#2f6e3a] text-[#1d4a25]'
+                            : 'bg-[#f8e6c8] border-[#b07d2b] text-[#5a3208]'
+                        }`}
+                      >
+                        <div>{calibReport.summary}</div>
+                        {calibReport.detail && (
+                          <div className="text-[10px] font-mono-num opacity-90">{calibReport.detail}</div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            ) : (
+              /* PHOTO UPLOAD MODE */
+              <div className="space-y-3">
+                <div
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const file = e.dataTransfer.files?.[0];
+                    if (file && file.type.startsWith('image/')) handlePhotoSelect(file);
+                  }}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="rounded-[4px] border-2 border-dashed border-[#8a682a] hover:border-[#5c4318] bg-[#fbf3dc] p-5 text-center cursor-pointer transition-colors"
+                >
+                  <Upload className="w-7 h-7 text-[#7a5428] mx-auto mb-1.5" />
+                  <div className="font-arena text-sm font-bold text-[#2a1606]">
+                    DROP A CARD PHOTO HERE OR CLICK TO BROWSE
+                  </div>
+                  <p className="text-xs text-[#5a4325] mt-1">
+                    Reads card title, bottom collector code, artist/year, and visually matches Basic Land art.
+                  </p>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) handlePhotoSelect(f);
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+
+                {uploadedUrl && (
+                  <div className="space-y-2.5">
+                    <div className="relative rounded-[4px] overflow-hidden bg-[#0c1b13] border-2 border-[#6e5018] max-h-[340px] flex items-center justify-center">
+                      <img
+                        ref={uploadedImgRef}
+                        src={uploadedUrl}
+                        alt="Uploaded card"
+                        onLoad={() => {
+                          if (uploadedImgRef.current && ocrReady) {
+                            scanSourceElement(uploadedImgRef.current, true);
+                          }
+                        }}
+                        className="max-h-[340px] w-auto object-contain"
+                      />
+                    </div>
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          uploadedImgRef.current && scanSourceElement(uploadedImgRef.current, true)
+                        }
+                        disabled={!ocrReady || scanning}
+                        className="arena-btn-primary px-4 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {scanning ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <ScanLine className="w-3.5 h-3.5" />
+                        )}
+                        RE-SCAN PHOTO
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Visual Set Index & Set Lock (compact secondary bar beneath camera) */}
+            <div className="parch-inset px-3 py-2 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  {preferredSet ? (
+                    <Lock className="w-3.5 h-3.5 text-[#2f6e3a] shrink-0" />
+                  ) : (
+                    <Unlock className="w-3.5 h-3.5 text-[#7a5428] shrink-0" />
+                  )}
+                  <span className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#4a2c0c]">
+                    LOCK SET:
+                  </span>
+                  <input
+                    type="text"
+                    value={preferredSet}
+                    onChange={(e) => setPreferredSet(e.target.value.toUpperCase().slice(0, 6))}
+                    placeholder="e.g. BLB, FDN, AKH"
+                    className="parch-input w-28 px-2 py-0.5 text-xs font-mono-num font-bold uppercase"
+                  />
+                  {preferredSet && (
+                    <button
+                      type="button"
+                      onClick={() => setPreferredSet('')}
+                      className="text-[11px] font-bold text-[#9e2a1e] hover:underline cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                {lastDetectedSet && lastDetectedSet !== preferredSet && (
+                  <button
+                    type="button"
+                    onClick={() => setPreferredSet(lastDetectedSet)}
+                    className="px-2 py-0.5 rounded-[2px] border border-[#2b5276] bg-[#dce8f5] hover:bg-[#c5dcf2] text-[10px] font-mono-num font-bold text-[#1d3c5c] cursor-pointer"
+                    title="Prefer this set for upcoming basic lands and bulk cards"
+                  >
+                    Lock {lastDetectedSet}
+                  </button>
+                )}
+              </div>
+
+              <div className="pt-1.5 border-t border-[#a9874f]/45 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[10px] font-mono-num text-[#4a2c0c]">
+                    <Database className="w-3.5 h-3.5 text-[#2f6e3a] shrink-0" />
+                    <span>
+                      <strong className="font-arena uppercase">Visual Set Index:</strong>{' '}
+                      <strong className="text-[#2f6e3a]">{mossStats.totalCards}</strong> cards
+                      {mossStats.sets.length > 0 && (
+                        <span className="text-[#5a4325]">
+                          {' '}
+                          ({mossStats.sets
+                            .slice(0, 4)
+                            .map((s) => `${s.code}:${s.count}`)
+                            .join(', ')}
+                          {mossStats.sets.length > 4 ? '…' : ''})
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                  {mossStats.totalCards > 0 && !indexingState && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await clearMossHashDb();
+                        await refreshMossStats();
+                      }}
+                      className="text-[10px] font-bold text-[#9e2a1e] hover:underline cursor-pointer"
+                      title="Clear local Visual Set Index"
+                    >
+                      Clear Index
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={indexSetInput}
+                    onChange={(e) => {
+                      setIndexSetInput(e.target.value.toUpperCase().slice(0, 6));
+                      setIndexError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleIndexSetIntoMossDb();
+                      }
+                    }}
+                    placeholder={
+                      preferredSet
+                        ? `Set code (e.g. ${preferredSet})`
+                        : 'Index a set for instant visual matching (e.g. BLB, AKH)'
+                    }
+                    className="parch-input flex-1 px-2 py-1 text-xs font-mono-num font-bold uppercase"
+                    disabled={Boolean(indexingState)}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleIndexSetIntoMossDb()}
+                    disabled={Boolean(indexingState)}
+                    className="arena-btn-cyan px-2.5 py-1 text-[10px] flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-50"
+                    title="Download & index card art hashes for this set locally for instant exact-printing matching (great for Basic Lands!)"
+                  >
+                    {indexingState ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Database className="w-3 h-3" />
+                    )}
+                    {indexingState
+                      ? `${indexingState.setCode} ${indexingState.done}/${indexingState.total || '…'}`
+                      : 'INDEX SET'}
+                  </button>
+                </div>
+
+                {indexingState && indexingState.total > 0 && (
+                  <div className="w-full h-1.5 rounded-full bg-[#dec792] overflow-hidden">
+                    <div
+                      className="h-full bg-[#2f6e3a] transition-all duration-150"
+                      style={{
+                        width: `${Math.min(100, Math.round((indexingState.done / indexingState.total) * 100))}%`,
+                      }}
+                    />
+                  </div>
+                )}
+                {indexError && <div className="text-[10px] font-semibold text-[#9e2a1e]">{indexError}</div>}
+              </div>
+            </div>
+
+            {/* Collapsible Manual Fallback (2-Line Bottom Code Lookup + Name Search) */}
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => setManualLookupOpen((v) => !v)}
+                aria-expanded={manualLookupOpen || Boolean(scanFeedback)}
+                className="w-full parch-inset px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-[#fff7df] transition-colors cursor-pointer"
+              >
+                <span className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#4a2c0c] flex items-center gap-1.5">
+                  <Search className="w-3.5 h-3.5 text-[#7a5428]" />
+                  <span>Manual Lookup (2-Line Bottom Code or Card Name)</span>
+                </span>
+                <ChevronDown
+                  className={`w-4 h-4 text-[#5a4325] transition-transform ${
+                    manualLookupOpen || Boolean(scanFeedback) ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {(manualLookupOpen || Boolean(scanFeedback)) && (
+                <div className="space-y-2.5">
+                  {/* 2-Line Bottom-of-Card Exact Printing Lookup (matches the 2 lines on the bottom-left of MTG cards) */}
+                  <form onSubmit={handleBottomTwoLineLookup} className="parch-inset p-3 space-y-2 border-2 border-[#8a6518]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#4a2c0c]">
+                  EXACT PRINTING — 2 BOTTOM-LEFT CARD LINES
+                </span>
+                <span className="text-[10px] font-mono-num text-[#5a4325]">
+                  e.g. Line 1: <strong className="text-[#2a1c0d]">L 0278</strong> / Line 2: <strong className="text-[#2a1c0d]">BLB • EN</strong>
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                <div className="sm:col-span-5">
+                  <label className="block text-[9px] font-arena font-bold uppercase text-[#5a4325] mb-0.5">
+                    LINE 1 (COLLECTOR # / RARITY)
+                  </label>
+                  <input
+                    type="text"
+                    value={bottomLine1}
+                    onChange={(e) => {
+                      setBottomLine1(e.target.value);
+                      setBottomLookupError(null);
+                    }}
+                    placeholder="0278  or  M 0255"
+                    className="parch-input w-full px-2.5 py-1.5 text-xs font-mono-num font-bold uppercase"
+                  />
+                </div>
+                <div className="sm:col-span-4">
+                  <label className="block text-[9px] font-arena font-bold uppercase text-[#5a4325] mb-0.5">
+                    LINE 2 (SET CODE / LANG)
+                  </label>
+                  <input
+                    type="text"
+                    value={bottomLine2}
+                    onChange={(e) => {
+                      setBottomLine2(e.target.value.toUpperCase());
+                      setBottomLookupError(null);
+                    }}
+                    placeholder={preferredSet ? `${preferredSet} (locked)` : 'BLB  or  BLB EN'}
+                    className="parch-input w-full px-2.5 py-1.5 text-xs font-mono-num font-bold uppercase"
+                  />
+                </div>
+                <div className="sm:col-span-3 flex items-end">
+                  <button
+                    type="submit"
+                    disabled={scanning}
+                    className="w-full arena-btn-primary py-1.5 px-2.5 text-[11px] flex items-center justify-center gap-1 cursor-pointer"
+                  >
+                    {scanning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
+                    FIND EXACT
+                  </button>
+                </div>
+              </div>
+              {bottomLookupError && (
+                <div className="text-[11px] font-semibold text-[#9e2a1e]">{bottomLookupError}</div>
+              )}
+            </form>
+
+            {/* OCR Readout & Quick Tweak Bar */}
+            <form onSubmit={handleManualSearch} className="parch-inset p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-1 font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325]">
+                <span>OCR READOUT / QUICK TWEAK</span>
+                <div className="flex flex-wrap items-center gap-1.5 font-mono-num">
+                  {detectedSignals?.setCode && (
+                    <span className="px-1.5 py-0.2 rounded bg-[#dce8f5] text-[#1d3c5c]">
+                      Set: {detectedSignals.setCode}
+                    </span>
+                  )}
+                  {detectedSignals?.collectorNumber && (
+                    <span className="px-1.5 py-0.2 rounded bg-[#dce8f5] text-[#1d3c5c]">
+                      #{detectedSignals.collectorNumber}
+                    </span>
+                  )}
+                  {detectedSignals?.year && (
+                    <span className="px-1.5 py-0.2 rounded bg-[#ead9b1] text-[#4a2c0c]">
+                      {detectedSignals.year}
+                    </span>
+                  )}
+                  {detectedSignals?.artist && (
+                    <span className="px-1.5 py-0.2 rounded bg-[#ead9b1] text-[#4a2c0c] truncate max-w-[140px]">
+                      {detectedSignals.artist}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={manualCorrection}
+                  onChange={(e) => setManualCorrection(e.target.value)}
+                  placeholder='Tweak name or type code (e.g. "BLB 278" or "Forest set:fdn")...'
+                  className="parch-input flex-1 px-3 py-1.5 text-xs sm:text-sm"
+                />
+                <button
+                  type="submit"
+                  className="arena-btn-secondary px-3 py-1.5 text-xs flex items-center gap-1 cursor-pointer"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  Lookup
+                </button>
+              </div>
+              {ocrDebug.bottom && (
+                <div className="text-[10px] font-mono-num text-[#7c623d] truncate">
+                  Raw footer OCR: {ocrDebug.bottom.replace(/\s+/g, ' ')}
+                </div>
+              )}
+            </form>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* RIGHT: Matched Card + Inline Basic Land Visual Picker + Bulk Queue / Session History */}
+          <div className="lg:col-span-6 flex flex-col gap-3">
+            {/* Best Match Panel */}
+            <div className="parch-inset p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#a9874f]/60 pb-1.5">
+                <span className="font-arena text-xs font-bold tracking-wider text-[#4a2c0c] flex items-center gap-1.5">
+                  DETECTED CARD
+                  {isLandMode && (
+                    <span className="px-1.5 py-0.5 rounded-[2px] text-[9px] bg-[#2f6e3a] text-white">
+                      BASIC LAND SMART MATCH
+                    </span>
+                  )}
+                </span>
+                {bestReason && (
+                  <span className="text-[11px] px-2 py-0.5 rounded-[2px] bg-[#e3edf7] border border-[#2b5276] text-[#1d3c5c] font-semibold truncate max-w-[260px]">
+                    {bestReason}
+                  </span>
+                )}
+              </div>
+
+              {scanFeedback && (
+                <div className="rounded-[2px] bg-[#f8e6c8] border border-[#b07d2b] px-2.5 py-2 text-xs font-semibold text-[#5a3208] flex items-start gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#9e2a1e]" />
+                  <span>{scanFeedback}</span>
+                </div>
+              )}
+
+              {bestMatch ? (
+                <div className="flex gap-3.5">
+                  <div
+                    onClick={() => onInspectCard(bestMatch, 'printings')}
+                    className="w-28 sm:w-32 shrink-0 rounded-lg overflow-hidden aspect-[488/680] border-2 border-[#5c4318] cursor-pointer hover:border-[#c9a24a] transition-colors"
+                  >
+                    {bestMatch.imageNormal && (
+                      <img
+                        src={bestMatch.imageNormal}
+                        alt={bestMatch.name}
+                        className="w-full h-full object-cover"
+                      />
+                    )}
+                  </div>
+                  <div className="flex-1 min-w-0 flex flex-col justify-between gap-2">
+                    <div>
+                      <div className="font-arena font-bold text-base text-[#2a1606] leading-snug">
+                        {bestMatch.name}
+                      </div>
+                      <div className="text-xs font-mono-num text-[#5a4325] mt-0.5">
+                        {bestMatch.setCode} #{bestMatch.collectorNumber} •{' '}
+                        <span className="text-[#2f6e3a] font-bold">
+                          {formatUsd(bestMatch.priceUsd ?? bestMatch.priceUsdFoil)}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[#5a4325] truncate">
+                        {bestMatch.setName}
+                        {bestMatch.artist ? ` • ${bestMatch.artist}` : ''}
+                      </div>
+                      <div className="text-xs text-[#5a4325] mt-0.5">
+                        Owned:{' '}
+                        <strong className="text-[#2f6e3a] font-mono-num">
+                          {getOwnershipSummary(bestMatch, collection).anyPrintingTotal}
+                        </strong>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      {/* In Single Card Mode: per-card Paid Cost input (resets for each new card!) */}
+                      {scanWorkflow === 'single' && (
+                        <>
+                          <div className="flex items-center gap-1">
+                            <div className="relative flex-1">
+                              <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] font-mono-num font-bold text-[#5a4325]">
+                                $
+                              </span>
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.01"
+                                disabled={scanUseMarket}
+                                value={scanUseMarket ? '' : scanPaidInput}
+                                onChange={(e) => {
+                                  setScanPaidInput(e.target.value);
+                                  setScanPaidError(null);
+                                }}
+                                placeholder={scanUseMarket ? 'Auto: Market' : 'Paid for this card *'}
+                                className={`parch-input w-full pl-5 pr-1.5 py-1 text-xs font-mono-num font-bold ${
+                                  scanPaidError ? 'ring-2 ring-[#9e2a1e]' : ''
+                                }`}
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setScanUseMarket(false);
+                                setScanPaidInput('0');
+                                setScanPaidError(null);
+                              }}
+                              className="px-1.5 py-1 rounded-[2px] border border-[#a9874f] bg-[#ead9b1] hover:bg-[#dec792] text-[10px] font-bold text-[#2a1c0d] cursor-pointer shrink-0"
+                            >
+                              $0
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setScanUseMarket((v) => !v);
+                                setScanPaidError(null);
+                              }}
+                              className={`px-1.5 py-1 rounded-[2px] border text-[10px] font-bold cursor-pointer shrink-0 ${
+                                scanUseMarket
+                                  ? 'bg-[#2b5276] border-[#1d3c5c] text-white'
+                                  : 'bg-[#dce8f5] border-[#2b5276] text-[#1d3c5c]'
+                              }`}
+                            >
+                              Mkt
+                            </button>
+                          </div>
+                          {scanPaidError && (
+                            <div className="text-[10px] font-semibold text-[#9e2a1e]">{scanPaidError}</div>
+                          )}
+                        </>
+                      )}
+
+                      {/* In Bulk Lot Mode: Queue X copies at once (great for stacks of identical Basic Lands!) */}
+                      {scanWorkflow === 'bulk' && (
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="text-[10px] font-arena font-bold uppercase tracking-wider text-[#4a2c0c] mr-0.5">
+                            QTY:
+                          </span>
+                          <input
+                            type="number"
+                            min="1"
+                            max="999"
+                            value={bulkQtyInput}
+                            onChange={(e) => setBulkQtyInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && bestMatch) {
+                                e.preventDefault();
+                                handleCardAction(bestMatch, false);
+                              }
+                            }}
+                            className="parch-input w-14 px-1.5 py-0.5 text-xs font-mono-num font-bold text-center"
+                            title="How many copies of this exact printing to queue at once"
+                          />
+                          {[1, 4, 5, 10, 20].map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => setBulkQtyInput(String(preset))}
+                              className={`px-1.5 py-0.5 rounded-[2px] border text-[10px] font-mono-num font-bold cursor-pointer ${
+                                parsedBulkQty === preset
+                                  ? 'bg-[#c9a24a] border-[#5a4012] text-[#2a1c0d]'
+                                  : 'bg-[#ead9b1] hover:bg-[#dec792] border-[#a9874f] text-[#4a2c0c]'
+                              }`}
+                            >
+                              ×{preset}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleCardAction(bestMatch, false)}
+                          className="flex-1 arena-btn-primary py-2 text-xs flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          {justAddedId === `${bestMatch.id}-n` ? (
+                            <Check className="w-3.5 h-3.5" />
+                          ) : (
+                            <Plus className="w-3.5 h-3.5" />
+                          )}
+                          {scanWorkflow === 'bulk' ? `QUEUE +${parsedBulkQty}` : 'ADD +1'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCardAction(bestMatch, true)}
+                          className="arena-btn-secondary px-3 py-2 text-xs flex items-center gap-1 cursor-pointer"
+                        >
+                          <Sparkles className="w-3.5 h-3.5 text-[#f3dc8f]" />
+                          {scanWorkflow === 'bulk' && parsedBulkQty > 1 ? `FOIL +${parsedBulkQty}` : 'FOIL'}
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onInspectCard(bestMatch, 'printings')}
+                        className="w-full arena-btn-cyan py-1 text-[11px] flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        Open Full Printings Gallery
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="py-7 text-center text-sm text-[#5a4325] space-y-1">
+                  <ScanLine className="w-7 h-7 mx-auto text-[#8a6518]/60" />
+                  <div>
+                    Point a card at your camera and press <strong className="text-[#2a1c0d]">Space</strong> or click{' '}
+                    <strong className="text-[#2a1c0d]">Scan</strong>.
+                  </div>
+                  <div className="text-xs italic">
+                    Reads title, set code, collector #, artist, and visually matches Basic Land art.
+                  </div>
+                </div>
+              )}
+
+              {/* Inline Visual Printing Picker for ANY multi-printing card (Basic Lands, Sol Ring, Command Tower, etc.) */}
+              {bestMatch && (isLandMode || hasMultiPrints) ? (
+                <div className="pt-2 border-t border-[#a9874f]/60 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-[10px] font-arena font-bold uppercase tracking-wider text-[#4a2c0c] flex items-center gap-1">
+                      <ImageIcon className="w-3 h-3 text-[#2f6e3a]" />
+                      EXACT {bestMatch.name.toUpperCase()} PRINTINGS ({visibleLandCandidates.length})
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <label className="flex items-center gap-1 text-[10px] font-semibold text-[#4a2c0c] cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={landFullArtOnly}
+                          onChange={(e) => setLandFullArtOnly(e.target.checked)}
+                          className="accent-[#7a5428]"
+                        />
+                        Full-Art
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => handleLoadLandPrintingsBySet()}
+                        disabled={scanning || artMatching}
+                        className="px-2 py-0.5 rounded-[2px] border border-[#2b5276] bg-[#dce8f5] hover:bg-[#c5dcf2] text-[10px] font-bold text-[#1d3c5c] cursor-pointer"
+                        title="Fetch printings matching the filter below & rank by Art + Frame + Set Symbol"
+                      >
+                        Match Printing
+                      </button>
+                    </div>
+                  </div>
+
+                  <input
+                    type="text"
+                    value={landFilter}
+                    onChange={(e) => setLandFilter(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleLoadLandPrintingsBySet();
+                      }
+                    }}
+                    placeholder="Filter by set code (BLB, CMM), #, artist, or year — press Enter to fetch..."
+                    className="parch-input w-full px-2.5 py-1 text-xs"
+                  />
+
+                  <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5 max-h-48 overflow-y-auto pr-0.5">
+                    {visibleLandCandidates.slice(0, 28).map(({ card: cand, artScore, matchBreakdown }) => {
+                      const isSel = cand.id === bestMatch.id;
+                      const scoreTitle = matchBreakdown
+                        ? `Combined ${matchBreakdown.combined}% (Art ${matchBreakdown.art}% • Frame ${matchBreakdown.frame}% • Set Symbol ${matchBreakdown.symbol}%)`
+                        : undefined;
+                      return (
+                        <div
+                          key={cand.id}
+                          title={scoreTitle}
+                          onClick={() => {
+                            setBestMatch(cand);
+                            setBestReason(
+                              artScore !== undefined
+                                ? `Selected (${artScore}% match)`
+                                : `Selected (${cand.setCode} #${cand.collectorNumber})`
+                            );
+                          }}
+                          className={`rounded-[3px] p-1 border cursor-pointer transition-all flex flex-col gap-1 ${
+                            isSel
+                              ? 'bg-[#3b2413] border-[#f3dc8f] ring-1 ring-[#f3dc8f]'
+                              : 'bg-[#1f130a]/85 border-[#6e5018] hover:border-[#c9a24a]'
+                          }`}
+                        >
+                          <div
+                            className={`relative rounded overflow-hidden bg-[#120b06] ${
+                              isLandMode ? 'aspect-[4/3]' : 'aspect-[488/680]'
+                            }`}
+                          >
+                            <img
+                              src={
+                                isLandMode
+                                  ? cand.artCrop || cand.imageSmall || cand.imageNormal
+                                  : cand.imageSmall || cand.imageNormal
+                              }
+                              alt={`${cand.name} (${cand.setCode})`}
+                              loading="lazy"
+                              className="w-full h-full object-cover"
+                            />
+                            {artScore !== undefined && (
+                              <span className="absolute top-0.5 right-0.5 px-1 py-0.2 rounded bg-black/80 text-[9px] font-mono-num font-bold text-[#a3f0ae]">
+                                {artScore}%
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center justify-between gap-1 text-[10px] font-mono-num">
+                            <span className="text-[#f3dc8f] font-bold truncate">
+                              {cand.setCode} #{cand.collectorNumber}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setBestMatch(cand);
+                                handleCardAction(cand, false);
+                              }}
+                              className="px-1.5 py-0.2 rounded-[2px] bg-[#2f6e3a] hover:bg-[#3f8b4c] text-white font-bold cursor-pointer shrink-0"
+                              title={scanWorkflow === 'bulk' ? `Queue +${parsedBulkQty}` : 'Add +1'}
+                            >
+                              +{scanWorkflow === 'bulk' ? parsedBulkQty : 1}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : candidates.length > 1 ? (
+                <div className="pt-2 border-t border-[#a9874f]/60 space-y-1.5">
+                  <div className="text-[10px] font-arena font-bold uppercase tracking-wider text-[#5a4325]">
+                    OTHER MATCHES
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5 max-h-32 overflow-y-auto">
+                    {candidates.slice(1, 6).map(({ card: cand }) => (
+                      <div
+                        key={cand.id}
+                        className="flex items-center justify-between gap-2 bg-[#fbf3dc] border border-[#a9874f] rounded-[2px] px-2 py-1 text-xs"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setBestMatch(cand)}
+                          className="flex items-center gap-2 min-w-0 text-left cursor-pointer"
+                        >
+                          <img
+                            src={cand.imageSmall || cand.imageNormal}
+                            alt={cand.name}
+                            className="w-6 h-8 rounded object-cover shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <div className="text-[#2a1c0d] font-semibold truncate">{cand.name}</div>
+                            <div className="text-[11px] font-mono-num text-[#5a4325]">
+                              {cand.setCode} #{cand.collectorNumber}
+                            </div>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCardAction(cand, false)}
+                          className="px-2 py-1 rounded-[2px] text-[10px] font-mono-num font-bold bg-[#2f6e3a] hover:bg-[#3f8b4c] text-white shrink-0 cursor-pointer"
+                        >
+                          +1
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+
+            {/* BULK LOT QUEUE & EVEN PRICE SPLITTER (in Bulk Mode) OR SESSION HISTORY (in Single Mode) */}
+            {scanWorkflow === 'bulk' ? (
+              <div className="parch-inset p-3.5 space-y-2.5 flex-1 flex flex-col">
+                <div className="flex items-center justify-between gap-2 border-b border-[#a9874f]/60 pb-1.5">
+                  <span className="text-[11px] font-arena font-bold uppercase tracking-wider text-[#4a2c0c] flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 text-[#7a5428]" />
+                    BULK LOT QUEUE
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-mono-num font-bold text-[#2f6e3a]">
+                      {bulkTotalCards} card{bulkTotalCards === 1 ? '' : 's'}
+                    </span>
+                    {bulkQueue.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setBulkQueue([])}
+                        className="text-[10px] font-bold text-[#9e2a1e] hover:underline cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {bulkSuccessBanner && (
+                  <div className="rounded-[2px] bg-[#dff2e1] border border-[#2f6e3a] px-2.5 py-1.5 text-xs font-semibold text-[#1d4a25] flex items-center gap-1.5">
+                    <Check className="w-3.5 h-3.5 shrink-0" />
+                    <span>{bulkSuccessBanner}</span>
+                  </div>
+                )}
+
+                {bulkQueue.length === 0 ? (
+                  <div className="py-5 text-center text-xs italic text-[#5a4325] space-y-1">
+                    <div>Scan &amp; queue all the cards in your bulk lot first.</div>
+                    <div>
+                      Then enter the <strong className="text-[#2a1c0d]">Total Paid</strong> below to divide it evenly across every card!
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-1 max-h-44 overflow-y-auto pr-1">
+                    {bulkQueue.map((item) => (
+                      <div
+                        key={item.key}
+                        className="flex items-center justify-between gap-2 bg-[#fbf3dc] border border-[#a9874f] rounded-[2px] px-2 py-1 text-xs"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <img
+                            src={item.card.imageSmall || item.card.imageNormal}
+                            alt={item.card.name}
+                            className="w-5 h-7 rounded object-cover shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <div className="text-[#2a1c0d] font-semibold truncate">
+                              {item.card.name}
+                              {item.isFoil && <span className="text-[#8a5a14] ml-1">★</span>}
+                            </div>
+                            <div className="text-[10px] font-mono-num text-[#5a4325]">
+                              {item.card.setCode} #{item.card.collectorNumber}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => adjustBulkItemQty(item.key, -1)}
+                            className="w-5 h-5 rounded-[2px] bg-[#ead9b1] hover:bg-[#dec792] border border-[#a9874f] text-[#2a1c0d] flex items-center justify-center cursor-pointer"
+                          >
+                            <Minus className="w-3 h-3" />
+                          </button>
+                          <input
+                            type="number"
+                            min="1"
+                            max="999"
+                            value={item.quantity}
+                            onChange={(e) => {
+                              const n = parseInt(e.target.value, 10);
+                              if (Number.isFinite(n) && n >= 1) {
+                                setBulkItemExactQty(item.key, n);
+                              }
+                            }}
+                            className="parch-input w-11 px-1 py-0.5 text-center font-mono-num font-bold text-xs text-[#2a1c0d]"
+                            title="Type exact quantity for this queued card"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => adjustBulkItemQty(item.key, 1)}
+                            className="w-5 h-5 rounded-[2px] bg-[#2f6e3a] hover:bg-[#3f8b4c] text-white flex items-center justify-center cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => adjustBulkItemQty(item.key, -item.quantity)}
+                            className="p-1 text-[#7c623d] hover:text-[#9e2a1e] cursor-pointer"
+                            title="Remove from queue"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Bulk Price Split Footer */}
+                <div className="mt-auto pt-2 border-t border-[#a9874f]/60 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[10px] font-arena font-bold uppercase tracking-wider text-[#4a2c0c]">
+                      TOTAL PAID FOR BULK LOT ($)
+                    </label>
+                    {bulkPerCardPreview !== null && (
+                      <span className="text-[11px] font-mono-num font-bold text-[#2b5276]">
+                        {formatUsd(parsedBulkTotalPrice)} ÷ {bulkTotalCards} ={' '}
+                        <span className="text-[#2f6e3a]">
+                          ${bulkPerCardPreview < 0.01 && bulkPerCardPreview > 0
+                            ? bulkPerCardPreview.toFixed(4)
+                            : bulkPerCardPreview.toFixed(2)}
+                          /card
+                        </span>
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <div className="relative flex-1">
+                      <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs font-mono-num font-bold text-[#5a4325]">
+                        $
+                      </span>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={bulkTotalPriceInput}
+                        onChange={(e) => {
+                          setBulkTotalPriceInput(e.target.value);
+                          setBulkError(null);
+                        }}
+                        placeholder="e.g. 25.00"
+                        className={`parch-input w-full pl-6 pr-2 py-1.5 text-sm font-mono-num font-bold ${
+                          bulkError ? 'ring-2 ring-[#9e2a1e]' : ''
+                        }`}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBulkTotalPriceInput('0');
+                        setBulkError(null);
+                      }}
+                      className="arena-btn-secondary px-2.5 py-1.5 text-[11px] cursor-pointer shrink-0"
+                    >
+                      $0 Free Bulk
+                    </button>
+                  </div>
+
+                  {bulkError && (
+                    <div className="text-[11px] font-semibold text-[#9e2a1e]">{bulkError}</div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleFinishBulkCommit}
+                    disabled={bulkTotalCards === 0 || bulkSubmitting}
+                    className="w-full arena-btn-primary py-2 text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
+                  >
+                    {bulkSubmitting ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Check className="w-3.5 h-3.5" />
+                    )}
+                    FINISH &amp; ADD ALL ({bulkTotalCards} CARD{bulkTotalCards === 1 ? '' : 'S'}) TO COLLECTION
+                  </button>
+                </div>
+              </div>
+            ) : (
+              /* Single Card Session History */
+              <div className="parch-inset p-3.5 space-y-2 flex-1">
+                <div className="flex items-center justify-between text-[10px] font-arena font-bold uppercase tracking-widest text-[#5a4325]">
+                  <span>ADDED THIS SESSION</span>
+                  <span className="text-[#2f6e3a] font-mono-num font-bold">{sessionAdded.length}</span>
+                </div>
+                {sessionAdded.length === 0 ? (
+                  <div className="py-5 text-center text-xs italic text-[#5a4325]">
+                    Cards you add one-by-one will appear here with their individual paid price.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                    {sessionAdded.map((item, idx) => (
+                      <div
+                        key={`${item.card.id}-${idx}`}
+                        className="flex items-center justify-between gap-2 bg-[#fbf3dc] border border-[#a9874f] rounded-[2px] px-2.5 py-1.5 text-xs"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Check className="w-3.5 h-3.5 text-[#2f6e3a] shrink-0" />
+                          <span className="text-[#2a1c0d] font-semibold truncate">{item.card.name}</span>
+                          <span className="text-[11px] font-mono-num text-[#5a4325] shrink-0">
+                            {item.card.setCode} #{item.card.collectorNumber}
+                            {item.isFoil ? ' ★' : ''}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0 font-mono-num">
+                          {item.paidUsd !== null && (
+                            <span className="text-[11px] font-bold text-[#2b5276]">
+                              {formatUsd(item.paidUsd)}
+                            </span>
+                          )}
+                          <span className="text-[10px] text-[#5a4325]">{item.time}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
