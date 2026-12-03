@@ -11,7 +11,7 @@ import {
   CheckCircle2,
   AlertTriangle,
 } from 'lucide-react';
-import type { CardData, CollectionEntry, CommanderDeck, DeckCardEntry } from '../types';
+import type { CardData, CollectionEntry, CommanderDeck, DeckCardEntry } from '../../types';
 import {
   allowsMultipleCopies,
   buildCollectionIndex,
@@ -19,8 +19,8 @@ import {
   getDeckKind,
   getIndexedOwnershipSummary,
   getPrimaryCardType,
-} from '../utils/mtg';
-import { ManaCost } from './ManaCost';
+} from '../../utils/mtg';
+import { ManaCost } from '../common/ManaCost';
 
 interface ApplyWhatIfModalProps {
   open: boolean;

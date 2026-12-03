@@ -12,7 +12,7 @@ import type {
   VaultData,
   WantListItem,
 } from './types';
-import { TopNav } from './components/TopNav';
+import { TopNav } from './components/common/TopNav';
 import { HomeView } from './views/HomeView';
 import {
   getDeckKind,
@@ -35,13 +35,13 @@ const WantListView = lazy(() =>
   import('./views/WantListView').then((m) => ({ default: m.WantListView }))
 );
 const CardModal = lazy(() =>
-  import('./components/CardModal').then((m) => ({ default: m.CardModal }))
+  import('./components/collection/CardModal').then((m) => ({ default: m.CardModal }))
 );
 const ArchidektImportModal = lazy(() =>
-  import('./components/ArchidektImportModal').then((m) => ({ default: m.ArchidektImportModal }))
+  import('./components/deck/ArchidektImportModal').then((m) => ({ default: m.ArchidektImportModal }))
 );
 const CameraScannerModal = lazy(() =>
-  import('./components/CameraScannerModal').then((m) => ({ default: m.CameraScannerModal }))
+  import('./components/scanner/CameraScannerModal').then((m) => ({ default: m.CameraScannerModal }))
 );
 
 interface ErrorBoundaryState {

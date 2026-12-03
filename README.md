@@ -62,6 +62,23 @@ npm run dist:mac    # macOS (DMG + ZIP)
 npm run dist:linux  # Linux (AppImage + DEB)
 ```
 
+## Project Structure
+
+```text
+├── assets/                 # App icons (.ico, .png)
+├── electron/               # Electron desktop wrapper
+├── scripts/                # Platform launchers & Windows shortcut creator
+├── server/                 # Local Express API (vault persistence, Scryfall, Spellbook, Archidekt)
+└── src/
+    ├── components/
+    │   ├── common/         # TopNav, ManaCost, ArenaFilterBar, PaidCostDialog
+    │   ├── collection/     # CardModal, PreconCostModal, SellListModal
+    │   ├── deck/           # DeckGallery, DeckStatsPanel, DeckCombosModal, DeckOptimizerModal, ...
+    │   └── scanner/        # CameraScannerModal (local vision + OCR)
+    ├── utils/              # MTG stats/rules, card vision, Moss RGB-DCT pHash, seller exports
+    └── views/              # HomeView, CollectionView, DecksView, ExplorerView, WantListView
+```
+
 ## Privacy & Local Storage
 
 - Your collection, decks, and want list are stored locally in `data/vault.json` (excluded from git via `.gitignore`).

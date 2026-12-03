@@ -1,8 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { Swords, Plus, Link2, Trash2, Crown, X, FlaskConical, GitBranch } from 'lucide-react';
-import type { ArchidektCardMeta, CollectionEntry, CommanderDeck, DeckKind } from '../types';
-import { ColorIdentityPips } from './ManaCost';
-import { computeDeckStats, formatUsd, getDeckKind } from '../utils/mtg';
+import type { ArchidektCardMeta, CollectionEntry, CommanderDeck, DeckKind } from '../../types';
+import { ColorIdentityPips } from '../common/ManaCost';
+import { computeDeckStats, formatUsd, getDeckKind } from '../../utils/mtg';
 
 interface DeckGalleryProps {
   decks: CommanderDeck[];

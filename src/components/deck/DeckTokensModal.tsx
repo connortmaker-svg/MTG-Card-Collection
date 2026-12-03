@@ -10,8 +10,8 @@ import {
   Trash2,
   AlertCircle,
 } from 'lucide-react';
-import { api } from '../api';
-import type { CardData, CommanderDeck, DeckTokenEntry, DiscoveredDeckToken } from '../types';
+import { api } from '../../api';
+import type { CardData, CommanderDeck, DeckTokenEntry, DiscoveredDeckToken } from '../../types';
 
 interface DeckTokensModalProps {
   open: boolean;

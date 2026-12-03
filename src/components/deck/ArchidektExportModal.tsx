@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { X, Copy, Check, Download, ExternalLink, Upload } from 'lucide-react';
-import type { CommanderDeck, DeckCardEntry } from '../types';
-import { getPrimaryCardType } from '../utils/mtg';
+import type { CommanderDeck, DeckCardEntry } from '../../types';
+import { getPrimaryCardType } from '../../utils/mtg';
 
 interface ArchidektExportModalProps {
   open: boolean;

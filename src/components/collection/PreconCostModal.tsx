@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { X, Package, Search, Loader2, Check, AlertCircle } from 'lucide-react';
-import { api } from '../api';
-import type { CollectionEntry } from '../types';
-import { formatUsd } from '../utils/mtg';
+import { api } from '../../api';
+import type { CollectionEntry } from '../../types';
+import { formatUsd } from '../../utils/mtg';
 
 interface PreconCostModalProps {
   open: boolean;

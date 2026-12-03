@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Double-click launcher for macOS Finder
-DIR="$(cd "$(dirname "$0")" && pwd)"
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$DIR"
 
 # Include common Homebrew & Node paths on Apple Silicon / Intel macOS

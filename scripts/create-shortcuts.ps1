@@ -1,4 +1,4 @@
-﻿$ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+﻿$ProjectDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $ElectronExe = Join-Path $ProjectDir "node_modules\electron\dist\electron.exe"
 $IconPath = Join-Path $ProjectDir "assets\icon.ico"
 $AppUserModelId = "com.mtgarenavault.desktop"

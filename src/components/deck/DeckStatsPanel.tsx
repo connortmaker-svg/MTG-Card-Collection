@@ -14,15 +14,15 @@ import {
   ChevronDown,
   ExternalLink,
 } from 'lucide-react';
-import type { CardData, CollectionEntry } from '../types';
+import type { CardData, CollectionEntry } from '../../types';
 import {
   formatUsd,
   getOwnershipSummary,
   type DeckStats,
   type ManaCode,
   type ManaCurveBucket,
-} from '../utils/mtg';
-import { ManaCost } from './ManaCost';
+} from '../../utils/mtg';
+import { ManaCost } from '../common/ManaCost';
 
 const MANA_STAT_META: {
   code: ManaCode;

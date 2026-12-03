@@ -21,7 +21,7 @@ import { api } from '../api';
 import type { CardData, CommanderDeck, WantListItem } from '../types';
 import { formatUsd } from '../utils/mtg';
 import { CARD_SELLERS, estimateWantItemsUsd, type SellerDefinition, type SellerId } from '../utils/sellers';
-import { PaidCostDialog } from '../components/PaidCostDialog';
+import { PaidCostDialog } from '../components/common/PaidCostDialog';
 
 interface WantListViewProps {
   wantList: WantListItem[];

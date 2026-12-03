@@ -18,10 +18,10 @@ import {
   Lock,
   ChevronDown,
 } from 'lucide-react';
-import { api } from '../api';
-import type { CardData, CollectionEntry, CommanderDeck } from '../types';
-import { ManaCost, OracleText } from './ManaCost';
-import { PaidCostDialog } from './PaidCostDialog';
+import { api } from '../../api';
+import type { CardData, CollectionEntry, CommanderDeck } from '../../types';
+import { ManaCost, OracleText } from '../common/ManaCost';
+import { PaidCostDialog } from '../common/PaidCostDialog';
 import {
   allowsMultipleCopies,
   formatUsd,
@@ -32,7 +32,7 @@ import {
   getExactOwnedCount,
   getOwnershipSummary,
   RARITY_COLORS,
-} from '../utils/mtg';
+} from '../../utils/mtg';
 
 interface CardModalProps {
   card: CardData | null;

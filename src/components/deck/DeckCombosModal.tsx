@@ -13,8 +13,8 @@ import {
   ChevronUp,
   Layers,
 } from 'lucide-react';
-import type { CardData, CollectionEntry, CommanderDeck, DeckComboAnalysis, DeckComboInfo } from '../types';
-import { formatUsd, getDeckKind, getOwnershipSummary } from '../utils/mtg';
+import type { CardData, CollectionEntry, CommanderDeck, DeckComboAnalysis, DeckComboInfo } from '../../types';
+import { formatUsd, getDeckKind, getOwnershipSummary } from '../../utils/mtg';
 
 interface DeckCombosModalProps {
   open: boolean;

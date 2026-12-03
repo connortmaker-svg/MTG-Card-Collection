@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { X, DollarSign, Check } from 'lucide-react';
-import type { CardData } from '../types';
-import { formatUsd } from '../utils/mtg';
+import type { CardData } from '../../types';
+import { formatUsd } from '../../utils/mtg';
 
 interface PaidCostDialogProps {
   card: CardData;

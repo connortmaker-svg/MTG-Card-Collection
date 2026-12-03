@@ -9,8 +9,8 @@ import {
   Layers,
   CheckSquare,
 } from 'lucide-react';
-import type { CardData, CollectionEntry, CommanderDeck } from '../types';
-import { computeUsedInRealDecks, formatUsd, isBasicLand } from '../utils/mtg';
+import type { CardData, CollectionEntry, CommanderDeck } from '../../types';
+import { computeUsedInRealDecks, formatUsd, isBasicLand } from '../../utils/mtg';
 
 export type BuylistFormat = 'format1' | 'format2' | 'format3' | 'csv';
 

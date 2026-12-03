@@ -27,9 +27,9 @@ import {
   ChevronDown,
 } from 'lucide-react';
 import { createWorker, type Worker as TesseractWorker } from 'tesseract.js';
-import { api } from '../api';
-import type { CardData, CollectionEntry } from '../types';
-import { formatUsd, getOwnershipSummary, isBasicLand } from '../utils/mtg';
+import { api } from '../../api';
+import type { CardData, CollectionEntry } from '../../types';
+import { formatUsd, getOwnershipSummary, isBasicLand } from '../../utils/mtg';
 import {
   analyzeCameraFrame,
   captureCardCropBase64,
@@ -46,7 +46,7 @@ import {
   type CardVisualSignature,
   type DetectedCardBox,
   type VisualMatchBreakdown,
-} from '../utils/cardVision';
+} from '../../utils/cardVision';
 import {
   clearMossHashDb,
   computeMossProbeHashes,
@@ -57,7 +57,7 @@ import {
   mossDistanceToPct,
   searchMossHashDb,
   type MossRgbHash,
-} from '../utils/mossHash';
+} from '../../utils/mossHash';
 
 interface CameraScannerModalProps {
   open: boolean;

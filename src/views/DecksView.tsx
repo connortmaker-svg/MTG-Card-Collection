@@ -36,24 +36,24 @@ import type {
   DeckKind,
   DeckTokenEntry,
 } from '../types';
-import { ColorIdentityPips } from '../components/ManaCost';
-import { DeckCardPreviewPanel, DeckStatsTopBar } from '../components/DeckStatsPanel';
-import { DeckGallery } from '../components/DeckGallery';
+import { ColorIdentityPips } from '../components/common/ManaCost';
+import { DeckCardPreviewPanel, DeckStatsTopBar } from '../components/deck/DeckStatsPanel';
+import { DeckGallery } from '../components/deck/DeckGallery';
 
 const ArchidektExportModal = lazy(() =>
-  import('../components/ArchidektExportModal').then((m) => ({ default: m.ArchidektExportModal }))
+  import('../components/deck/ArchidektExportModal').then((m) => ({ default: m.ArchidektExportModal }))
 );
 const DeckTokensModal = lazy(() =>
-  import('../components/DeckTokensModal').then((m) => ({ default: m.DeckTokensModal }))
+  import('../components/deck/DeckTokensModal').then((m) => ({ default: m.DeckTokensModal }))
 );
 const ApplyWhatIfModal = lazy(() =>
-  import('../components/ApplyWhatIfModal').then((m) => ({ default: m.ApplyWhatIfModal }))
+  import('../components/deck/ApplyWhatIfModal').then((m) => ({ default: m.ApplyWhatIfModal }))
 );
 const DeckCombosModal = lazy(() =>
-  import('../components/DeckCombosModal').then((m) => ({ default: m.DeckCombosModal }))
+  import('../components/deck/DeckCombosModal').then((m) => ({ default: m.DeckCombosModal }))
 );
 const DeckOptimizerModal = lazy(() =>
-  import('../components/DeckOptimizerModal').then((m) => ({ default: m.DeckOptimizerModal }))
+  import('../components/deck/DeckOptimizerModal').then((m) => ({ default: m.DeckOptimizerModal }))
 );
 import {
   allowsMultipleCopies,

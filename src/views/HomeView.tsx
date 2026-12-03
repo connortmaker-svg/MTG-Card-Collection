@@ -9,7 +9,7 @@ import {
   ArrowRight,
 } from 'lucide-react';
 import type { ActiveTab, CardData, CollectionEntry, CommanderDeck, WantListItem } from '../types';
-import { ColorIdentityPips } from '../components/ManaCost';
+import { ColorIdentityPips } from '../components/common/ManaCost';
 import { computeDeckStats, formatUsd, getDeckKind, getEntryTotalPaid } from '../utils/mtg';
 
 interface HomeViewProps {

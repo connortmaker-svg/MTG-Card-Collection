@@ -24,9 +24,9 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { CardData, CollectionEntry, CommanderDeck } from '../types';
-import { ArenaFilterBar, type FilterState } from '../components/ArenaFilterBar';
-import { ManaCost } from '../components/ManaCost';
-import { PaidCostDialog } from '../components/PaidCostDialog';
+import { ArenaFilterBar, type FilterState } from '../components/common/ArenaFilterBar';
+import { ManaCost } from '../components/common/ManaCost';
+import { PaidCostDialog } from '../components/common/PaidCostDialog';
 import {
   computeUsedInRealDecks,
   formatUsd,
@@ -37,10 +37,10 @@ import {
 } from '../utils/mtg';
 
 const SellListModal = lazy(() =>
-  import('../components/SellListModal').then((m) => ({ default: m.SellListModal }))
+  import('../components/collection/SellListModal').then((m) => ({ default: m.SellListModal }))
 );
 const PreconCostModal = lazy(() =>
-  import('../components/PreconCostModal').then((m) => ({ default: m.PreconCostModal }))
+  import('../components/collection/PreconCostModal').then((m) => ({ default: m.PreconCostModal }))
 );
 
 interface CollectionViewProps {

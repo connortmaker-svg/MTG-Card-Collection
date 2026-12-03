@@ -1,6 +1,6 @@
 import React from 'react';
 import { Search, X } from 'lucide-react';
-import { MANA_COLORS } from '../utils/mtg';
+import { MANA_COLORS } from '../../utils/mtg';
 
 export interface FilterState {
   search: string;

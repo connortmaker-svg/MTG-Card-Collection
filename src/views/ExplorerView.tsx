@@ -11,8 +11,8 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { CardData, CollectionEntry } from '../types';
-import { ArenaFilterBar, type FilterState } from '../components/ArenaFilterBar';
-import { PaidCostDialog } from '../components/PaidCostDialog';
+import { ArenaFilterBar, type FilterState } from '../components/common/ArenaFilterBar';
+import { PaidCostDialog } from '../components/common/PaidCostDialog';
 import { buildCollectionIndex, formatUsd, getCardSpecialTag, getIndexedOwnershipSummary } from '../utils/mtg';
 
 interface ExplorerViewProps {

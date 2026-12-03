@@ -12,10 +12,10 @@ import {
   Swords,
   FlaskConical,
 } from 'lucide-react';
-import { api } from '../api';
-import type { ArchidektPreview, CollectionEntry, DeckKind } from '../types';
-import { ColorIdentityPips } from './ManaCost';
-import { formatUsd, getOwnershipSummary } from '../utils/mtg';
+import { api } from '../../api';
+import type { ArchidektPreview, CollectionEntry, DeckKind } from '../../types';
+import { ColorIdentityPips } from '../common/ManaCost';
+import { formatUsd, getOwnershipSummary } from '../../utils/mtg';
 
 interface ArchidektImportModalProps {
   open: boolean;

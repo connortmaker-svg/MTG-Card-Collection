@@ -6,7 +6,7 @@ import {
   Heart,
   Home,
 } from 'lucide-react';
-import type { ActiveTab } from '../types';
+import type { ActiveTab } from '../../types';
 
 interface TopNavProps {
   activeTab: ActiveTab;

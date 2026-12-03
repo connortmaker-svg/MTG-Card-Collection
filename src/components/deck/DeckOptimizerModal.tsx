@@ -13,7 +13,7 @@ import {
   Scissors,
   Layers,
 } from 'lucide-react';
-import { api } from '../api';
+import { api } from '../../api';
 import type {
   CardData,
   CollectionEntry,
@@ -21,14 +21,14 @@ import type {
   DeckCardEntry,
   DeckComboAnalysis,
   OptimizationSuggestionBucket,
-} from '../types';
+} from '../../types';
 import {
   formatUsd,
   getOwnershipSummary,
   isCardWithinColorIdentity,
   type DeckStats,
-} from '../utils/mtg';
-import { ManaCost } from './ManaCost';
+} from '../../utils/mtg';
+import { ManaCost } from '../common/ManaCost';
 
 interface DeckOptimizerModalProps {
   open: boolean;
