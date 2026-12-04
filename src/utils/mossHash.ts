@@ -43,6 +43,8 @@ function popcount32(x: number): number {
 export interface MossRgbHash {
   /** 30 uint32 words: [0..23] = 64->16 RGB pHash (768 bits), [24..29] = 32->8 RGB pHash (192 bits) */
   words: Uint32Array;
+  /** Scale multiplier relative to the base card box (1.0 = base box; >1.0 = taller card stack closer to lens) */
+  scale?: number;
 }
 
 export interface MossDbRecord {
@@ -57,6 +59,8 @@ export interface MossDbMatch {
   card: CardData;
   hammingDistance: number; // effective weighted distance on 0..768 scale
   similarityPct: number; // 0..100
+  /** Scale multiplier of the winning probe (tracks Card Slinger stack height automatically!) */
+  matchedScale?: number;
 }
 
 function computeChannelDct(
@@ -115,8 +119,22 @@ function computeChannelDct(
   }
 }
 
+let mossScratchCanvas: HTMLCanvasElement | null = null;
+let mossScratchCtx: CanvasRenderingContext2D | null = null;
+
+function getMossScratchCtx(): CanvasRenderingContext2D | null {
+  if (!mossScratchCanvas) {
+    mossScratchCanvas = document.createElement('canvas');
+    mossScratchCanvas.width = DCT_HI;
+    mossScratchCanvas.height = DCT_HI;
+    mossScratchCtx = mossScratchCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  return mossScratchCtx;
+}
+
 /**
  * Compute hybrid Moss Machine RGB-DCT perceptual hash (64->16 + 32->8) from a video/image region.
+ * Uses a zero-allocation shared 64x64 scratch canvas to prevent iOS Safari GPU memory buildup.
  */
 export function computeMossRgbHash(
   source: HTMLVideoElement | HTMLImageElement,
@@ -124,14 +142,13 @@ export function computeMossRgbHash(
   sy: number,
   sw: number,
   sh: number,
-  rotate180 = false
+  rotate180 = false,
+  scale = 1.0
 ): MossRgbHash | null {
   try {
-    const canvas = document.createElement('canvas');
-    canvas.width = DCT_HI;
-    canvas.height = DCT_HI;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const ctx = getMossScratchCtx();
     if (!ctx) return null;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'medium';
 
@@ -140,6 +157,9 @@ export function computeMossRgbHash(
       ctx.rotate(Math.PI);
     }
     ctx.drawImage(source, sx, sy, sw, sh, 0, 0, DCT_HI, DCT_HI);
+    if (rotate180) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+    }
 
     const data = ctx.getImageData(0, 0, DCT_HI, DCT_HI).data;
     const nHi = DCT_HI * DCT_HI;
@@ -181,53 +201,79 @@ export function computeMossRgbHash(
     computeChannelDct(rLo, DCT_LO, HASH_LO, COS_LO, words, 24);
     computeChannelDct(gLo, DCT_LO, HASH_LO, COS_LO, words, 26);
     computeChannelDct(bLo, DCT_LO, HASH_LO, COS_LO, words, 28);
-    return { words };
+    return { words, scale };
   } catch {
     return null;
   }
 }
 
 /**
- * Multi-scale inward crop probes (0%, 2.5%, 5%) + Card Slinger shift-tolerant micro-offset probes
- * (±2.5% X/Y so cards that land slightly off-center in a sleeved tray still lock cleanly)
- * + 180° upside-down probe.
+ * Adaptive Multi-Scale + Shift-Tolerant Moss Probe Generator:
+ * Tracks Card Slinger 3.0 stack-height perspective zoom automatically!
+ * Tests inward trim, active stack scale (+4 micro-shift offsets for tray drift/parallax),
+ * outward expansion scales (+7%, +15%, +24% as the stack rises closer to the lens),
+ * a 1.0x anchor (so emptying the tray snaps back immediately), and 180° rotation.
  */
 export function computeMossProbeHashes(
   source: HTMLVideoElement | HTMLImageElement,
   cardX: number,
   cardY: number,
   cardW: number,
-  cardH: number
+  cardH: number,
+  baseScale = 1.0
 ): MossRgbHash[] {
+  const srcW = source instanceof HTMLVideoElement ? source.videoWidth : source.naturalWidth;
+  const srcH = source instanceof HTMLVideoElement ? source.videoHeight : source.naturalHeight;
+  if (!srcW || !srcH || !cardW || !cardH) return [];
+
   const probes: MossRgbHash[] = [];
-  const insets = [0, 0.025, 0.05];
-  for (const inset of insets) {
-    const dx = cardW * inset;
-    const dy = cardH * inset;
-    const h = computeMossRgbHash(source, cardX + dx, cardY + dy, cardW - dx * 2, cardH - dy * 2, false);
+  const cx = cardX + cardW / 2;
+  const cy = cardY + cardH / 2;
+  const clampedBase = Math.max(0.85, Math.min(1.55, baseScale || 1.0));
+
+  const pushProbe = (scale: number, shiftXPct = 0, shiftYPct = 0, rotate180 = false) => {
+    const s = Math.max(0.78, Math.min(1.65, scale));
+    let pw = cardW * s;
+    let ph = cardH * s;
+    if (pw > srcW) {
+      const k = srcW / pw;
+      pw *= k;
+      ph *= k;
+    }
+    if (ph > srcH) {
+      const k = srcH / ph;
+      pw *= k;
+      ph *= k;
+    }
+    const px = Math.max(0, Math.min(srcW - pw, cx - pw / 2 + pw * shiftXPct));
+    const py = Math.max(0, Math.min(srcH - ph, cy - ph / 2 + ph * shiftYPct));
+    if (pw < 24 || ph < 24) return;
+    const h = computeMossRgbHash(source, px, py, pw, ph, rotate180, Math.round(s * 1000) / 1000);
     if (h) probes.push(h);
-  }
-  // Micro-shift probes for cards that drift slightly inside a Card Slinger tray / matte sleeve
-  const baseInset = 0.025;
-  const bw = cardW * (1 - baseInset * 2);
-  const bh = cardH * (1 - baseInset * 2);
-  const bx = cardX + cardW * baseInset;
-  const by = cardY + cardH * baseInset;
-  const shiftX = cardW * 0.024;
-  const shiftY = cardH * 0.024;
-  const offsets: [number, number][] = [
-    [-shiftX, 0],
-    [shiftX, 0],
-    [0, -shiftY],
-    [0, shiftY],
-  ];
-  for (const [ox, oy] of offsets) {
-    const h = computeMossRgbHash(source, bx + ox, by + oy, bw, bh, false);
-    if (h) probes.push(h);
+  };
+
+  // Active stack scale + tighter sleeve trim + 4 directional shift/parallax offsets
+  pushProbe(clampedBase);
+  pushProbe(clampedBase * 0.94);
+  pushProbe(clampedBase, -0.032, 0);
+  pushProbe(clampedBase, 0.032, 0);
+  pushProbe(clampedBase, 0, -0.032);
+  pushProbe(clampedBase, 0, 0.032);
+
+  // Outward expansion probes for cards stacking taller closer to the iPhone lens!
+  pushProbe(clampedBase * 1.07);
+  pushProbe(clampedBase * 1.15);
+  if (clampedBase < 1.32) {
+    pushProbe(clampedBase * 1.24);
   }
 
-  const rot = computeMossRgbHash(source, cardX, cardY, cardW, cardH, true);
-  if (rot) probes.push(rot);
+  // Always keep a 1.0x baseline anchor so emptying the stack snaps scale back on Card #1
+  if (Math.abs(clampedBase - 1.0) > 0.04) {
+    pushProbe(1.0);
+  }
+
+  // Upside-down card probe
+  pushProbe(clampedBase, 0, 0, true);
   return probes;
 }
 
@@ -252,14 +298,25 @@ export function mossDistanceToPct(dist: number): number {
   return Math.max(0, Math.min(100, Math.round((1 - dist / 768) * 1000) / 10));
 }
 
-export function minProbeDistance(probes: MossRgbHash[], refWords: Uint32Array | number[]): number {
+export function bestProbeMatch(
+  probes: MossRgbHash[],
+  refWords: Uint32Array | number[]
+): { distance: number; scale: number } {
   let best = 768;
+  let bestScale = 1.0;
   for (let i = 0; i < probes.length; i++) {
     const d = mossHammingDistance(probes[i].words, refWords);
-    if (d < best) best = d;
-    if (best === 0) return 0;
+    if (d < best) {
+      best = d;
+      bestScale = probes[i].scale ?? 1.0;
+    }
+    if (best === 0) return { distance: 0, scale: bestScale };
   }
-  return best;
+  return { distance: best, scale: bestScale };
+}
+
+export function minProbeDistance(probes: MossRgbHash[], refWords: Uint32Array | number[]): number {
+  return bestProbeMatch(probes, refWords).distance;
 }
 
 // =========================================================================
@@ -434,24 +491,26 @@ export async function searchMossHashDb(
       const rec = idx.get(id);
       if (!rec) continue;
       if (filterSet && rec.setCode.toUpperCase() !== filterSet) continue;
-      const dist = minProbeDistance(probes, rec.words);
+      const hit = bestProbeMatch(probes, rec.words);
       results.push({
         card: rec.card,
-        hammingDistance: dist,
-        similarityPct: mossDistanceToPct(dist),
+        hammingDistance: hit.distance,
+        similarityPct: mossDistanceToPct(hit.distance),
+        matchedScale: hit.scale,
       });
-      if (dist === 0) break;
+      if (hit.distance === 0) break;
     }
   } else {
     for (const rec of idx.values()) {
       if (filterSet && rec.setCode.toUpperCase() !== filterSet) continue;
-      const dist = minProbeDistance(probes, rec.words);
+      const hit = bestProbeMatch(probes, rec.words);
       results.push({
         card: rec.card,
-        hammingDistance: dist,
-        similarityPct: mossDistanceToPct(dist),
+        hammingDistance: hit.distance,
+        similarityPct: mossDistanceToPct(hit.distance),
+        matchedScale: hit.scale,
       });
-      if (dist === 0) break;
+      if (hit.distance === 0) break;
     }
   }
 

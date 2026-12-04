@@ -118,6 +118,65 @@ export interface DetectedCardBox {
   method: 'full-image' | 'custom-crop' | 'auto-dark-border' | 'auto-edge' | 'center-guide';
 }
 
+// Reusable scratch canvas pool — prevents iOS Safari GPU canvas memory pressure across 100+ scans!
+const scratchCanvasPool = new Map<
+  string,
+  { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D | null }
+>();
+
+function getScratchCanvas(
+  slot: string,
+  width: number,
+  height: number
+): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D | null } {
+  const w = Math.max(1, Math.round(width));
+  const h = Math.max(1, Math.round(height));
+  let entry = scratchCanvasPool.get(slot);
+  if (!entry) {
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    entry = { canvas, ctx };
+    scratchCanvasPool.set(slot, entry);
+    return entry;
+  }
+  if (entry.canvas.width !== w) entry.canvas.width = w;
+  if (entry.canvas.height !== h) entry.canvas.height = h;
+  return entry;
+}
+
+/**
+ * Scale a detected/custom card box around its center to track perspective zoom as cards
+ * stack taller in a Card Slinger 3.0 catch tray (clamped safely inside video bounds).
+ */
+export function scaleCardBox(box: DetectedCardBox, scale: number): DetectedCardBox {
+  if (!Number.isFinite(scale) || Math.abs(scale - 1) < 0.005) return box;
+  const clampedScale = Math.max(0.75, Math.min(1.65, scale));
+  const cx = box.cardX + box.cardW / 2;
+  const cy = box.cardY + box.cardH / 2;
+  let newW = box.cardW * clampedScale;
+  let newH = box.cardH * clampedScale;
+
+  // Keep aspect ratio intact if scaling hits frame boundaries
+  if (newW > box.srcW) {
+    const k = box.srcW / newW;
+    newW *= k;
+    newH *= k;
+  }
+  if (newH > box.srcH) {
+    const k = box.srcH / newH;
+    newW *= k;
+    newH *= k;
+  }
+
+  const cardW = Math.max(32, Math.round(newW));
+  const cardH = Math.max(32, Math.round(newH));
+  const cardX = Math.max(0, Math.min(box.srcW - cardW, Math.round(cx - cardW / 2)));
+  const cardY = Math.max(0, Math.min(box.srcH - cardH, Math.round(cy - cardH / 2)));
+  return { ...box, cardX, cardY, cardW, cardH };
+}
+
 /**
  * Pure-Canvas Automatic MTG Card Boundary Detector (live-tested on Full HD webcam: 20/20 exact lock!).
  * Supports user-drawn Touch Custom Crop (`customCardBox`) for fixed-height phone jigs,
@@ -176,10 +235,7 @@ export function detectCardBounds(
     const scale = 320 / srcW;
     const sw = Math.max(64, Math.round(srcW * scale));
     const sh = Math.max(48, Math.round(srcH * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = sw;
-    canvas.height = sh;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const { ctx } = getScratchCanvas('detectBounds', sw, sh);
     if (!ctx) return fallbackCenter();
 
     ctx.drawImage(source, 0, 0, srcW, srcH, 0, 0, sw, sh);
@@ -190,10 +246,10 @@ export function detectCardBounds(
       gray[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
     }
 
-    // Estimate desk/background median luminance from far-left and far-right 12% strips
+    // Estimate desk/tray background median luminance from far-left and far-right 6% strips
     const bgVals: number[] = [];
-    const leftStripEnd = Math.floor(sw * 0.12);
-    const rightStripStart = Math.floor(sw * 0.88);
+    const leftStripEnd = Math.max(4, Math.floor(sw * 0.06));
+    const rightStripStart = Math.min(sw - 4, Math.floor(sw * 0.94));
     for (let y = 0; y < sh; y += 2) {
       const rowOff = y * sw;
       for (let x = 0; x < leftStripEnd; x += 2) bgVals.push(gray[rowOff + x]);
@@ -202,8 +258,8 @@ export function detectCardBounds(
     bgVals.sort((a, b) => a - b);
     const bgMed = bgVals.length > 0 ? bgVals[bgVals.length >> 1] : 128;
 
-    const xLoLim = Math.floor(sw * 0.12);
-    const xHiLim = Math.floor(sw * 0.88);
+    const xLoLim = Math.floor(sw * 0.04);
+    const xHiLim = Math.floor(sw * 0.96);
 
     // Strategy 1: Dark black-border card on light/medium desk (e.g. wood desk, light mat)
     if (bgMed > 65) {
@@ -239,7 +295,7 @@ export function detectCardBounds(
           const bw = x2 - x1 + 1;
           const bh = y2 - y1 + 1;
           const aspect = bw / bh;
-          if (aspect >= 0.55 && aspect <= 0.90 && bh > sh * 0.35) {
+          if (aspect >= 0.54 && aspect <= 0.95 && bh > sh * 0.35) {
             return applyCardInset(
               {
                 cardX: Math.round(x1 / scale),
@@ -269,8 +325,8 @@ export function detectCardBounds(
       }
     }
 
-    const exLo = Math.floor(sw * 0.14);
-    const exHi = Math.floor(sw * 0.86);
+    const exLo = Math.floor(sw * 0.04);
+    const exHi = Math.floor(sw * 0.96);
     let x1 = -1;
     let x2 = -1;
     for (let x = exLo; x < exHi; x++) {
@@ -303,7 +359,7 @@ export function detectCardBounds(
         const bw = x2 - x1 + 1;
         const bh = y2 - y1 + 1;
         const aspect = bw / bh;
-        if (aspect >= 0.55 && aspect <= 0.90 && bh > sh * 0.35) {
+        if (aspect >= 0.54 && aspect <= 0.95 && bh > sh * 0.35) {
           return applyCardInset(
             {
               cardX: Math.round(x1 / scale),
@@ -354,10 +410,7 @@ export function analyzeCameraFrame(
 ): CameraDiagnostics {
   const w = 240;
   const h = 334;
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const { ctx } = getScratchCanvas('analyzeFrame', w, h);
   if (!ctx || !box.cardW || !box.cardH) {
     return {
       sharpness: 0,
@@ -484,14 +537,16 @@ export function preprocessOcrStrip(
   scale = 3.2,
   opts?: { contrast?: number; blackCut?: number; sleeveMode?: boolean }
 ): HTMLCanvasElement {
-  const innerW = Math.max(24, Math.round(sw * scale));
-  const innerH = Math.max(24, Math.round(sh * scale));
-  const pad = mode === 'soft-inv' ? 24 : 20;
+  // Clamp output resolution to Tesseract's LSTM sweet spot (60-92px tall, max 680px wide)
+  // so tall stacks close to a 1080p iPhone lens don't explode OCR canvases to 2000px+ wide!
+  const maxW = mode === 'soft-inv' ? 640 : 680;
+  const maxH = mode === 'soft-inv' ? 92 : 84;
+  const effScale = Math.min(scale, maxW / Math.max(1, sw), maxH / Math.max(1, sh));
+  const innerW = Math.max(24, Math.round(sw * effScale));
+  const innerH = Math.max(24, Math.round(sh * effScale));
+  const pad = mode === 'soft-inv' ? 22 : 18;
 
-  const work = document.createElement('canvas');
-  work.width = innerW;
-  work.height = innerH;
-  const wCtx = work.getContext('2d', { willReadFrequently: true });
+  const { canvas: work, ctx: wCtx } = getScratchCanvas('ocrWork', innerW, innerH);
   if (!wCtx) return work;
 
   wCtx.imageSmoothingEnabled = true;
@@ -633,10 +688,13 @@ export function preprocessOcrStrip(
   wCtx.putImageData(imgData, 0, 0);
 
   // Wrap with clean pure-white quiet-zone padding so Tesseract never gets confused by strip edges!
-  const outCanvas = document.createElement('canvas');
-  outCanvas.width = innerW + pad * 2;
-  outCanvas.height = innerH + pad * 2;
-  const oCtx = outCanvas.getContext('2d');
+  // Use separate pooled slots for soft vs inverted strips so Calibration previews can hold both at once.
+  const outSlot = mode === 'soft-inv' || mode === 'otsu-inv' ? 'ocrOutInv' : 'ocrOutSoft';
+  const { canvas: outCanvas, ctx: oCtx } = getScratchCanvas(
+    outSlot,
+    innerW + pad * 2,
+    innerH + pad * 2
+  );
   if (!oCtx) return work;
   oCtx.fillStyle = '#ffffff';
   oCtx.fillRect(0, 0, outCanvas.width, outCanvas.height);
@@ -655,10 +713,7 @@ export function captureCardCropBase64(
 ): string | null {
   try {
     const outH = Math.round(outW * (680 / 488));
-    const canvas = document.createElement('canvas');
-    canvas.width = outW;
-    canvas.height = outH;
-    const ctx = canvas.getContext('2d');
+    const { canvas, ctx } = getScratchCanvas('captureCrop', outW, outH);
     if (!ctx) return null;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
@@ -678,10 +733,7 @@ function sampleNormalizedRgb(
   w: number,
   h: number
 ): Float32Array {
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const { ctx } = getScratchCanvas('normRgb', w, h);
   const n = w * h;
   const vec = new Float32Array(n * 3);
   if (!ctx) return vec;
@@ -718,10 +770,7 @@ function sampleDHash64(
   const w = 9;
   const h = 8;
   const bits = new Uint8Array(64);
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const { ctx } = getScratchCanvas('dhash64', w, h);
   if (!ctx) return bits;
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'medium';
@@ -751,10 +800,7 @@ function sampleSetSymbolGrad(
 ): Float32Array {
   const s = 16;
   const vec = new Float32Array(s * s);
-  const canvas = document.createElement('canvas');
-  canvas.width = s;
-  canvas.height = s;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const { ctx } = getScratchCanvas('setSymGrad', s, s);
   if (!ctx) return vec;
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
@@ -796,10 +842,7 @@ function sampleBorderBrightness(
   cardW: number,
   cardH: number
 ): number {
-  const canvas = document.createElement('canvas');
-  canvas.width = 20;
-  canvas.height = 28;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const { ctx } = getScratchCanvas('borderBright', 20, 28);
   if (!ctx) return 0;
   ctx.drawImage(source, cardX, cardY, cardW, cardH, 0, 0, 20, 28);
   const d = ctx.getImageData(0, 0, 20, 28).data;
@@ -878,10 +921,7 @@ export function sampleCardColorProfile(
 ): CardColorProfile {
   const cw = 48;
   const ch = 68;
-  const canvas = document.createElement('canvas');
-  canvas.width = cw;
-  canvas.height = ch;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const { ctx } = getScratchCanvas('colorProfile', cw, ch);
 
   const makeFallback = (): CardColorProfile => ({
     spots: [],
@@ -1363,6 +1403,15 @@ export function computeTitleSimilarity(ocrTitle: string, cardName: string): numb
 }
 
 const refSigCache = new Map<string, CardVisualSignature | null>();
+const REF_SIG_CACHE_MAX = 180;
+
+function cacheRefSig(url: string, sig: CardVisualSignature | null): void {
+  if (refSigCache.size >= REF_SIG_CACHE_MAX) {
+    const oldestKey = refSigCache.keys().next().value;
+    if (oldestKey !== undefined) refSigCache.delete(oldestKey);
+  }
+  refSigCache.set(url, sig);
+}
 
 export function loadReferenceCardSignature(card: CardData): Promise<CardVisualSignature | null> {
   const url = card.imageSmall || card.imageNormal;
@@ -1374,18 +1423,18 @@ export function loadReferenceCardSignature(card: CardData): Promise<CardVisualSi
     const img = new Image();
     img.crossOrigin = 'anonymous';
     const timer = window.setTimeout(() => {
-      refSigCache.set(url, null);
+      cacheRefSig(url, null);
       resolve(null);
     }, 5000);
     img.onload = () => {
       window.clearTimeout(timer);
       const sig = extractCardVisualSignature(img, 0, 0, img.naturalWidth, img.naturalHeight);
-      refSigCache.set(url, sig);
+      cacheRefSig(url, sig);
       resolve(sig);
     };
     img.onerror = () => {
       window.clearTimeout(timer);
-      refSigCache.set(url, null);
+      cacheRefSig(url, null);
       resolve(null);
     };
     img.src = url;

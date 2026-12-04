@@ -52,6 +52,7 @@ import {
   sampleCardColorProfile,
   sampleCardMotionThumb,
   saveCameraCalibration,
+  scaleCardBox,
   scoreCardFrameColorDelta,
   type CameraCalibration,
   type CameraDiagnostics,
@@ -63,6 +64,7 @@ import {
   type VisualMatchBreakdown,
 } from '../../utils/cardVision';
 import {
+  bestProbeMatch,
   clearMossHashDb,
   computeMossProbeHashes,
   countCachedMossCards,
@@ -276,6 +278,27 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const [slingerState, setSlingerState] = useState<
     'idle' | 'empty' | 'moving' | 'settling' | 'scanning' | 'waiting-next' | 'unclear'
   >('idle');
+  // Adaptive stack-height zoom factor (1.00 = bottom of tray; grows smoothly to ~1.45x as sleeved cards pile up!)
+  const [stackScale, setStackScale] = useState(1.0);
+  const stackScaleRef = useRef(1.0);
+  const resetStackScale = useCallback(() => {
+    stackScaleRef.current = 1.0;
+    setStackScale(1.0);
+  }, []);
+  const updateStackScale = useCallback((matchedScale?: number) => {
+    if (!matchedScale || !Number.isFinite(matchedScale)) return;
+    const prev = stackScaleRef.current;
+    let next: number;
+    // If the 1.0x baseline anchor won after a tall stack, the user emptied the tray -> snap back immediately!
+    if (Math.abs(matchedScale - 1.0) <= 0.02 && prev > 1.08) {
+      next = 1.0;
+    } else {
+      next = Math.max(0.88, Math.min(1.55, prev * 0.35 + matchedScale * 0.65));
+    }
+    const rounded = Math.round(next * 100) / 100;
+    stackScaleRef.current = rounded;
+    setStackScale(rounded);
+  }, []);
   const [auditIndexState, setAuditIndexState] = useState<{
     cached: number;
     total: number;
@@ -508,8 +531,17 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         const loadedCalib = loadCameraCalibration(activeId);
         setCalibration(loadedCalib);
 
-        // Detect phone flashlight (torch) support and automatically restore saved jig torch state
-        const caps = activeTrack?.getCapabilities?.() as (MediaTrackCapabilities & { torch?: boolean }) | undefined;
+        // Request continuous autofocus when supported so the iPhone lens smoothly tracks rising card stacks
+        const caps = activeTrack?.getCapabilities?.() as
+          | (MediaTrackCapabilities & { torch?: boolean; focusMode?: string[] })
+          | undefined;
+        if (caps?.focusMode?.includes('continuous')) {
+          void activeTrack
+            .applyConstraints({
+              advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+            })
+            .catch(() => {});
+        }
         const canTorch = Boolean(caps?.torch);
         setTorchSupported(canTorch);
         if (canTorch && loadedCalib.torchEnabled) {
@@ -695,6 +727,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   }, [open, mode, cameraReady, recomputeVideoDrawRect]);
 
   const startCustomCrop = useCallback(() => {
+    resetStackScale();
     recomputeVideoDrawRect();
     if (!calibration.customCardBox) {
       const video = videoRef.current;
@@ -712,12 +745,13 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     }
     setCropEditMode(true);
     setCalibOpen(true);
-  }, [calibration, recomputeVideoDrawRect, updateCalibration]);
+  }, [calibration, recomputeVideoDrawRect, resetStackScale, updateCalibration]);
 
   const clearCustomCrop = useCallback(() => {
+    resetStackScale();
     updateCalibration({ customCardBox: null });
     setCropEditMode(false);
-  }, [updateCalibration]);
+  }, [resetStackScale, updateCalibration]);
 
   const handleCropPointerDown = useCallback(
     (e: React.PointerEvent, dragMode: 'move' | 'nw' | 'ne' | 'sw' | 'se') => {
@@ -920,7 +954,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     setDeckAuditFilter('');
     lastDeckAutoCheckRef.current = { id: '', at: 0 };
     pendingUnexpectedRef.current = null;
-  }, [validateDeck?.id, validateCollection, open]);
+    resetStackScale();
+  }, [validateDeck?.id, validateCollection, open, resetStackScale]);
 
   const deckTotalExpected = useMemo(
     () => deckMainEntries.reduce((s, e) => s + e.quantity, 0),
@@ -1443,12 +1478,21 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       if (!fromAuto) setScanFeedback(null);
       try {
         // Automatic card-boundary detection (or user's locked Touch Custom Crop!)
-        const box = detectCardBounds(source, fullImageMode, calibration);
+        const baseBox = detectCardBounds(source, fullImageMode, calibration);
+        const activeScale = fullImageMode ? 1.0 : stackScaleRef.current;
+        const box = scaleCardBox(baseBox, activeScale);
         setLiveBox(box);
         const { cardX, cardY, cardW, cardH } = box;
 
-        // Capture Moss Machine Hybrid RGB-DCT pHash probes (3 scales + 4 shift offsets + 180°) + 6-spot color signature
-        const mossProbes = computeMossProbeHashes(source, cardX, cardY, cardW, cardH);
+        // Capture Adaptive Multi-Scale Moss RGB-DCT pHash probes (tracks rising Card Slinger stacks!) + 6-spot color signature
+        const mossProbes = computeMossProbeHashes(
+          source,
+          baseBox.cardX,
+          baseBox.cardY,
+          baseBox.cardW,
+          baseBox.cardH,
+          activeScale
+        );
         lastMossProbesRef.current = mossProbes;
         const cardSig = extractCardVisualSignature(source, cardX, cardY, cardW, cardH);
         lastCardSigRef.current = cardSig;
@@ -1544,6 +1588,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                   marginPct >= (isSmallDeck ? 4.5 : 5.0)));
 
             if (isConfidentAuditHit && topHit) {
+              if (!fullImageMode) updateStackScale(topHit.matchedScale);
               return finalizeAcceptedCard(
                 topHit.card,
                 `Instant Visual (${topHit.similarityPct}% • ${cardSig?.colorProfile.frameLabel || 'Auto'} • +${marginPct.toFixed(1)}%)`,
@@ -1588,6 +1633,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               (topHit.similarityPct >= 78 || (topHit.similarityPct >= 72 && marginPct >= 5));
 
             if (isConfidentMossHit && topHit) {
+              if (!fullImageMode) updateStackScale(topHit.matchedScale);
               return finalizeAcceptedCard(
                 topHit.card,
                 `Visual + Color (${topHit.similarityPct}% • ${cardSig?.colorProfile.frameLabel || 'Auto'} • +${marginPct.toFixed(1)}%)`,
@@ -1644,26 +1690,30 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             );
             let bestLocal = topTitle.card;
             let bestLocalVisual: number | undefined;
+            let bestLocalScale: number | undefined;
             if (mossProbes.length > 0) {
               const checked = await Promise.all(
                 sameNameGroup.slice(0, 6).map(async (item) => {
                   const rec = await getOrComputeCardMossHash(item.card);
-                  const pct = rec
-                    ? mossDistanceToPct(minProbeDistance(mossProbes, rec.words))
-                    : undefined;
-                  return { card: item.card, pct };
+                  const hit = rec ? bestProbeMatch(mossProbes, rec.words) : null;
+                  const pct = hit ? mossDistanceToPct(hit.distance) : undefined;
+                  return { card: item.card, pct, scale: hit?.scale };
                 })
               );
               checked.sort((a, b) => (b.pct ?? -1) - (a.pct ?? -1));
               if (checked[0]) {
                 bestLocal = checked[0].card;
                 bestLocalVisual = checked[0].pct;
+                bestLocalScale = checked[0].scale;
               }
             }
             if (
               topTitle.titleSim >= 0.86 ||
               (bestLocalVisual !== undefined && bestLocalVisual >= 60)
             ) {
+              if (!fullImageMode && bestLocalVisual !== undefined && bestLocalVisual >= 62) {
+                updateStackScale(bestLocalScale);
+              }
               return finalizeAcceptedCard(
                 bestLocal,
                 bestLocalVisual !== undefined
@@ -1732,11 +1782,17 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         const titleSim = computeTitleSimilarity(titleText, finalResolvedCard.name);
         const colorDelta = scoreCardFrameColorDelta(cardSig?.colorProfile, finalResolvedCard);
         let visualPct = rankedTopScore;
-        if (visualPct === undefined && mossProbes.length > 0) {
+        let matchedVisualScale: number | undefined;
+        let matchedRawVisualPct: number | undefined;
+        if (mossProbes.length > 0) {
           const rec = await getOrComputeCardMossHash(finalResolvedCard);
           if (rec) {
-            const rawPct = mossDistanceToPct(minProbeDistance(mossProbes, rec.words));
-            visualPct = Math.max(0, Math.min(100, Math.round(rawPct + colorDelta * 0.75)));
+            const hit = bestProbeMatch(mossProbes, rec.words);
+            matchedRawVisualPct = mossDistanceToPct(hit.distance);
+            matchedVisualScale = hit.scale;
+            if (visualPct === undefined) {
+              visualPct = Math.max(0, Math.min(100, Math.round(matchedRawVisualPct + colorDelta * 0.75)));
+            }
             void refreshMossStats();
           }
         }
@@ -1766,6 +1822,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             );
           }
           return 'unclear';
+        }
+
+        // Adapt stack-height zoom even on brand-new un-indexed cards!
+        if (!fullImageMode && matchedRawVisualPct !== undefined && matchedRawVisualPct >= 62) {
+          updateStackScale(matchedVisualScale);
         }
 
         // Cache verified card's visual hash so future scans lock in <15ms
@@ -1811,6 +1872,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       quickSling,
       queueBulkCard,
       playAuditPing,
+      updateStackScale,
     ]
   );
 
@@ -1848,6 +1910,10 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     pendingUnexpectedRef.current = null;
     setSlingerState('empty');
 
+    let tickCount = 0;
+    let emptyTicks = 0;
+    let cachedBaseBox: DetectedCardBox | null = null;
+
     autoScanTimerRef.current = window.setInterval(() => {
       const video = videoRef.current;
       if (
@@ -1860,7 +1926,13 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         return;
       }
 
-      const box = detectCardBounds(video, false, calibRef.current);
+      tickCount++;
+      const calib = calibRef.current;
+      // Only run full edge detection every 4 ticks (~440ms) when custom crop is off to keep iOS CPU/battery ice-cold
+      if (calib.customCardBox || !cachedBaseBox || tickCount % 4 === 1) {
+        cachedBaseBox = detectCardBounds(video, false, calib);
+      }
+      const box = scaleCardBox(cachedBaseBox, stackScaleRef.current);
       const thumb = sampleCardMotionThumb(video, box.cardX, box.cardY, box.cardW, box.cardH);
       if (!thumb) return;
 
@@ -1869,6 +1941,12 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       // 1. Empty Card Slinger tray / uniform surface -> wait quietly without scanning!
       const isEmptyTray = thumb.stdDev < 13 || thumb.sharpness < 3.4;
       if (isEmptyTray) {
+        emptyTicks++;
+        if (emptyTicks >= 3 && stackScaleRef.current > 1.05) {
+          // User removed the stack from the tray -> snap stack zoom cleanly back to 1.00x!
+          stackScaleRef.current = 1.0;
+          setStackScale(1.0);
+        }
         if (m.lastScannedThumb) {
           m.sawCardTransition = true;
           m.lastScannedThumb = null;
@@ -1881,6 +1959,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         setSlingerState('empty');
         return;
       }
+      emptyTicks = 0;
 
       const frameDiff = m.prevThumb ? computeMotionThumbDiff(thumb, m.prevThumb) : 99;
       m.prevThumb = thumb;
@@ -2443,32 +2522,62 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                         className={`w-full h-full object-contain ${mirrorPreview ? '-scale-x-100' : ''}`}
                       />
 
-                      {/* Auto-Detected or Custom Crop Lock Badge */}
-                      {calibration.customCardBox ? (
-                        <div className="pointer-events-none absolute top-2.5 right-2.5 px-2 py-0.5 rounded-[2px] bg-[#2b5276]/95 border border-[#9cc7ea] text-[10px] font-mono-num font-bold text-[#e8f4ff] flex items-center gap-1">
-                          <Crop className="w-3 h-3" />
-                          {cropEditMode ? 'Drag Corners to Crop' : 'Custom Crop Active'}
-                        </div>
-                      ) : (
-                        liveBox &&
-                        (liveBox.method === 'auto-edge' || liveBox.method === 'auto-dark-border') && (
-                          <div className="pointer-events-none absolute top-2.5 right-2.5 px-2 py-0.5 rounded-[2px] bg-[#1d4a25]/90 border border-[#9fe0a8] text-[10px] font-mono-num font-bold text-[#dff2e1] flex items-center gap-1">
-                            <Target className="w-3 h-3" />
-                            Card Locked ({liveBox.cardW}×{liveBox.cardH})
+                      {/* Auto-Detected / Custom Crop Lock Badge + Live Stack-Height Zoom Indicator */}
+                      <div className="absolute top-2.5 right-2.5 flex flex-col items-end gap-1 z-10">
+                        {calibration.customCardBox ? (
+                          <div className="pointer-events-none px-2 py-0.5 rounded-[2px] bg-[#2b5276]/95 border border-[#9cc7ea] text-[10px] font-mono-num font-bold text-[#e8f4ff] flex items-center gap-1">
+                            <Crop className="w-3 h-3" />
+                            {cropEditMode ? 'Drag Corners to Crop' : 'Custom Crop Active'}
                           </div>
-                        )
-                      )}
+                        ) : (
+                          liveBox &&
+                          (liveBox.method === 'auto-edge' || liveBox.method === 'auto-dark-border') && (
+                            <div className="pointer-events-none px-2 py-0.5 rounded-[2px] bg-[#1d4a25]/90 border border-[#9fe0a8] text-[10px] font-mono-num font-bold text-[#dff2e1] flex items-center gap-1">
+                              <Target className="w-3 h-3" />
+                              Card Locked ({liveBox.cardW}×{liveBox.cardH})
+                            </div>
+                          )
+                        )}
+                        {!cropEditMode && Math.abs(stackScale - 1) >= 0.04 && (
+                          <button
+                            type="button"
+                            onClick={resetStackScale}
+                            title="Auto-tracking card stack height (tap to reset to 1.00×)"
+                            className="px-2 py-0.5 rounded-[2px] bg-[#1f130a]/90 hover:bg-[#332011] border border-[#f3dc8f]/80 text-[10px] font-mono-num font-bold text-[#f3dc8f] cursor-pointer"
+                          >
+                            Stack Zoom {stackScale.toFixed(2)}× ↺
+                          </button>
+                        )}
+                      </div>
 
                       {/* Interactive Touch Custom Crop Box (when Custom Crop is set) OR Clean Default Alignment Frame */}
                       {calibration.customCardBox && videoDrawRect ? (
                         (() => {
                           const cb = calibration.customCardBox;
+                          // When not actively editing crop, smoothly expand overlay to match live stack-height scale!
+                          const visScale = cropEditMode ? 1 : stackScale;
+                          let sw = cb.w * visScale;
+                          let sh = cb.h * visScale;
+                          if (sw > 1) {
+                            const k = 1 / sw;
+                            sw *= k;
+                            sh *= k;
+                          }
+                          if (sh > 1) {
+                            const k = 1 / sh;
+                            sw *= k;
+                            sh *= k;
+                          }
+                          const cx = cb.x + cb.w / 2;
+                          const cy = cb.y + cb.h / 2;
+                          const sx = Math.max(0, Math.min(1 - sw, cx - sw / 2));
+                          const sy = Math.max(0, Math.min(1 - sh, cy - sh / 2));
                           const drawLeft =
                             videoDrawRect.left +
-                            (mirrorPreview ? 1 - cb.x - cb.w : cb.x) * videoDrawRect.width;
-                          const drawTop = videoDrawRect.top + cb.y * videoDrawRect.height;
-                          const drawWidth = cb.w * videoDrawRect.width;
-                          const drawHeight = cb.h * videoDrawRect.height;
+                            (mirrorPreview ? 1 - sx - sw : sx) * videoDrawRect.width;
+                          const drawTop = videoDrawRect.top + sy * videoDrawRect.height;
+                          const drawWidth = sw * videoDrawRect.width;
+                          const drawHeight = sh * videoDrawRect.height;
                           return (
                             <div
                               style={{
