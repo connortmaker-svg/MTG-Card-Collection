@@ -188,7 +188,9 @@ export function computeMossRgbHash(
 }
 
 /**
- * Multi-scale inward crop probes (0%, 2.5%, 5%) + 180° upside-down probe.
+ * Multi-scale inward crop probes (0%, 2.5%, 5%) + Card Slinger shift-tolerant micro-offset probes
+ * (±2.5% X/Y so cards that land slightly off-center in a sleeved tray still lock cleanly)
+ * + 180° upside-down probe.
  */
 export function computeMossProbeHashes(
   source: HTMLVideoElement | HTMLImageElement,
@@ -205,6 +207,25 @@ export function computeMossProbeHashes(
     const h = computeMossRgbHash(source, cardX + dx, cardY + dy, cardW - dx * 2, cardH - dy * 2, false);
     if (h) probes.push(h);
   }
+  // Micro-shift probes for cards that drift slightly inside a Card Slinger tray / matte sleeve
+  const baseInset = 0.025;
+  const bw = cardW * (1 - baseInset * 2);
+  const bh = cardH * (1 - baseInset * 2);
+  const bx = cardX + cardW * baseInset;
+  const by = cardY + cardH * baseInset;
+  const shiftX = cardW * 0.024;
+  const shiftY = cardH * 0.024;
+  const offsets: [number, number][] = [
+    [-shiftX, 0],
+    [shiftX, 0],
+    [0, -shiftY],
+    [0, shiftY],
+  ];
+  for (const [ox, oy] of offsets) {
+    const h = computeMossRgbHash(source, bx + ox, by + oy, bw, bh, false);
+    if (h) probes.push(h);
+  }
+
   const rot = computeMossRgbHash(source, cardX, cardY, cardW, cardH, true);
   if (rot) probes.push(rot);
   return probes;
@@ -382,27 +403,56 @@ export async function getOrComputeCardMossHash(card: CardData): Promise<MossDbRe
   });
 }
 
+export async function countCachedMossCards(cardIds: string[]): Promise<number> {
+  if (cardIds.length === 0) return 0;
+  const idx = await loadMossHashIndex();
+  const seen = new Set<string>();
+  let count = 0;
+  for (const id of cardIds) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    if (idx.has(id)) count++;
+  }
+  return count;
+}
+
 export async function searchMossHashDb(
   probes: MossRgbHash[],
-  options?: { setCode?: string; topK?: number }
+  options?: { setCode?: string; cardIds?: Set<string>; topK?: number }
 ): Promise<MossDbMatch[]> {
   if (probes.length === 0) return [];
   const idx = await loadMossHashIndex();
   if (idx.size === 0) return [];
 
   const filterSet = options?.setCode?.trim().toUpperCase() || '';
+  const cardIds = options?.cardIds;
   const topK = options?.topK ?? 12;
   const results: MossDbMatch[] = [];
 
-  for (const rec of idx.values()) {
-    if (filterSet && rec.setCode.toUpperCase() !== filterSet) continue;
-    const dist = minProbeDistance(probes, rec.words);
-    results.push({
-      card: rec.card,
-      hammingDistance: dist,
-      similarityPct: mossDistanceToPct(dist),
-    });
-    if (dist === 0) break;
+  if (cardIds && cardIds.size > 0) {
+    for (const id of cardIds) {
+      const rec = idx.get(id);
+      if (!rec) continue;
+      if (filterSet && rec.setCode.toUpperCase() !== filterSet) continue;
+      const dist = minProbeDistance(probes, rec.words);
+      results.push({
+        card: rec.card,
+        hammingDistance: dist,
+        similarityPct: mossDistanceToPct(dist),
+      });
+      if (dist === 0) break;
+    }
+  } else {
+    for (const rec of idx.values()) {
+      if (filterSet && rec.setCode.toUpperCase() !== filterSet) continue;
+      const dist = minProbeDistance(probes, rec.words);
+      results.push({
+        card: rec.card,
+        hammingDistance: dist,
+        similarityPct: mossDistanceToPct(dist),
+      });
+      if (dist === 0) break;
+    }
   }
 
   results.sort((a, b) => a.hammingDistance - b.hammingDistance);
@@ -411,26 +461,37 @@ export async function searchMossHashDb(
 
 export async function indexCardsIntoMossDb(
   cards: CardData[],
-  onProgress?: (done: number, total: number) => void
+  onProgress?: (done: number, total: number) => void,
+  signal?: AbortSignal
 ): Promise<number> {
   const idx = await loadMossHashIndex();
-  const toHash = cards.filter((c) => c?.id && !idx.has(c.id) && (c.imageSmall || c.imageNormal));
-  const total = cards.length;
+  const uniqueById = new Map<string, CardData>();
+  for (const c of cards) {
+    if (c?.id && !uniqueById.has(c.id)) uniqueById.set(c.id, c);
+  }
+  const uniqueCards = [...uniqueById.values()];
+  const toHash = uniqueCards.filter((c) => !idx.has(c.id) && (c.imageSmall || c.imageNormal));
+  const total = uniqueCards.length;
   let done = total - toHash.length;
   onProgress?.(done, total);
 
-  if (toHash.length === 0) return 0;
+  if (toHash.length === 0 || signal?.aborted) return 0;
 
   const CONCURRENCY = 8;
   let added = 0;
   const batchToSave: MossDbRecord[] = [];
 
   for (let i = 0; i < toHash.length; i += CONCURRENCY) {
+    if (signal?.aborted) break;
     const slice = toHash.slice(i, i + CONCURRENCY);
     const results = await Promise.all(
       slice.map(
         (card) =>
           new Promise<MossDbRecord | null>((resolve) => {
+            if (signal?.aborted) {
+              resolve(null);
+              return;
+            }
             const url = card.imageSmall || card.imageNormal;
             const img = new Image();
             img.crossOrigin = 'anonymous';
@@ -466,9 +527,11 @@ export async function indexCardsIntoMossDb(
       }
       done++;
     }
-    onProgress?.(done, total);
+    if (!signal?.aborted) {
+      onProgress?.(done, total);
+    }
 
-    if (batchToSave.length >= 32) {
+    if (batchToSave.length >= 24) {
       await saveMossRecords(batchToSave.splice(0, batchToSave.length));
     }
   }

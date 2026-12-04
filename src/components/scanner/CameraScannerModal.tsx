@@ -31,6 +31,7 @@ import {
   ClipboardCheck,
   Volume2,
   VolumeX,
+  Zap,
 } from 'lucide-react';
 import { createWorker, type Worker as TesseractWorker } from 'tesseract.js';
 import { api } from '../../api';
@@ -40,6 +41,8 @@ import {
   analyzeCameraFrame,
   captureCardCropBase64,
   compareCardSignatures,
+  computeMotionThumbDiff,
+  computeTitleSimilarity,
   DEFAULT_CALIBRATION,
   detectCardBounds,
   extractCardVisualSignature,
@@ -47,11 +50,13 @@ import {
   loadReferenceCardSignature,
   preprocessOcrStrip,
   sampleCardColorProfile,
+  sampleCardMotionThumb,
   saveCameraCalibration,
   scoreCardFrameColorDelta,
   type CameraCalibration,
   type CameraDiagnostics,
   type CardColorProfile,
+  type CardMotionThumb,
   type CardVisualSignature,
   type DetectedCardBox,
   type NormalizedCropBox,
@@ -60,6 +65,7 @@ import {
 import {
   clearMossHashDb,
   computeMossProbeHashes,
+  countCachedMossCards,
   getMossDbStats,
   getOrComputeCardMossHash,
   indexCardsIntoMossDb,
@@ -259,13 +265,22 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
 
-  // OCR engine state
+  // OCR engine & Card Slinger motion-gated auto-scan state
   const workerRef = useRef<TesseractWorker | null>(null);
   const [ocrReady, setOcrReady] = useState(false);
   const [ocrStatus, setOcrStatus] = useState('Initializing local OCR engine...');
   const [scanning, setScanning] = useState(false);
   const [artMatching, setArtMatching] = useState(false);
   const [autoScan, setAutoScan] = useState(false);
+  const [quickSling, setQuickSling] = useState(true);
+  const [slingerState, setSlingerState] = useState<
+    'idle' | 'empty' | 'moving' | 'settling' | 'scanning' | 'waiting-next' | 'unclear'
+  >('idle');
+  const [auditIndexState, setAuditIndexState] = useState<{
+    cached: number;
+    total: number;
+    indexing: boolean;
+  }>({ cached: 0, total: 0, indexing: false });
 
   // Smart set-lock helper for scanning a box / bundle / precon of bulk cards
   const [preferredSet, setPreferredSet] = useState<string>('');
@@ -323,11 +338,38 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const uploadedImgRef = useRef<HTMLImageElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Video & stream refs
+  // Video, stream & Card Slinger motion-gate refs
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const autoScanTimerRef = useRef<number | null>(null);
   const isBusyRef = useRef(false);
+  const slingerMotionRef = useRef<{
+    prevThumb: CardMotionThumb | null;
+    lastScannedThumb: CardMotionThumb | null;
+    stableCount: number;
+    motionCount: number;
+    peakDiffDuringMotion: number;
+    sawCardTransition: boolean;
+    retryCount: number;
+    lastScanAt: number;
+    nextAllowedAt: number;
+  }>({
+    prevThumb: null,
+    lastScannedThumb: null,
+    stableCount: 0,
+    motionCount: 0,
+    peakDiffDuringMotion: 0,
+    sawCardTransition: false,
+    retryCount: 0,
+    lastScanAt: 0,
+    nextAllowedAt: 0,
+  });
+  const pendingUnexpectedRef = useRef<{ id: string; at: number } | null>(null);
+  const auditIndexAbortRef = useRef<AbortController | null>(null);
+  const calibRef = useRef(calibration);
+  calibRef.current = calibration;
+  const cropEditModeRef = useRef(cropEditMode);
+  cropEditModeRef.current = cropEditMode;
 
   // Reset per-card paid input & bulk quantity whenever the detected card changes
   useEffect(() => {
@@ -771,6 +813,105 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     return [];
   }, [validateDeck, validateCollection, collection]);
 
+  const auditUniqueCards = useMemo(() => {
+    const byId = new Map<string, CardData>();
+    for (const e of deckMainEntries) {
+      if (e.card?.id && !byId.has(e.card.id)) byId.set(e.card.id, e.card);
+    }
+    return [...byId.values()];
+  }, [deckMainEntries]);
+
+  const auditCardIdSet = useMemo(
+    () => new Set(auditUniqueCards.map((c) => c.id)),
+    [auditUniqueCards]
+  );
+
+  const isCardInAuditList = useCallback(
+    (card: CardData): boolean => {
+      if (auditCardIdSet.has(card.id)) return true;
+      const lower = card.name.toLowerCase();
+      return deckMainEntries.some(
+        (e) =>
+          (card.oracleId && e.card.oracleId === card.oracleId) ||
+          e.card.name.toLowerCase() === lower
+      );
+    },
+    [auditCardIdSet, deckMainEntries]
+  );
+
+  const stopAuditPreIndex = useCallback(() => {
+    if (auditIndexAbortRef.current) {
+      auditIndexAbortRef.current.abort();
+      auditIndexAbortRef.current = null;
+    }
+    setAuditIndexState((prev) => ({ ...prev, indexing: false }));
+  }, []);
+
+  const startAuditPreIndex = useCallback(
+    async (cardsToIndex: CardData[]) => {
+      if (cardsToIndex.length === 0) return;
+      stopAuditPreIndex();
+      const ctrl = new AbortController();
+      auditIndexAbortRef.current = ctrl;
+      const total = cardsToIndex.length;
+      const initialCached = await countCachedMossCards(cardsToIndex.map((c) => c.id));
+      if (ctrl.signal.aborted) return;
+      if (initialCached >= total) {
+        setAuditIndexState({ cached: total, total, indexing: false });
+        return;
+      }
+      setAuditIndexState({ cached: initialCached, total, indexing: true });
+      try {
+        await indexCardsIntoMossDb(
+          cardsToIndex,
+          (done, tot) => {
+            if (!ctrl.signal.aborted) {
+              setAuditIndexState({ cached: done, total: tot, indexing: done < tot });
+            }
+          },
+          ctrl.signal
+        );
+        if (!ctrl.signal.aborted) {
+          const finalCached = await countCachedMossCards(cardsToIndex.map((c) => c.id));
+          setAuditIndexState({ cached: finalCached, total, indexing: false });
+          void refreshMossStats();
+        }
+      } catch {
+        if (!ctrl.signal.aborted) {
+          setAuditIndexState((prev) => ({ ...prev, indexing: false }));
+        }
+      }
+    },
+    [refreshMossStats, stopAuditPreIndex]
+  );
+
+  // Auto-pre-index deck cards (or collections <= 250 unique cards) into local Moss Visual DB for ~15ms matching!
+  useEffect(() => {
+    if (!open || !isDeckValidateMode) {
+      stopAuditPreIndex();
+      return;
+    }
+    let cancelled = false;
+    const total = auditUniqueCards.length;
+    if (total === 0) {
+      setAuditIndexState({ cached: 0, total: 0, indexing: false });
+      return;
+    }
+    (async () => {
+      const cached = await countCachedMossCards(auditUniqueCards.map((c) => c.id));
+      if (cancelled) return;
+      setAuditIndexState({ cached, total, indexing: false });
+      const shouldAutoIndex = Boolean(validateDeck) || total <= 250;
+      if (shouldAutoIndex && cached < total) {
+        void startAuditPreIndex(auditUniqueCards);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      stopAuditPreIndex();
+    };
+  }, [open, isDeckValidateMode, validateDeck, auditUniqueCards, startAuditPreIndex, stopAuditPreIndex]);
+
   useEffect(() => {
     setDeckCheckedMap({});
     setDeckUnexpected([]);
@@ -778,6 +919,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     setDeckAuditTab('remaining');
     setDeckAuditFilter('');
     lastDeckAutoCheckRef.current = { id: '', at: 0 };
+    pendingUnexpectedRef.current = null;
   }, [validateDeck?.id, validateCollection, open]);
 
   const deckTotalExpected = useMemo(
@@ -799,11 +941,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       if (!isDeckValidateMode) return;
       const now = Date.now();
       const targetNoun = validateDeck ? 'deck' : 'collection';
-      // Debounce identical rapid auto-scans while holding a card steady in the jig
+      // Short guard against double-triggering within <900ms; Card Slinger motion gate handles stationary cards
       if (
         fromAutoScan &&
         lastDeckAutoCheckRef.current.id === scannedCard.id &&
-        now - lastDeckAutoCheckRef.current.at < 2600
+        now - lastDeckAutoCheckRef.current.at < 900
       ) {
         return;
       }
@@ -1257,214 +1399,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     }
   }, [calibration, preferredSet, refreshMossStats, runSequentialOcrWithCalib, selectedDeviceId, torchOn, verifyTarget]);
 
-  // Core Exact-Printing Recognition Protocol (Auto-Card-Bounds + Moss RGB-DCT pHash + Soft-Inv Sequential OCR)
-  const scanSourceElement = useCallback(
-    async (source: HTMLVideoElement | HTMLImageElement, fullImageMode = false) => {
-      if (isBusyRef.current) return;
-      if (!workerRef.current) return;
-      const srcW = source instanceof HTMLVideoElement ? source.videoWidth : source.naturalWidth;
-      const srcH = source instanceof HTMLVideoElement ? source.videoHeight : source.naturalHeight;
-      if (!srcW || !srcH) return;
-
-      isBusyRef.current = true;
-      setScanning(true);
-      setScanFeedback(null);
-      try {
-        // Automatic card-boundary detection (locks onto exact physical card pixels!)
-        const box = detectCardBounds(source, fullImageMode, calibration);
-        setLiveBox(box);
-        const { cardX, cardY, cardW, cardH } = box;
-
-        // Capture Moss Machine Hybrid RGB-DCT pHash probes (64->16 + 32->8, 3 scales + 180°) + 4-region & 6-spot color signature
-        const mossProbes = computeMossProbeHashes(source, cardX, cardY, cardW, cardH);
-        lastMossProbesRef.current = mossProbes;
-        const cardSig = extractCardVisualSignature(source, cardX, cardY, cardW, cardH);
-        lastCardSigRef.current = cardSig;
-        if (cardSig?.colorProfile) setLiveColorProfile(cardSig.colorProfile);
-
-        // Stage 0 (Moss Machine Pure-CV Fast Path + 6-Spot Frame Color Scoring): Search local Hybrid RGB-DCT pHash DB!
-        if (mossProbes.length > 0 && mossStats.totalCards > 0) {
-          const rawDbMatches = await searchMossHashDb(mossProbes, {
-            setCode: preferredSet.trim() || undefined,
-            topK: 16,
-          });
-          // Apply frame-color spot compatibility delta so wrong-color cards never win on noisy sleeve glare
-          const dbMatches = rawDbMatches
-            .map((m) => {
-              const colorDelta = scoreCardFrameColorDelta(cardSig?.colorProfile, m.card);
-              const blendedPct = Math.max(
-                0,
-                Math.min(100, Math.round((m.similarityPct + colorDelta * 0.75) * 10) / 10)
-              );
-              return { ...m, similarityPct: blendedPct, rawHashPct: m.similarityPct };
-            })
-            .sort((a, b) => b.similarityPct - a.similarityPct);
-
-          const topHit = dbMatches[0];
-          const secondHit = dbMatches[1];
-          const marginPct =
-            topHit && secondHit ? topHit.similarityPct - secondHit.similarityPct : 100;
-          // Live-calibrated confidence gate (requires strong raw pHash + color-spot agreement)
-          const isConfidentMossHit =
-            Boolean(topHit) &&
-            topHit.rawHashPct >= 70 &&
-            (topHit.similarityPct >= 78 || (topHit.similarityPct >= 72 && marginPct >= 5));
-
-          if (isConfidentMossHit && topHit) {
-            const landFlag = isBasicLand(topHit.card);
-            setBestMatch(topHit.card);
-            setBestReason(
-              `Visual + Color (${topHit.similarityPct}% • ${cardSig?.colorProfile.frameLabel || 'Auto'} • +${marginPct.toFixed(1)}%)`
-            );
-            setCandidates(
-              dbMatches.map((m) => ({
-                card: m.card,
-                reason: `Moss pHash ${m.similarityPct}%`,
-                artScore: m.similarityPct,
-              }))
-            );
-            setIsLandMode(landFlag);
-            setHasMultiPrints(dbMatches.length > 1);
-            setManualCorrection(topHit.card.name);
-            setDetectedSignals({
-              setCode: topHit.card.setCode || null,
-              collectorNumber: topHit.card.collectorNumber || null,
-              year: topHit.card.releasedAt?.slice(0, 4) || null,
-              artist: topHit.card.artist || null,
-            });
-            setOcrDebug({
-              title: `[Moss pHash ${box.method}] ${topHit.card.name}`,
-              bottom: `${topHit.card.setCode} #${topHit.card.collectorNumber} • Sim ${topHit.similarityPct}% (d=${topHit.hammingDistance}/768)`,
-            });
-            if (topHit.card.setCode) setLastDetectedSet(topHit.card.setCode);
-            if (isDeckValidateMode) recordDeckScanMatch(topHit.card, autoScan);
-            return;
-          }
-        }
-
-        // Stage 1: Sequential live-calibrated OCR (soft Title + p10..p99 soft-inverted Footer!)
-        const { titleText, bottomText } = await runSequentialOcrWithCalib(source, box, calibration);
-
-        setOcrDebug({ title: titleText, bottom: bottomText });
-        if (!titleText && !bottomText) {
-          setScanFeedback(
-            'Could not read text from the card. Click CALIBRATE to inspect camera focus/crops, or type the 2 bottom lines below.'
-          );
-          return;
-        }
-
-        // Stage 2: Server exact-code + all-printings expansion
-        const matched = await api.recognizeCard({
-          titleText,
-          bottomText,
-          preferredSet: preferredSet.trim() || undefined,
-        });
-
-        if (!matched) {
-          setScanFeedback('No card detected. Adjust framing/lighting or use the 2-line bottom code lookup.');
-          return;
-        }
-
-        setDetectedSignals(matched.detectedSignals || null);
-        setIsLandMode(Boolean(matched.isBasicLand));
-        setHasMultiPrints(Boolean(matched.hasMultiplePrintings || matched.isBasicLand));
-        setLandFilter('');
-        setLandFullArtOnly(false);
-
-        if (matched.detectedSignals?.setCode) {
-          setLastDetectedSet(matched.detectedSignals.setCode);
-        } else if (matched.bestMatch?.setCode) {
-          setLastDetectedSet(matched.bestMatch.setCode);
-        }
-
-        if (matched.bestMatch) {
-          setScanFeedback(null);
-          const initialCands: CandidateMatch[] = matched.candidates || [];
-          setBestMatch(matched.bestMatch);
-          setBestReason(matched.bestReason);
-          setCandidates(initialCands);
-          setManualCorrection(matched.cleanedTitle || matched.bestMatch.name);
-
-          // Cache exact match into local Moss Hash DB for instant <2ms future re-scans!
-          if (matched.exactPrintingMatched) {
-            void getOrComputeCardMossHash(matched.bestMatch).then(() => refreshMossStats());
-          }
-
-          let finalResolvedCard = matched.bestMatch;
-          // Stage 3: Moss Machine RGB-256 pHash + 4-Region Visual Printing Matcher for ANY card with multiple printings!
-          if (
-            !matched.exactPrintingMatched &&
-            (matched.hasMultiplePrintings || matched.isBasicLand) &&
-            initialCands.length > 1 &&
-            (cardSig || mossProbes.length > 0)
-          ) {
-            const ranked = await rankCandidatesByArt(initialCands, cardSig, false, mossProbes);
-            setCandidates(ranked);
-            if (ranked[0]?.card) {
-              finalResolvedCard = ranked[0].card;
-              setBestMatch(ranked[0].card);
-              setBestReason(
-                ranked[0].artScore !== undefined
-                  ? `Moss pHash (${ranked[0].artScore}%) • ${ranked[0].card.setCode} #${ranked[0].card.collectorNumber}`
-                  : ranked[0].reason
-              );
-            }
-          }
-          if (isDeckValidateMode && finalResolvedCard) {
-            recordDeckScanMatch(finalResolvedCard, autoScan);
-          }
-        } else {
-          if (matched.cleanedTitle) setManualCorrection(matched.cleanedTitle);
-          setScanFeedback(
-            matched.cleanedTitle
-              ? `Could not find a Scryfall match for "${matched.cleanedTitle}". Try CALIBRATE or the 2-line bottom code lookup.`
-              : 'Could not recognize the card from this frame. Click CALIBRATE to inspect crops & focus, or type the 2 bottom lines.'
-          );
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Scan failed';
-        setScanFeedback(`Scan error: ${msg}`);
-        console.error('Scan error:', err);
-      } finally {
-        isBusyRef.current = false;
-        setScanning(false);
-      }
-    },
-    [
-      preferredSet,
-      rankCandidatesByArt,
-      mossStats.totalCards,
-      calibration,
-      runSequentialOcrWithCalib,
-      refreshMossStats,
-      isDeckValidateMode,
-      recordDeckScanMatch,
-      autoScan,
-    ]
-  );
-
-  // Live Auto-Scan interval
-  useEffect(() => {
-    if (autoScanTimerRef.current) {
-      window.clearInterval(autoScanTimerRef.current);
-      autoScanTimerRef.current = null;
-    }
-    if (open && mode === 'camera' && autoScan && cameraReady && ocrReady) {
-      autoScanTimerRef.current = window.setInterval(() => {
-        if (videoRef.current && !isBusyRef.current) {
-          scanSourceElement(videoRef.current, false);
-        }
-      }, 1600);
-    }
-    return () => {
-      if (autoScanTimerRef.current) {
-        window.clearInterval(autoScanTimerRef.current);
-        autoScanTimerRef.current = null;
-      }
-    };
-  }, [open, mode, autoScan, cameraReady, ocrReady, scanSourceElement]);
-
-  // Bulk queue helpers
+  // Bulk queue helper (placed above scanSourceElement so Quick Sling can auto-queue verified hits)
   const queueBulkCard = useCallback((card: CardData, isFoil: boolean, count = 1) => {
     const addCount = Math.max(1, Math.min(999, Math.floor(count) || 1));
     const key = `${card.id}:${isFoil ? 'f' : 'n'}`;
@@ -1483,6 +1418,548 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     setJustAddedId(`${card.id}-${isFoil ? 'f' : 'n'}`);
     window.setTimeout(() => setJustAddedId(null), 900);
   }, []);
+
+  // Core Exact-Printing Recognition Protocol:
+  //   Stage 0a: Closed-Set Audit Local Visual Match (~15ms, zero OCR, zero network!)
+  //   Stage 0b: Full Local Visual Index Match (zero OCR!)
+  //   Stage 1:  Sequential Live-Calibrated OCR (with pure-noise pre-filter)
+  //   Stage 1.5: Local Audit Title + Visual Shortcut (zero network!)
+  //   Stage 2+3: Scryfall Lookup + Multi-Printing Visual Ranking
+  //   Stage 3.5: Mandatory Visual + Title Confidence Gate (eliminates bogus reads & false "Not In Deck"!)
+  const scanSourceElement = useCallback(
+    async (
+      source: HTMLVideoElement | HTMLImageElement,
+      fullImageMode = false,
+      opts?: { fromAuto?: boolean; capturedThumb?: CardMotionThumb | null }
+    ): Promise<'matched' | 'unclear' | 'error'> => {
+      const fromAuto = Boolean(opts?.fromAuto);
+      if (isBusyRef.current) return 'unclear';
+      const srcW = source instanceof HTMLVideoElement ? source.videoWidth : source.naturalWidth;
+      const srcH = source instanceof HTMLVideoElement ? source.videoHeight : source.naturalHeight;
+      if (!srcW || !srcH) return 'unclear';
+
+      isBusyRef.current = true;
+      setScanning(true);
+      if (!fromAuto) setScanFeedback(null);
+      try {
+        // Automatic card-boundary detection (or user's locked Touch Custom Crop!)
+        const box = detectCardBounds(source, fullImageMode, calibration);
+        setLiveBox(box);
+        const { cardX, cardY, cardW, cardH } = box;
+
+        // Capture Moss Machine Hybrid RGB-DCT pHash probes (3 scales + 4 shift offsets + 180°) + 6-spot color signature
+        const mossProbes = computeMossProbeHashes(source, cardX, cardY, cardW, cardH);
+        lastMossProbesRef.current = mossProbes;
+        const cardSig = extractCardVisualSignature(source, cardX, cardY, cardW, cardH);
+        lastCardSigRef.current = cardSig;
+        if (cardSig?.colorProfile) setLiveColorProfile(cardSig.colorProfile);
+
+        const finalizeAcceptedCard = (
+          card: CardData,
+          reasonText: string,
+          candList: CandidateMatch[],
+          debugTitle: string,
+          debugBottom: string,
+          highConfidenceExternal: boolean
+        ): 'matched' | 'unclear' => {
+          const inAudit = isDeckValidateMode ? isCardInAuditList(card) : false;
+
+          // In Audit Auto/Slinger mode, require 2-frame consensus before recording an unexpected "Not In Deck" card
+          if (isDeckValidateMode && !inAudit && fromAuto && !highConfidenceExternal) {
+            const now = Date.now();
+            const pending = pendingUnexpectedRef.current;
+            if (!pending || pending.id !== card.id || now - pending.at > 4500) {
+              pendingUnexpectedRef.current = { id: card.id, at: now };
+              return 'unclear';
+            }
+            pendingUnexpectedRef.current = null;
+          } else {
+            pendingUnexpectedRef.current = null;
+          }
+
+          const landFlag = isBasicLand(card);
+          setScanFeedback(null);
+          setBestMatch(card);
+          setBestReason(reasonText);
+          setCandidates(candList);
+          setIsLandMode(landFlag);
+          setHasMultiPrints(candList.length > 1 || landFlag);
+          setManualCorrection(card.name);
+          setDetectedSignals({
+            setCode: card.setCode || null,
+            collectorNumber: card.collectorNumber || null,
+            year: card.releasedAt?.slice(0, 4) || null,
+            artist: card.artist || null,
+          });
+          setOcrDebug({ title: debugTitle, bottom: debugBottom });
+          if (card.setCode) setLastDetectedSet(card.setCode);
+
+          if (isDeckValidateMode) {
+            recordDeckScanMatch(card, fromAuto);
+          } else if (fromAuto && scanWorkflow === 'bulk' && quickSling) {
+            queueBulkCard(card, false, 1);
+            playAuditPing('exact');
+          }
+
+          // Remember manual scan thumb so toggling Slinger ON won't immediately duplicate-scan the same card
+          if (!fromAuto && source instanceof HTMLVideoElement) {
+            const snap = opts?.capturedThumb ?? sampleCardMotionThumb(source, cardX, cardY, cardW, cardH);
+            if (snap) {
+              slingerMotionRef.current.lastScannedThumb = snap;
+              slingerMotionRef.current.sawCardTransition = false;
+              slingerMotionRef.current.lastScanAt = Date.now();
+            }
+          }
+          return 'matched';
+        };
+
+        // Stage 0a (CLOSED-SET AUDIT INSTANT MATCH): Search ONLY target Deck / Collection cards first (~15ms total!)
+        if (isDeckValidateMode && mossProbes.length > 0 && auditCardIdSet.size > 0) {
+          const rawAuditHits = await searchMossHashDb(mossProbes, {
+            cardIds: auditCardIdSet,
+            topK: 8,
+          });
+          if (rawAuditHits.length > 0) {
+            const auditMatches = rawAuditHits
+              .map((m) => {
+                const colorDelta = scoreCardFrameColorDelta(cardSig?.colorProfile, m.card);
+                const blendedPct = Math.max(
+                  0,
+                  Math.min(100, Math.round((m.similarityPct + colorDelta * 0.75) * 10) / 10)
+                );
+                return { ...m, similarityPct: blendedPct, rawHashPct: m.similarityPct };
+              })
+              .sort((a, b) => b.similarityPct - a.similarityPct);
+
+            const topHit = auditMatches[0];
+            const secondHit = auditMatches[1];
+            const marginPct =
+              topHit && secondHit ? topHit.similarityPct - secondHit.similarityPct : 100;
+            const isSmallDeck = auditCardIdSet.size <= 300;
+            const isConfidentAuditHit =
+              Boolean(topHit) &&
+              topHit.rawHashPct >= (isSmallDeck ? 66 : 69) &&
+              (topHit.similarityPct >= (isSmallDeck ? 75 : 77) ||
+                (topHit.similarityPct >= (isSmallDeck ? 69 : 71) &&
+                  marginPct >= (isSmallDeck ? 4.5 : 5.0)));
+
+            if (isConfidentAuditHit && topHit) {
+              return finalizeAcceptedCard(
+                topHit.card,
+                `Instant Visual (${topHit.similarityPct}% • ${cardSig?.colorProfile.frameLabel || 'Auto'} • +${marginPct.toFixed(1)}%)`,
+                auditMatches.map((m) => ({
+                  card: m.card,
+                  reason: `Deck Visual ${m.similarityPct}%`,
+                  artScore: m.similarityPct,
+                })),
+                `[Instant Deck Visual ${box.method}] ${topHit.card.name}`,
+                `${topHit.card.setCode} #${topHit.card.collectorNumber} • Sim ${topHit.similarityPct}% (d=${topHit.hammingDistance}/768)`,
+                true
+              );
+            }
+          }
+        }
+
+        // Stage 0b (Full Local Moss Visual DB Fast Path + 6-Spot Frame Color Scoring)
+        if (mossProbes.length > 0) {
+          const rawDbMatches = await searchMossHashDb(mossProbes, {
+            setCode: preferredSet.trim() || undefined,
+            topK: 16,
+          });
+          if (rawDbMatches.length > 0) {
+            const dbMatches = rawDbMatches
+              .map((m) => {
+                const colorDelta = scoreCardFrameColorDelta(cardSig?.colorProfile, m.card);
+                const blendedPct = Math.max(
+                  0,
+                  Math.min(100, Math.round((m.similarityPct + colorDelta * 0.75) * 10) / 10)
+                );
+                return { ...m, similarityPct: blendedPct, rawHashPct: m.similarityPct };
+              })
+              .sort((a, b) => b.similarityPct - a.similarityPct);
+
+            const topHit = dbMatches[0];
+            const secondHit = dbMatches[1];
+            const marginPct =
+              topHit && secondHit ? topHit.similarityPct - secondHit.similarityPct : 100;
+            const isConfidentMossHit =
+              Boolean(topHit) &&
+              topHit.rawHashPct >= 70 &&
+              (topHit.similarityPct >= 78 || (topHit.similarityPct >= 72 && marginPct >= 5));
+
+            if (isConfidentMossHit && topHit) {
+              return finalizeAcceptedCard(
+                topHit.card,
+                `Visual + Color (${topHit.similarityPct}% • ${cardSig?.colorProfile.frameLabel || 'Auto'} • +${marginPct.toFixed(1)}%)`,
+                dbMatches.map((m) => ({
+                  card: m.card,
+                  reason: `Moss pHash ${m.similarityPct}%`,
+                  artScore: m.similarityPct,
+                })),
+                `[Moss pHash ${box.method}] ${topHit.card.name}`,
+                `${topHit.card.setCode} #${topHit.card.collectorNumber} • Sim ${topHit.similarityPct}% (d=${topHit.hammingDistance}/768)`,
+                topHit.similarityPct >= 78
+              );
+            }
+          }
+        }
+
+        // Stage 1: Sequential live-calibrated OCR (fallback when card is not yet in local Visual DB)
+        if (!workerRef.current) {
+          if (!fromAuto) {
+            setScanFeedback('OCR engine is still loading — wait a moment or pre-index your deck/set.');
+          }
+          return 'unclear';
+        }
+        const { titleText, bottomText } = await runSequentialOcrWithCalib(source, box, calibration);
+        setOcrDebug({ title: titleText, bottom: bottomText });
+
+        const cleanTitleAlnum = titleText.replace(/[^A-Za-z0-9]/g, '');
+        const cleanBottomAlnum = bottomText.replace(/[^A-Za-z0-9]/g, '');
+        if (cleanTitleAlnum.length < 3 && cleanBottomAlnum.length < 3) {
+          if (!fromAuto) {
+            setScanFeedback(
+              'Could not read clear text from the card (glare or blur). Tap CALIBRATE or nudge card slightly.'
+            );
+          }
+          return 'unclear';
+        }
+
+        // Stage 1.5 (Local Audit Title + Visual Shortcut — zero Scryfall latency!)
+        if (isDeckValidateMode && cleanTitleAlnum.length >= 3 && deckMainEntries.length > 0) {
+          const titleScored = auditUniqueCards
+            .map((card) => ({
+              card,
+              titleSim: computeTitleSimilarity(titleText, card.name),
+              colorDelta: scoreCardFrameColorDelta(cardSig?.colorProfile, card),
+            }))
+            .filter((x) => x.titleSim >= 0.74 && x.colorDelta >= -3)
+            .sort((a, b) => b.titleSim - a.titleSim || b.colorDelta - a.colorDelta);
+
+          if (titleScored.length > 0) {
+            const topTitle = titleScored[0];
+            // If multiple printings of the same card name exist in the audit list, pick the best visual match
+            const sameNameGroup = titleScored.filter(
+              (x) => x.card.name.toLowerCase() === topTitle.card.name.toLowerCase()
+            );
+            let bestLocal = topTitle.card;
+            let bestLocalVisual: number | undefined;
+            if (mossProbes.length > 0) {
+              const checked = await Promise.all(
+                sameNameGroup.slice(0, 6).map(async (item) => {
+                  const rec = await getOrComputeCardMossHash(item.card);
+                  const pct = rec
+                    ? mossDistanceToPct(minProbeDistance(mossProbes, rec.words))
+                    : undefined;
+                  return { card: item.card, pct };
+                })
+              );
+              checked.sort((a, b) => (b.pct ?? -1) - (a.pct ?? -1));
+              if (checked[0]) {
+                bestLocal = checked[0].card;
+                bestLocalVisual = checked[0].pct;
+              }
+            }
+            if (
+              topTitle.titleSim >= 0.86 ||
+              (bestLocalVisual !== undefined && bestLocalVisual >= 60)
+            ) {
+              return finalizeAcceptedCard(
+                bestLocal,
+                bestLocalVisual !== undefined
+                  ? `Local Title + Visual (${Math.round(topTitle.titleSim * 100)}% name • ${bestLocalVisual}% art)`
+                  : `Local Title Match (${Math.round(topTitle.titleSim * 100)}%)`,
+                sameNameGroup.map((x) => ({
+                  card: x.card,
+                  reason: `Title ${Math.round(x.titleSim * 100)}%`,
+                })),
+                titleText,
+                bottomText,
+                true
+              );
+            }
+          }
+        }
+
+        // Stage 2: Server exact-code + all-printings expansion
+        const matched = await api.recognizeCard({
+          titleText,
+          bottomText,
+          preferredSet: preferredSet.trim() || undefined,
+        });
+
+        if (!matched || !matched.bestMatch) {
+          if (!fromAuto) {
+            if (matched?.cleanedTitle) setManualCorrection(matched.cleanedTitle);
+            setScanFeedback(
+              matched?.cleanedTitle
+                ? `Could not find a Scryfall match for "${matched.cleanedTitle}". Try CALIBRATE or the 2-line bottom code lookup.`
+                : 'Could not recognize the card from this frame. Click CALIBRATE to inspect crops & focus, or type the 2 bottom lines.'
+            );
+          }
+          return 'unclear';
+        }
+
+        setLandFilter('');
+        setLandFullArtOnly(false);
+
+        const initialCands: CandidateMatch[] = matched.candidates || [];
+        let finalResolvedCard = matched.bestMatch;
+        let finalReason = matched.bestReason || 'OCR Match';
+        let finalCandidates = initialCands;
+        let rankedTopScore: number | undefined;
+
+        // Stage 3: Moss Machine RGB-256 pHash + 4-Region Visual Printing Matcher for multi-printing cards
+        if (
+          !matched.exactPrintingMatched &&
+          (matched.hasMultiplePrintings || matched.isBasicLand) &&
+          initialCands.length > 1 &&
+          (cardSig || mossProbes.length > 0)
+        ) {
+          const ranked = await rankCandidatesByArt(initialCands, cardSig, false, mossProbes);
+          finalCandidates = ranked;
+          if (ranked[0]?.card) {
+            finalResolvedCard = ranked[0].card;
+            rankedTopScore = ranked[0].artScore;
+            finalReason =
+              ranked[0].artScore !== undefined
+                ? `Visual + OCR (${ranked[0].artScore}%) • ${ranked[0].card.setCode} #${ranked[0].card.collectorNumber}`
+                : ranked[0].reason;
+          }
+        }
+
+        // Stage 3.5: MANDATORY Visual + Title Confidence Gate (prevents garbled sleeve glare from logging bogus cards!)
+        const titleSim = computeTitleSimilarity(titleText, finalResolvedCard.name);
+        const colorDelta = scoreCardFrameColorDelta(cardSig?.colorProfile, finalResolvedCard);
+        let visualPct = rankedTopScore;
+        if (visualPct === undefined && mossProbes.length > 0) {
+          const rec = await getOrComputeCardMossHash(finalResolvedCard);
+          if (rec) {
+            const rawPct = mossDistanceToPct(minProbeDistance(mossProbes, rec.words));
+            visualPct = Math.max(0, Math.min(100, Math.round(rawPct + colorDelta * 0.75)));
+            void refreshMossStats();
+          }
+        }
+
+        const verifiedByExactCode =
+          Boolean(matched.exactPrintingMatched) &&
+          (titleSim >= 0.36 ||
+            cleanTitleAlnum.length < 3 ||
+            (visualPct !== undefined && visualPct >= 61));
+        const verifiedByTitle =
+          titleSim >= 0.78 && colorDelta >= -3 && (visualPct === undefined || visualPct >= 56);
+        const verifiedByTitleAndVisual =
+          visualPct !== undefined && visualPct >= 68 && titleSim >= 0.48 && colorDelta >= -3;
+        const verifiedByStrongVisual = visualPct !== undefined && visualPct >= 76;
+
+        const isVerifiedMatch =
+          verifiedByExactCode ||
+          verifiedByTitle ||
+          verifiedByTitleAndVisual ||
+          verifiedByStrongVisual;
+
+        if (!isVerifiedMatch) {
+          if (!fromAuto) {
+            if (matched.cleanedTitle) setManualCorrection(matched.cleanedTitle);
+            setScanFeedback(
+              `Unclear read ("${matched.cleanedTitle || titleText || bottomText}") didn't visually match ${finalResolvedCard.name} (${Math.round(titleSim * 100)}% name${visualPct !== undefined ? `, ${visualPct}% art` : ''}). Adjust glare/card or tap Lookup.`
+            );
+          }
+          return 'unclear';
+        }
+
+        // Cache verified card's visual hash so future scans lock in <15ms
+        if (matched.exactPrintingMatched || (visualPct !== undefined && visualPct >= 68)) {
+          void getOrComputeCardMossHash(finalResolvedCard).then(() => refreshMossStats());
+        }
+
+        const highConfidenceExternal =
+          (Boolean(matched.exactPrintingMatched) && titleSim >= 0.65) ||
+          (visualPct !== undefined && visualPct >= 75 && titleSim >= 0.65);
+
+        return finalizeAcceptedCard(
+          finalResolvedCard,
+          finalReason,
+          finalCandidates,
+          titleText,
+          bottomText,
+          highConfidenceExternal
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Scan failed';
+        if (!fromAuto) setScanFeedback(`Scan error: ${msg}`);
+        console.error('Scan error:', err);
+        return 'error';
+      } finally {
+        isBusyRef.current = false;
+        setScanning(false);
+      }
+    },
+    [
+      preferredSet,
+      rankCandidatesByArt,
+      calibration,
+      runSequentialOcrWithCalib,
+      refreshMossStats,
+      isDeckValidateMode,
+      isCardInAuditList,
+      auditCardIdSet,
+      auditUniqueCards,
+      deckMainEntries.length,
+      recordDeckScanMatch,
+      scanWorkflow,
+      quickSling,
+      queueBulkCard,
+      playAuditPing,
+    ]
+  );
+
+  // Keep latest scanSourceElement accessible to the Card Slinger motion loop without resetting motion state
+  const scanFnRef = useRef(scanSourceElement);
+  scanFnRef.current = scanSourceElement;
+  const canScanVisualOrOcr = ocrReady || (isDeckValidateMode && auditIndexState.cached > 0);
+  const canScanRef = useRef(canScanVisualOrOcr);
+  canScanRef.current = canScanVisualOrOcr;
+
+  // Card Slinger 3.0 Motion-Gated Auto-Scan Loop (~9fps lightweight thumbnail diff, scans ONLY when a new card settles!)
+  useEffect(() => {
+    if (autoScanTimerRef.current) {
+      window.clearInterval(autoScanTimerRef.current);
+      autoScanTimerRef.current = null;
+    }
+
+    if (!open || mode !== 'camera' || !autoScan || !cameraReady) {
+      setSlingerState('idle');
+      return;
+    }
+
+    // Reset motion gate when toggling Slinger Auto ON
+    slingerMotionRef.current = {
+      prevThumb: null,
+      lastScannedThumb: null,
+      stableCount: 0,
+      motionCount: 0,
+      peakDiffDuringMotion: 0,
+      sawCardTransition: false,
+      retryCount: 0,
+      lastScanAt: 0,
+      nextAllowedAt: 0,
+    };
+    pendingUnexpectedRef.current = null;
+    setSlingerState('empty');
+
+    autoScanTimerRef.current = window.setInterval(() => {
+      const video = videoRef.current;
+      if (
+        !video ||
+        !video.videoWidth ||
+        isBusyRef.current ||
+        cropEditModeRef.current ||
+        !canScanRef.current
+      ) {
+        return;
+      }
+
+      const box = detectCardBounds(video, false, calibRef.current);
+      const thumb = sampleCardMotionThumb(video, box.cardX, box.cardY, box.cardW, box.cardH);
+      if (!thumb) return;
+
+      const m = slingerMotionRef.current;
+
+      // 1. Empty Card Slinger tray / uniform surface -> wait quietly without scanning!
+      const isEmptyTray = thumb.stdDev < 13 || thumb.sharpness < 3.4;
+      if (isEmptyTray) {
+        if (m.lastScannedThumb) {
+          m.sawCardTransition = true;
+          m.lastScannedThumb = null;
+          m.retryCount = 0;
+        }
+        m.stableCount = 0;
+        m.motionCount = 0;
+        m.peakDiffDuringMotion = 0;
+        m.prevThumb = thumb;
+        setSlingerState('empty');
+        return;
+      }
+
+      const frameDiff = m.prevThumb ? computeMotionThumbDiff(thumb, m.prevThumb) : 99;
+      m.prevThumb = thumb;
+      const diffFromLast = m.lastScannedThumb
+        ? computeMotionThumbDiff(thumb, m.lastScannedThumb)
+        : 99;
+
+      // 2. Card is sliding / dropping / hand in frame -> wait for it to settle cleanly!
+      if (frameDiff > 4.0) {
+        m.stableCount = 0;
+        m.motionCount++;
+        if (diffFromLast > m.peakDiffDuringMotion) {
+          m.peakDiffDuringMotion = diffFromLast;
+        }
+        // Detect a physical card drop/swap even when two identical basic lands stack back-to-back!
+        if (m.motionCount >= 2 && m.peakDiffDuringMotion >= 13.0) {
+          m.sawCardTransition = true;
+          m.retryCount = 0;
+        }
+        setSlingerState('moving');
+        return;
+      }
+
+      // 3. Card is stationary -> require 2 consecutive crisp frames (~220ms) before locking!
+      m.stableCount++;
+      if (m.stableCount < 2) {
+        setSlingerState(m.lastScannedThumb ? 'waiting-next' : 'settling');
+        return;
+      }
+
+      const now = Date.now();
+      if (now < m.nextAllowedAt) return;
+
+      const isNewCardVisual = !m.lastScannedThumb || diffFromLast >= 10.5;
+      const isSameArtDropped = m.sawCardTransition && now - m.lastScanAt >= 900;
+
+      if (!isNewCardVisual && !isSameArtDropped) {
+        m.motionCount = 0;
+        m.peakDiffDuringMotion = 0;
+        setSlingerState(m.retryCount >= 2 ? 'unclear' : 'waiting-next');
+        return;
+      }
+
+      // 4. Fire recognition on the crisp, stationary new card!
+      setSlingerState('scanning');
+      m.motionCount = 0;
+      m.peakDiffDuringMotion = 0;
+      const capturedThumb = thumb;
+      void scanFnRef.current(video, false, { fromAuto: true, capturedThumb }).then((status) => {
+        if (status === 'matched') {
+          m.lastScannedThumb = capturedThumb;
+          m.sawCardTransition = false;
+          m.retryCount = 0;
+          m.lastScanAt = Date.now();
+          m.nextAllowedAt = m.lastScanAt + 350;
+          setSlingerState('waiting-next');
+        } else {
+          m.retryCount++;
+          if (m.retryCount >= 2) {
+            // Stop spinning on an unreadable glare frame until card moves/nudges
+            m.lastScannedThumb = capturedThumb;
+            m.sawCardTransition = false;
+            setSlingerState('unclear');
+          } else {
+            // Brief retry after focus settles (also confirms 2-frame "Not In Deck" consensus!)
+            m.nextAllowedAt = Date.now() + 380;
+            setSlingerState('settling');
+          }
+        }
+      });
+    }, 110);
+
+    return () => {
+      if (autoScanTimerRef.current) {
+        window.clearInterval(autoScanTimerRef.current);
+        autoScanTimerRef.current = null;
+      }
+    };
+  }, [open, mode, autoScan, cameraReady]);
 
   const adjustBulkItemQty = (key: string, delta: number) => {
     setBulkQueue((prev) =>
@@ -1674,9 +2151,9 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         document.activeElement?.tagName === 'INPUT' ||
         document.activeElement?.tagName === 'TEXTAREA' ||
         document.activeElement?.tagName === 'SELECT';
-      if (e.code === 'Space' && mode === 'camera' && cameraReady && ocrReady && !inInput) {
+      if (e.code === 'Space' && mode === 'camera' && cameraReady && canScanVisualOrOcr && !inInput) {
         e.preventDefault();
-        if (videoRef.current) scanSourceElement(videoRef.current, false);
+        if (videoRef.current) void scanSourceElement(videoRef.current, false);
       } else if (e.key === 'Enter' && scanWorkflow === 'bulk' && bestMatch && !inInput) {
         e.preventDefault();
         queueBulkCard(bestMatch, false, parsedBulkQty);
@@ -1684,7 +2161,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, mode, cameraReady, ocrReady, scanSourceElement, scanWorkflow, bestMatch, queueBulkCard, parsedBulkQty]);
+  }, [open, mode, cameraReady, canScanVisualOrOcr, scanSourceElement, scanWorkflow, bestMatch, queueBulkCard, parsedBulkQty]);
 
   // Manual search / tweak (also supports typing "Forest BLB" or "BLB 278"!)
   const handleManualSearch = async (e: React.FormEvent) => {
@@ -2085,14 +2562,41 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                         </div>
                       )}
 
-                      {(scanning || artMatching) && (
-                        <div className="absolute top-3 left-3 px-2.5 py-1 rounded-[2px] bg-[#1f130a]/90 border border-[#c9a24a] text-xs font-semibold text-[#f3dc8f] flex items-center gap-1.5">
+                      {(scanning || artMatching) ? (
+                        <div className="pointer-events-none absolute top-2.5 left-2.5 px-2.5 py-1 rounded-[2px] bg-[#1f130a]/90 border border-[#c9a24a] text-xs font-semibold text-[#f3dc8f] flex items-center gap-1.5">
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
                           {artMatching
                             ? 'Matching art, frame & set symbol...'
-                            : 'Reading card...'}
+                            : 'Matching card...'}
                         </div>
-                      )}
+                      ) : autoScan && slingerState !== 'idle' ? (
+                        <div
+                          className={`pointer-events-none absolute top-2.5 left-2.5 px-2.5 py-1 rounded-[2px] border text-[11px] font-arena font-bold flex items-center gap-1.5 shadow ${
+                            slingerState === 'waiting-next'
+                              ? 'bg-[#1d4a25]/95 border-[#9fe0a8] text-[#dff2e1]'
+                              : slingerState === 'moving'
+                                ? 'bg-[#1d3c5c]/95 border-[#9cc7ea] text-[#e8f4ff]'
+                                : slingerState === 'unclear'
+                                  ? 'bg-[#752718]/95 border-[#f0c0b8] text-[#fff4d6]'
+                                  : 'bg-[#1f130a]/90 border-[#c9a24a] text-[#f3dc8f]'
+                          }`}
+                        >
+                          {slingerState === 'waiting-next' ? (
+                            <>
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Locked ✓ — slide next card</span>
+                            </>
+                          ) : slingerState === 'moving' ? (
+                            <span>Card sliding…</span>
+                          ) : slingerState === 'settling' ? (
+                            <span>Focusing…</span>
+                          ) : slingerState === 'unclear' ? (
+                            <span>Glare / unclear — nudge or tap SCAN</span>
+                          ) : (
+                            <span>Slide card into tray…</span>
+                          )}
+                        </div>
+                      ) : null}
                     </>
                   )}
                 </div>
@@ -2103,9 +2607,9 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                     type="button"
                     onClick={() => {
                       unlockAudio();
-                      if (videoRef.current) scanSourceElement(videoRef.current, false);
+                      if (videoRef.current) void scanSourceElement(videoRef.current, false);
                     }}
-                    disabled={!cameraReady || !ocrReady || scanning}
+                    disabled={!cameraReady || !canScanVisualOrOcr || scanning}
                     className="flex-1 arena-btn-primary py-3 sm:py-2.5 px-4 text-sm sm:text-xs flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45"
                   >
                     {scanning ? (
@@ -2140,17 +2644,18 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                       unlockAudio();
                       setAutoScan((v) => !v);
                     }}
-                    disabled={!cameraReady || !ocrReady}
+                    disabled={!cameraReady || !canScanVisualOrOcr}
+                    title="Motion-gated Card Slinger mode: waits for each card to stop moving, scans once, pings, then waits for the next card"
                     className={`px-3.5 py-3 sm:py-2.5 text-xs flex items-center justify-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-40 ${
                       autoScan ? 'arena-btn-pink' : 'arena-btn-secondary'
                     }`}
                   >
                     {autoScan ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                    <span>{autoScan ? 'Stop' : 'Auto'}</span>
+                    <span>{autoScan ? 'Stop' : 'Slinger'}</span>
                   </button>
                 </div>
 
-                {/* Quick Jig Toggles: Custom Touch Crop + Sleeved Cards + Calibrate (1 tap on phone!) */}
+                {/* Quick Jig Toggles: Custom Touch Crop + Sleeved Cards + Quick Sling + Calibrate */}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
@@ -2200,6 +2705,25 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                       <span>Sleeved: {calibration.sleeveMode ? 'ON' : 'OFF'}</span>
                     </button>
 
+                    {!isDeckValidateMode && scanWorkflow === 'bulk' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          unlockAudio();
+                          setQuickSling((v) => !v);
+                        }}
+                        className={`px-2.5 py-1 rounded-[3px] text-[11px] font-arena font-bold flex items-center gap-1 border cursor-pointer transition-colors ${
+                          quickSling
+                            ? 'bg-[#2f6e3a] text-white border-[#9fe0a8]'
+                            : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f] hover:bg-[#fff7df]'
+                        }`}
+                        title="In Slinger mode, automatically add verified cards +1 to Bulk Queue with a ping sound"
+                      >
+                        <Zap className="w-3.5 h-3.5" />
+                        <span>Auto-Queue: {quickSling ? 'ON' : 'OFF'}</span>
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       onClick={() => setCalibOpen((v) => !v)}
@@ -2214,7 +2738,9 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                     </button>
                   </div>
 
-                  {!ocrReady && <span className="text-[11px] text-[#8a5a14] font-semibold">{ocrStatus}</span>}
+                  {!ocrReady && !canScanVisualOrOcr && (
+                    <span className="text-[11px] text-[#8a5a14] font-semibold">{ocrStatus}</span>
+                  )}
                 </div>
 
                 <div className="hidden sm:flex text-[11px] text-[#5a4325] flex-wrap items-center justify-between gap-2">
@@ -3090,6 +3616,58 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                       style={{ width: `${Math.min(100, pct)}%` }}
                     />
                   </div>
+
+                  {/* Instant Visual Index Status Bar (~15ms closed-set Card Slinger matching!) */}
+                  {auditIndexState.total > 0 && (
+                    <div className="rounded-[3px] px-2.5 py-1.5 bg-[#fbf3dc] border border-[#a9874f]/80 space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        {auditIndexState.indexing ? (
+                          <>
+                            <span className="font-semibold text-[#1d3c5c] flex items-center gap-1.5">
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                              Indexing visuals for ~15ms matching ({auditIndexState.cached}/{auditIndexState.total})…
+                            </span>
+                            <button
+                              type="button"
+                              onClick={stopAuditPreIndex}
+                              className="text-[10px] font-bold text-[#9e2a1e] hover:underline cursor-pointer"
+                            >
+                              Pause
+                            </button>
+                          </>
+                        ) : auditIndexState.cached >= auditIndexState.total ? (
+                          <span className="font-semibold text-[#1d4a25] flex items-center gap-1.5">
+                            <Zap className="w-3.5 h-3.5 text-[#2f6e3a]" />
+                            Instant Visual Ready ({auditIndexState.cached}/{auditIndexState.total} cached — zero OCR lag!)
+                          </span>
+                        ) : (
+                          <>
+                            <span className="font-semibold text-[#4a2c0c] flex items-center gap-1">
+                              <Zap className="w-3.5 h-3.5 text-[#8a5a14]" />
+                              Visual Cache: {auditIndexState.cached}/{auditIndexState.total}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void startAuditPreIndex(auditUniqueCards)}
+                              className="px-2 py-0.5 rounded-[2px] bg-[#2b5276] hover:bg-[#1d3c5c] text-white text-[10px] font-arena font-bold cursor-pointer"
+                            >
+                              Pre-Index All (10× Faster)
+                            </button>
+                          </>
+                        )}
+                      </div>
+                      {auditIndexState.indexing && (
+                        <div className="w-full h-1.5 rounded-full bg-[#dec792] overflow-hidden">
+                          <div
+                            className="h-full bg-[#2b5276] transition-all duration-150"
+                            style={{
+                              width: `${Math.min(100, Math.round((auditIndexState.cached / auditIndexState.total) * 100))}%`,
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Live Verdict Banner for Last Scanned Card */}
                   {deckLastVerdict && (

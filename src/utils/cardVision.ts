@@ -1169,6 +1169,199 @@ export function compareCardSignatures(
   return { combined, art, color, frame, symbol };
 }
 
+export interface CardMotionThumb {
+  pixels: Uint8Array;
+  stdDev: number;
+  mean: number;
+  sharpness: number;
+}
+
+const MOTION_W = 32;
+const MOTION_H = 44;
+let sharedMotionCanvas: HTMLCanvasElement | null = null;
+let sharedMotionCtx: CanvasRenderingContext2D | null = null;
+
+/**
+ * Ultra-fast (<0.3ms) 32x44 grayscale thumbnail of the interior of the card box
+ * used by the Card Slinger motion-gated state machine to detect:
+ *  - empty tray (low stdDev / low edge sharpness)
+ *  - sliding / bouncing card (high frame-to-frame diff)
+ *  - stationary settled card (low frame-to-frame diff, high diff vs last scanned card)
+ */
+export function sampleCardMotionThumb(
+  source: HTMLVideoElement | HTMLImageElement,
+  cardX: number,
+  cardY: number,
+  cardW: number,
+  cardH: number
+): CardMotionThumb | null {
+  if (!cardW || !cardH) return null;
+  if (!sharedMotionCanvas) {
+    sharedMotionCanvas = document.createElement('canvas');
+    sharedMotionCanvas.width = MOTION_W;
+    sharedMotionCanvas.height = MOTION_H;
+    sharedMotionCtx = sharedMotionCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  const ctx = sharedMotionCtx;
+  if (!ctx) return null;
+
+  // Inset 8% inside the card box so Card Slinger rails / sleeve rims don't create false motion or texture
+  const ix = cardX + cardW * 0.08;
+  const iy = cardY + cardH * 0.08;
+  const iw = Math.max(8, cardW * 0.84);
+  const ih = Math.max(8, cardH * 0.84);
+
+  try {
+    ctx.drawImage(source, ix, iy, iw, ih, 0, 0, MOTION_W, MOTION_H);
+    const data = ctx.getImageData(0, 0, MOTION_W, MOTION_H).data;
+    const n = MOTION_W * MOTION_H;
+    const pixels = new Uint8Array(n);
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+      const p = i * 4;
+      const g = (data[p] * 77 + data[p + 1] * 150 + data[p + 2] * 29) >> 8;
+      pixels[i] = g;
+      sum += g;
+    }
+    const mean = sum / n;
+    let varSum = 0;
+    for (let i = 0; i < n; i++) {
+      const d = pixels[i] - mean;
+      varSum += d * d;
+    }
+    const stdDev = Math.sqrt(varSum / n);
+
+    // Mean local gradient magnitude (distinguishes crisp printed card from blurry motion or blank PLA tray)
+    let gradSum = 0;
+    let gradCount = 0;
+    for (let y = 0; y < MOTION_H - 1; y++) {
+      const row = y * MOTION_W;
+      for (let x = 0; x < MOTION_W - 1; x++) {
+        const idx = row + x;
+        const c = pixels[idx];
+        gradSum += Math.abs(pixels[idx + 1] - c) + Math.abs(pixels[idx + MOTION_W] - c);
+        gradCount += 2;
+      }
+    }
+    const sharpness = gradCount > 0 ? gradSum / gradCount : 0;
+
+    return { pixels, stdDev, mean, sharpness };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Exposure-resilient visual difference between two card motion thumbnails (0..255).
+ * Mostly zero-mean structural MAD so iPhone auto-exposure flicker doesn't look like a new card,
+ * blended with 25% mean-brightness shift so dark-to-light card transitions still register strongly.
+ */
+export function computeMotionThumbDiff(a: CardMotionThumb, b: CardMotionThumb): number {
+  const n = Math.min(a.pixels.length, b.pixels.length);
+  if (n === 0) return 0;
+  const meanDelta = a.mean - b.mean;
+  let zeroMeanMad = 0;
+  for (let i = 0; i < n; i++) {
+    zeroMeanMad += Math.abs((a.pixels[i] - b.pixels[i]) - meanDelta);
+  }
+  zeroMeanMad /= n;
+  return zeroMeanMad * 0.78 + Math.min(45, Math.abs(meanDelta)) * 0.22;
+}
+
+function normalizeTitleForCompare(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[’'`]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function levenshteinDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = new Int32Array(n + 1);
+  let curr = new Int32Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    const ai = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = ai === b.charCodeAt(j - 1) ? 0 : 1;
+      const del = prev[j] + 1;
+      const ins = curr[j - 1] + 1;
+      const sub = prev[j - 1] + cost;
+      curr[j] = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub);
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[n];
+}
+
+function bigramDice(a: string, b: string): number {
+  if (a.length < 2 || b.length < 2) return a === b ? 1 : 0;
+  const map = new Map<string, number>();
+  for (let i = 0; i < a.length - 1; i++) {
+    const bg = a.slice(i, i + 2);
+    map.set(bg, (map.get(bg) || 0) + 1);
+  }
+  let inter = 0;
+  for (let i = 0; i < b.length - 1; i++) {
+    const bg = b.slice(i, i + 2);
+    const c = map.get(bg) || 0;
+    if (c > 0) {
+      inter++;
+      map.set(bg, c - 1);
+    }
+  }
+  return (2 * inter) / (a.length - 1 + (b.length - 1));
+}
+
+function scoreSingleTitlePair(ocrNorm: string, cardNorm: string): number {
+  if (!ocrNorm || !cardNorm) return 0;
+  if (ocrNorm === cardNorm) return 1;
+  // Very short OCR snippets (<3 chars) shouldn't easily match long card names
+  if (ocrNorm.length < 3 && cardNorm.length > 4) return 0.15;
+
+  const maxLen = Math.max(ocrNorm.length, cardNorm.length);
+  const levSim = 1 - levenshteinDistance(ocrNorm, cardNorm) / maxLen;
+  const diceSim = bigramDice(ocrNorm, cardNorm);
+
+  // Prefix / partial match bonus when sleeve glare cuts off the right half of a longer title
+  let prefixSim = 0;
+  if (ocrNorm.length >= 6 && (cardNorm.startsWith(ocrNorm) || ocrNorm.startsWith(cardNorm))) {
+    const minLen = Math.min(ocrNorm.length, cardNorm.length);
+    prefixSim = 0.52 + 0.35 * (minLen / maxLen);
+  }
+
+  return Math.max(levSim, diceSim, prefixSim);
+}
+
+/**
+ * Returns 0..1 similarity between an OCR title string and a Scryfall card name
+ * (handling double-faced / split cards via `//`), used to reject garbled OCR guesses
+ * before they can pollute scan results or Deck Audit "Not In Deck" lists.
+ */
+export function computeTitleSimilarity(ocrTitle: string, cardName: string): number {
+  const ocrNorm = normalizeTitleForCompare(ocrTitle);
+  if (!ocrNorm || !cardName) return 0;
+  const fullNorm = normalizeTitleForCompare(cardName);
+  let best = scoreSingleTitlePair(ocrNorm, fullNorm);
+  if (cardName.includes('//')) {
+    for (const face of cardName.split('//')) {
+      const fNorm = normalizeTitleForCompare(face);
+      if (fNorm) {
+        best = Math.max(best, scoreSingleTitlePair(ocrNorm, fNorm));
+      }
+    }
+  }
+  return Math.round(best * 100) / 100;
+}
+
 const refSigCache = new Map<string, CardVisualSignature | null>();
 
 export function loadReferenceCardSignature(card: CardData): Promise<CardVisualSignature | null> {
