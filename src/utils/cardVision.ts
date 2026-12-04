@@ -15,8 +15,17 @@ export interface VisualMatchBreakdown {
   symbol: number; // 0..100
 }
 
+export interface NormalizedCropBox {
+  x: number; // 0..1 of videoWidth
+  y: number; // 0..1 of videoHeight
+  w: number; // 0.12..1 of videoWidth
+  h: number; // 0.15..1 of videoHeight
+}
+
 export interface CameraCalibration {
   autoDetectCard: boolean;
+  /** Optional user-drawn touch crop rectangle in normalized video coordinates (0..1) */
+  customCardBox?: NormalizedCropBox | null;
   /** Extra inward/outward crop trim around detected card (-0.04 to +0.08) */
   cardInsetPct: number;
   /** Footer strip start Y as fraction of card height (default 0.915 = 91.5%) */
@@ -79,13 +88,13 @@ export interface DetectedCardBox {
   cardH: number;
   srcW: number;
   srcH: number;
-  method: 'full-image' | 'auto-dark-border' | 'auto-edge' | 'center-guide';
+  method: 'full-image' | 'custom-crop' | 'auto-dark-border' | 'auto-edge' | 'center-guide';
 }
 
 /**
  * Pure-Canvas Automatic MTG Card Boundary Detector (live-tested on Full HD webcam: 20/20 exact lock!).
- * Downsamples frame to ~320px wide, isolates the card rectangle via dark-border or Sobel edge density,
- * and validates MTG 488:680 aspect ratio before mapping back to full video resolution.
+ * Supports user-drawn Touch Custom Crop (`customCardBox`) for fixed-height phone jigs,
+ * or automatically isolates the card rectangle via dark-border / Sobel edge density.
  */
 export function detectCardBounds(
   source: HTMLVideoElement | HTMLImageElement,
@@ -97,6 +106,24 @@ export function detectCardBounds(
 
   if (fullImageMode || !srcW || !srcH) {
     return { cardX: 0, cardY: 0, cardW: srcW, cardH: srcH, srcW, srcH, method: 'full-image' };
+  }
+
+  // Priority 0: Exact user-drawn Touch Custom Crop (pixel-for-pixel what the user framed on their phone jig!)
+  const cb = calibration.customCardBox;
+  if (cb && cb.w >= 0.12 && cb.h >= 0.15) {
+    const x = Math.max(0, Math.min(0.88, cb.x));
+    const y = Math.max(0, Math.min(0.85, cb.y));
+    const w = Math.max(0.12, Math.min(1 - x, cb.w));
+    const h = Math.max(0.15, Math.min(1 - y, cb.h));
+    return {
+      cardX: Math.round(x * srcW),
+      cardY: Math.round(y * srcH),
+      cardW: Math.max(32, Math.round(w * srcW)),
+      cardH: Math.max(32, Math.round(h * srcH)),
+      srcW,
+      srcH,
+      method: 'custom-crop',
+    };
   }
 
   // Sleeved cards add ~2.8% outer sleeve rim around the physical card on all 4 sides
@@ -350,7 +377,10 @@ export function analyzeCameraFrame(
     sharpness: Math.round(Math.max(0, variance) * 10) / 10,
     brightness: Math.round(sumLum / (w * h)),
     glarePct: Math.round((glarePx / (w * h)) * 1000) / 10,
-    cardDetected: box.method === 'auto-dark-border' || box.method === 'auto-edge',
+    cardDetected:
+      box.method === 'custom-crop' ||
+      box.method === 'auto-dark-border' ||
+      box.method === 'auto-edge',
     boxMethod: box.method,
     resolution: `${box.srcW}×${box.srcH}`,
   };

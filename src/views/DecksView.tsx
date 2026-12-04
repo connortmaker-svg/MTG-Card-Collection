@@ -24,6 +24,7 @@ import {
   Upload,
   Zap,
   Wand2,
+  Camera,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
@@ -83,6 +84,7 @@ interface DecksViewProps {
   onInspectDeckCard: (card: CardData, tab: 'details' | 'printings', onSwap: (newCard: CardData) => void) => void;
   onSendMissingToWantList: (deck: CommanderDeck, missing: { entry: DeckCardEntry; needed: number }[]) => Promise<number>;
   onAddDeckToCollection: (deck: CommanderDeck) => Promise<number>;
+  onOpenDeckValidator?: (deck: CommanderDeck) => void;
 }
 
 interface DeckFullGridProps {
@@ -398,6 +400,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
   onInspectDeckCard,
   onSendMissingToWantList,
   onAddDeckToCollection,
+  onOpenDeckValidator,
 }) => {
   const [galleryTab, setGalleryTab] = useState<DeckKind>('collection');
 
@@ -1212,6 +1215,17 @@ export const DecksView: React.FC<DecksViewProps> = ({
               >
                 <GitBranch className="w-3.5 h-3.5" />
                 APPLY TO PHYSICAL
+              </button>
+            )}
+
+            {!isSandbox && activeDeck.cards.length > 0 && onOpenDeckValidator && (
+              <button
+                onClick={() => onOpenDeckValidator(activeDeck)}
+                title="Use your camera scanner to physically scan and verify every card in this deck"
+                className="arena-btn-secondary px-3 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <Camera className="w-3.5 h-3.5 text-[#f3dc8f]" />
+                Verify Deck
               </button>
             )}
 

@@ -27,10 +27,12 @@ import {
   ChevronDown,
   Flashlight,
   Shield,
+  Crop,
+  ClipboardCheck,
 } from 'lucide-react';
 import { createWorker, type Worker as TesseractWorker } from 'tesseract.js';
 import { api } from '../../api';
-import type { CardData, CollectionEntry } from '../../types';
+import type { CardData, CollectionEntry, CommanderDeck } from '../../types';
 import { formatUsd, getOwnershipSummary, isBasicLand } from '../../utils/mtg';
 import {
   analyzeCameraFrame,
@@ -47,6 +49,7 @@ import {
   type CameraDiagnostics,
   type CardVisualSignature,
   type DetectedCardBox,
+  type NormalizedCropBox,
   type VisualMatchBreakdown,
 } from '../../utils/cardVision';
 import {
@@ -71,6 +74,8 @@ interface CameraScannerModalProps {
     totalBulkCost?: number | null
   ) => Promise<{ addedCount: number; perCardCost: number | null }>;
   onInspectCard: (card: CardData, tab?: 'details' | 'printings') => void;
+  /** Optional: open scanner directly in Physical Deck Validation mode to verify every card in this deck */
+  validateDeck?: CommanderDeck | null;
 }
 
 interface CandidateMatch {
@@ -94,7 +99,9 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   onAddCollection,
   onBulkAddCollection,
   onInspectCard,
+  validateDeck = null,
 }) => {
+  const isDeckValidateMode = Boolean(validateDeck);
   const [mode, setMode] = useState<'camera' | 'upload'>('camera');
   const [scanWorkflow, setScanWorkflow] = useState<'single' | 'bulk'>('bulk');
 
@@ -114,6 +121,39 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
   // Per-camera Calibration Check & live diagnostics state
   const [calibOpen, setCalibOpen] = useState(false);
+  const [cropEditMode, setCropEditMode] = useState(false);
+  const [videoDrawRect, setVideoDrawRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const videoStageRef = useRef<HTMLDivElement>(null);
+  const cropDragRef = useRef<{
+    mode: 'move' | 'nw' | 'ne' | 'sw' | 'se';
+    startX: number;
+    startY: number;
+    startBox: NormalizedCropBox;
+  } | null>(null);
+
+  // Known-card Ground-Truth Verification state ("tell it what card is underneath")
+  const [verifyQuery, setVerifyQuery] = useState('');
+  const [verifySearching, setVerifySearching] = useState(false);
+  const [verifyCandidates, setVerifyCandidates] = useState<CardData[]>([]);
+  const [verifyTarget, setVerifyTarget] = useState<CardData | null>(null);
+  const [verifyBusy, setVerifyBusy] = useState(false);
+
+  // Physical Deck Validator state (check off cards in `validateDeck` as you scan!)
+  const [deckCheckedMap, setDeckCheckedMap] = useState<Record<string, number>>({});
+  const [deckUnexpected, setDeckUnexpected] = useState<{ card: CardData; count: number }[]>([]);
+  const [deckLastVerdict, setDeckLastVerdict] = useState<{
+    status: 'exact' | 'alt-printing' | 'already-checked' | 'not-in-deck';
+    card: CardData;
+    message: string;
+  } | null>(null);
+  const [deckAuditTab, setDeckAuditTab] = useState<'remaining' | 'verified' | 'unexpected'>('remaining');
+  const lastDeckAutoCheckRef = useRef<{ id: string; at: number }>({ id: '', at: 0 });
+
   const [manualLookupOpen, setManualLookupOpen] = useState(false);
   const [cameraToolsOpen, setCameraToolsOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
@@ -503,6 +543,289 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     [selectedDeviceId]
   );
 
+  // Track exact rendered video rectangle inside `videoStageRef` (object-contain) for pixel-accurate Touch Custom Crop
+  const recomputeVideoDrawRect = useCallback(() => {
+    const stage = videoStageRef.current;
+    const video = videoRef.current;
+    if (!stage || !video || !video.videoWidth || !video.videoHeight) return;
+    const stageW = stage.clientWidth;
+    const stageH = stage.clientHeight;
+    if (!stageW || !stageH) return;
+    const scale = Math.min(stageW / video.videoWidth, stageH / video.videoHeight);
+    const width = video.videoWidth * scale;
+    const height = video.videoHeight * scale;
+    const left = (stageW - width) / 2;
+    const top = (stageH - height) / 2;
+    setVideoDrawRect({ left, top, width, height });
+  }, []);
+
+  useEffect(() => {
+    if (!open || mode !== 'camera' || !cameraReady) return;
+    recomputeVideoDrawRect();
+    const stage = videoStageRef.current;
+    const ro = stage && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(recomputeVideoDrawRect) : null;
+    if (ro && stage) ro.observe(stage);
+    window.addEventListener('resize', recomputeVideoDrawRect);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', recomputeVideoDrawRect);
+    };
+  }, [open, mode, cameraReady, recomputeVideoDrawRect]);
+
+  const startCustomCrop = useCallback(() => {
+    recomputeVideoDrawRect();
+    if (!calibration.customCardBox) {
+      const video = videoRef.current;
+      let initial: NormalizedCropBox = { x: 0.22, y: 0.08, w: 0.56, h: 0.84 };
+      if (video && video.videoWidth && video.videoHeight) {
+        const box = detectCardBounds(video, false, calibration);
+        initial = {
+          x: Math.max(0.02, Math.min(0.84, box.cardX / video.videoWidth)),
+          y: Math.max(0.02, Math.min(0.80, box.cardY / video.videoHeight)),
+          w: Math.max(0.16, Math.min(0.96, box.cardW / video.videoWidth)),
+          h: Math.max(0.20, Math.min(0.96, box.cardH / video.videoHeight)),
+        };
+      }
+      updateCalibration({ customCardBox: initial });
+    }
+    setCropEditMode(true);
+    setCalibOpen(true);
+  }, [calibration, recomputeVideoDrawRect, updateCalibration]);
+
+  const clearCustomCrop = useCallback(() => {
+    updateCalibration({ customCardBox: null });
+    setCropEditMode(false);
+  }, [updateCalibration]);
+
+  const handleCropPointerDown = useCallback(
+    (e: React.PointerEvent, dragMode: 'move' | 'nw' | 'ne' | 'sw' | 'se') => {
+      if (!calibration.customCardBox || !videoDrawRect) return;
+      e.preventDefault();
+      e.stopPropagation();
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      cropDragRef.current = {
+        mode: dragMode,
+        startX: e.clientX,
+        startY: e.clientY,
+        startBox: { ...calibration.customCardBox },
+      };
+    },
+    [calibration.customCardBox, videoDrawRect]
+  );
+
+  const handleCropPointerMove = useCallback(
+    (e: React.PointerEvent) => {
+      const drag = cropDragRef.current;
+      if (!drag || !videoDrawRect || videoDrawRect.width <= 0 || videoDrawRect.height <= 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rawDx = (e.clientX - drag.startX) / videoDrawRect.width;
+      const dx = mirrorPreview ? -rawDx : rawDx;
+      const dy = (e.clientY - drag.startY) / videoDrawRect.height;
+      const b = drag.startBox;
+      const minW = 0.14;
+      const minH = 0.18;
+      let { x, y, w, h } = b;
+
+      if (drag.mode === 'move') {
+        x = Math.max(0, Math.min(1 - w, b.x + dx));
+        y = Math.max(0, Math.min(1 - h, b.y + dy));
+      } else {
+        const isWest = drag.mode === 'nw' || drag.mode === 'sw';
+        const isNorth = drag.mode === 'nw' || drag.mode === 'ne';
+        if (isWest) {
+          const nextX = Math.max(0, Math.min(b.x + b.w - minW, b.x + dx));
+          w = b.w + (b.x - nextX);
+          x = nextX;
+        } else {
+          w = Math.max(minW, Math.min(1 - b.x, b.w + dx));
+        }
+        if (isNorth) {
+          const nextY = Math.max(0, Math.min(b.y + b.h - minH, b.y + dy));
+          h = b.h + (b.y - nextY);
+          y = nextY;
+        } else {
+          h = Math.max(minH, Math.min(1 - b.y, b.h + dy));
+        }
+      }
+
+      setCalibration((prev) => ({
+        ...prev,
+        customCardBox: {
+          x: Math.round(x * 1000) / 1000,
+          y: Math.round(y * 1000) / 1000,
+          w: Math.round(w * 1000) / 1000,
+          h: Math.round(h * 1000) / 1000,
+        },
+      }));
+    },
+    [videoDrawRect, mirrorPreview]
+  );
+
+  const handleCropPointerUp = useCallback(
+    (e: React.PointerEvent) => {
+      if (!cropDragRef.current) return;
+      e.preventDefault();
+      e.stopPropagation();
+      cropDragRef.current = null;
+      setCalibration((prev) => {
+        saveCameraCalibration(selectedDeviceId || 'default', prev);
+        return prev;
+      });
+    },
+    [selectedDeviceId]
+  );
+
+  // Physical Deck Validation derived list & match recorder
+  const deckMainEntries = useMemo(
+    () => (validateDeck ? validateDeck.cards.filter((c) => !c.isMaybeboard) : []),
+    [validateDeck]
+  );
+
+  useEffect(() => {
+    setDeckCheckedMap({});
+    setDeckUnexpected([]);
+    setDeckLastVerdict(null);
+    setDeckAuditTab('remaining');
+    lastDeckAutoCheckRef.current = { id: '', at: 0 };
+  }, [validateDeck?.id, open]);
+
+  const deckTotalExpected = useMemo(
+    () => deckMainEntries.reduce((s, e) => s + e.quantity, 0),
+    [deckMainEntries]
+  );
+
+  const deckTotalVerified = useMemo(
+    () =>
+      deckMainEntries.reduce(
+        (s, e) => s + Math.min(e.quantity, deckCheckedMap[e.card.id] || 0),
+        0
+      ),
+    [deckMainEntries, deckCheckedMap]
+  );
+
+  const recordDeckScanMatch = useCallback(
+    (scannedCard: CardData, fromAutoScan = false) => {
+      if (!validateDeck) return;
+      const now = Date.now();
+      // Debounce identical rapid auto-scans while holding a card steady in the jig
+      if (
+        fromAutoScan &&
+        lastDeckAutoCheckRef.current.id === scannedCard.id &&
+        now - lastDeckAutoCheckRef.current.at < 2600
+      ) {
+        return;
+      }
+      lastDeckAutoCheckRef.current = { id: scannedCard.id, at: now };
+
+      // 1. Exact printing match in deck
+      const exactEntry = deckMainEntries.find((e) => e.card.id === scannedCard.id);
+      if (exactEntry) {
+        const prevChecked = deckCheckedMap[exactEntry.card.id] || 0;
+        if (prevChecked < exactEntry.quantity) {
+          const nextCount = prevChecked + 1;
+          setDeckCheckedMap((prev) => ({ ...prev, [exactEntry.card.id]: nextCount }));
+          setDeckLastVerdict({
+            status: 'exact',
+            card: scannedCard,
+            message: `Verified in deck! (${nextCount}/${exactEntry.quantity} — exact printing)`,
+          });
+        } else {
+          setDeckLastVerdict({
+            status: 'already-checked',
+            card: scannedCard,
+            message: `Already verified (${prevChecked}/${exactEntry.quantity}) — possible extra copy`,
+          });
+        }
+        return;
+      }
+
+      // 2. Match by oracleId or card name (different printing!)
+      const scannedNameLower = scannedCard.name.toLowerCase();
+      const nameEntry = deckMainEntries.find(
+        (e) =>
+          (scannedCard.oracleId && e.card.oracleId === scannedCard.oracleId) ||
+          e.card.name.toLowerCase() === scannedNameLower
+      );
+      if (nameEntry) {
+        const prevChecked = deckCheckedMap[nameEntry.card.id] || 0;
+        if (prevChecked < nameEntry.quantity) {
+          const nextCount = prevChecked + 1;
+          setDeckCheckedMap((prev) => ({ ...prev, [nameEntry.card.id]: nextCount }));
+          setDeckLastVerdict({
+            status: 'alt-printing',
+            card: scannedCard,
+            message: `In deck (${nextCount}/${nameEntry.quantity}), different printing (deck lists ${nameEntry.card.setCode} #${nameEntry.card.collectorNumber})`,
+          });
+        } else {
+          setDeckLastVerdict({
+            status: 'already-checked',
+            card: scannedCard,
+            message: `Already verified (${prevChecked}/${nameEntry.quantity}) — alt printing ${scannedCard.setCode} #${scannedCard.collectorNumber}`,
+          });
+        }
+        return;
+      }
+
+      // 3. Not in this deck!
+      setDeckUnexpected((prev) => {
+        const idx = prev.findIndex((u) => u.card.id === scannedCard.id);
+        if (idx !== -1) {
+          const next = [...prev];
+          next[idx] = { ...next[idx], count: next[idx].count + 1 };
+          return next;
+        }
+        return [{ card: scannedCard, count: 1 }, ...prev];
+      });
+      setDeckLastVerdict({
+        status: 'not-in-deck',
+        card: scannedCard,
+        message: `NOT in "${validateDeck.name}"!`,
+      });
+    },
+    [validateDeck, deckMainEntries, deckCheckedMap]
+  );
+
+  // Known-card search for Ground-Truth Calibration Check ("tell it what card is underneath")
+  const handleSearchVerifyCard = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = verifyQuery.trim();
+    if (!raw) return;
+    setVerifySearching(true);
+    setVerifyCandidates([]);
+    try {
+      // Support both "AKH 267" / "267/269 AKH" exact code AND card names like "Forest" or "Sol Ring"
+      const codeMatch =
+        raw.match(/^([A-Za-z0-9]{2,5})\s+#?(\d+[A-Za-z]?)$/) ||
+        raw.match(/^#?(\d+[A-Za-z]?)(?:\/\d+)?\s+([A-Za-z0-9]{2,5})$/);
+      if (codeMatch) {
+        const isSetFirst = /^[A-Za-z]/.test(codeMatch[1]);
+        const setCode = (isSetFirst ? codeMatch[1] : codeMatch[2]).toUpperCase();
+        const cn = (isSetFirst ? codeMatch[2] : codeMatch[1]).replace(/^0+(\d)/, '$1');
+        const res = await api.recognizeCard({
+          titleText: '',
+          bottomText: `${cn} ${setCode}`,
+          preferredSet: setCode,
+        });
+        if (res.bestMatch) {
+          setVerifyTarget(res.bestMatch);
+          setVerifyCandidates([res.bestMatch]);
+          return;
+        }
+      }
+      const res = await api.searchCards({ q: raw, unique: 'prints', order: 'released' });
+      const list = (res.data || []).slice(0, 12);
+      setVerifyCandidates(list);
+      if (list.length === 1) {
+        setVerifyTarget(list[0]);
+      }
+    } catch {
+      setVerifyCandidates([]);
+    } finally {
+      setVerifySearching(false);
+    }
+  };
+
   // Live Calibration Check loop: updates focus/exposure/glare diagnostics + live crop previews every 600ms
   useEffect(() => {
     if (!open || mode !== 'camera' || !cameraReady || !calibOpen) return;
@@ -751,6 +1074,89 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     }
   }, [calibration, preferredSet, refreshMossStats, runSequentialOcrWithCalib, selectedDeviceId, torchOn]);
 
+  // Run 5-frame Ground-Truth Verification against the known card sitting under the phone jig!
+  const runVerifyAgainstKnownCard = useCallback(async () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !workerRef.current || !verifyTarget || isBusyRef.current) return;
+
+    isBusyRef.current = true;
+    setVerifyBusy(true);
+    setCalibReport(null);
+    try {
+      const targetRec = await getOrComputeCardMossHash(verifyTarget);
+      await refreshMossStats();
+
+      let exactHits = 0;
+      let nameHits = 0;
+      let visualHits = 0;
+      let lastTitle = '';
+      let lastBottom = '';
+      const activeBox = detectCardBounds(video, false, calibration);
+      setLiveBox(activeBox);
+      const diag = analyzeCameraFrame(video, activeBox);
+      setLiveDiag(diag);
+
+      for (let i = 0; i < 5; i++) {
+        if (i > 0) await new Promise((r) => window.setTimeout(r, 220));
+        const box = detectCardBounds(video, false, calibration);
+        const probes = computeMossProbeHashes(video, box.cardX, box.cardY, box.cardW, box.cardH);
+        if (targetRec && probes.length > 0) {
+          const pct = mossDistanceToPct(minProbeDistance(probes, targetRec.words));
+          if (pct >= 72) visualHits++;
+        }
+        const { titleText, bottomText } = await runSequentialOcrWithCalib(video, box, calibration);
+        lastTitle = titleText;
+        lastBottom = bottomText;
+        setOcrDebug({ title: titleText, bottom: bottomText });
+        if (!titleText && !bottomText) continue;
+        const res = await api.recognizeCard({
+          titleText,
+          bottomText,
+          preferredSet: preferredSet.trim() || verifyTarget.setCode || undefined,
+        });
+        if (res.bestMatch) {
+          if (res.bestMatch.id === verifyTarget.id) {
+            exactHits++;
+            nameHits++;
+          } else if (res.bestMatch.name.toLowerCase() === verifyTarget.name.toLowerCase()) {
+            nameHits++;
+          }
+        }
+      }
+
+      const passed = exactHits >= 4 || (visualHits >= 4 && nameHits >= 3);
+      if (passed) {
+        const finalCalib: CameraCalibration = {
+          ...calibration,
+          torchEnabled: torchOn,
+          calibratedAt: new Date().toISOString(),
+          lastCalibratedCard: `${verifyTarget.name} (${verifyTarget.setCode} #${verifyTarget.collectorNumber})`,
+        };
+        setCalibration(finalCalib);
+        saveCameraCalibration(selectedDeviceId || 'default', finalCalib);
+        setCropEditMode(false);
+      }
+
+      setCalibReport({
+        ok: passed,
+        summary: passed
+          ? `VERIFIED (${exactHits}/5 Exact OCR, ${visualHits}/5 Visual Match) on ${verifyTarget.name} (${verifyTarget.setCode} #${verifyTarget.collectorNumber})!`
+          : `Needs tweak (${exactHits}/5 Exact OCR, ${nameHits}/5 Name, ${visualHits}/5 Visual) on ${verifyTarget.name} (${verifyTarget.setCode} #${verifyTarget.collectorNumber}).`,
+        detail: passed
+          ? `Crop & jig settings saved (${calibration.customCardBox ? 'Custom Touch Crop' : 'Auto-Detect'}, Sleeved ${calibration.sleeveMode ? 'ON' : 'OFF'}, Light ${torchOn ? 'ON' : 'OFF'}, Glare ${diag.glarePct}%).`
+          : `Last read: Title="${lastTitle || '—'}" | Footer="${lastBottom || '—'}". Drag the touch crop corners snugly onto the card border so the blue Footer strip covers the bottom-left code, then re-test.`,
+      });
+    } catch (err) {
+      setCalibReport({
+        ok: false,
+        summary: `Verification failed: ${err instanceof Error ? err.message : 'Unknown error'}`,
+      });
+    } finally {
+      isBusyRef.current = false;
+      setVerifyBusy(false);
+    }
+  }, [calibration, preferredSet, refreshMossStats, runSequentialOcrWithCalib, selectedDeviceId, torchOn, verifyTarget]);
+
   // Core Exact-Printing Recognition Protocol (Auto-Card-Bounds + Moss RGB-DCT pHash + Soft-Inv Sequential OCR)
   const scanSourceElement = useCallback(
     async (source: HTMLVideoElement | HTMLImageElement, fullImageMode = false) => {
@@ -817,6 +1223,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               bottom: `${topHit.card.setCode} #${topHit.card.collectorNumber} • Sim ${topHit.similarityPct}% (d=${topHit.hammingDistance}/768)`,
             });
             if (topHit.card.setCode) setLastDetectedSet(topHit.card.setCode);
+            if (isDeckValidateMode) recordDeckScanMatch(topHit.card, autoScan);
             return;
           }
         }
@@ -869,6 +1276,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             void getOrComputeCardMossHash(matched.bestMatch).then(() => refreshMossStats());
           }
 
+          let finalResolvedCard = matched.bestMatch;
           // Stage 3: Moss Machine RGB-256 pHash + 4-Region Visual Printing Matcher for ANY card with multiple printings!
           if (
             !matched.exactPrintingMatched &&
@@ -879,6 +1287,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             const ranked = await rankCandidatesByArt(initialCands, cardSig, false, mossProbes);
             setCandidates(ranked);
             if (ranked[0]?.card) {
+              finalResolvedCard = ranked[0].card;
               setBestMatch(ranked[0].card);
               setBestReason(
                 ranked[0].artScore !== undefined
@@ -886,6 +1295,9 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                   : ranked[0].reason
               );
             }
+          }
+          if (isDeckValidateMode && finalResolvedCard) {
+            recordDeckScanMatch(finalResolvedCard, autoScan);
           }
         } else {
           if (matched.cleanedTitle) setManualCorrection(matched.cleanedTitle);
@@ -911,6 +1323,9 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       calibration,
       runSequentialOcrWithCalib,
       refreshMossStats,
+      isDeckValidateMode,
+      recordDeckScanMatch,
+      autoScan,
     ]
   );
 
@@ -1268,19 +1683,31 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         <div className="px-3 sm:px-5 py-2.5 sm:py-3 wood-bar pt-safe flex flex-col md:flex-row md:items-center md:justify-between gap-2">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
-              <Camera className="w-5 h-5 text-[#f3dc8f] shrink-0" />
+              {isDeckValidateMode ? (
+                <ClipboardCheck className="w-5 h-5 text-[#f3dc8f] shrink-0" />
+              ) : (
+                <Camera className="w-5 h-5 text-[#f3dc8f] shrink-0" />
+              )}
               <h2 className="font-arena text-sm sm:text-base font-bold text-[#f3dc8f] tracking-wider truncate">
-                CARD SCANNER
+                {isDeckValidateMode && validateDeck
+                  ? `VERIFY DECK: ${validateDeck.name.toUpperCase()}`
+                  : 'CARD SCANNER'}
               </h2>
-              <span
-                className={`px-2 py-0.5 rounded-[2px] text-[10px] font-arena font-bold uppercase border shrink-0 ${
-                  ocrReady
-                    ? 'bg-[#2f6e3a] text-white border-[#9fe0a8]'
-                    : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
-                }`}
-              >
-                {ocrReady ? 'Ready' : 'Loading…'}
-              </span>
+              {isDeckValidateMode ? (
+                <span className="px-2 py-0.5 rounded-[2px] text-[10px] font-mono-num font-bold border bg-[#2f6e3a] text-white border-[#9fe0a8] shrink-0">
+                  {deckTotalVerified}/{deckTotalExpected}
+                </span>
+              ) : (
+                <span
+                  className={`px-2 py-0.5 rounded-[2px] text-[10px] font-arena font-bold uppercase border shrink-0 ${
+                    ocrReady
+                      ? 'bg-[#2f6e3a] text-white border-[#9fe0a8]'
+                      : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
+                  }`}
+                >
+                  {ocrReady ? 'Ready' : 'Loading…'}
+                </span>
+              )}
             </div>
 
             <button
@@ -1397,7 +1824,10 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             {mode === 'camera' ? (
               <>
                 {/* Live Video Stage (sized cleanly for iPhone 15 so Scan + Detected Card stay right below!) */}
-                <div className="relative rounded-[6px] overflow-hidden bg-[#0c1b13] border-2 border-[#6e5018] h-[38dvh] min-h-[220px] max-h-[340px] sm:h-auto sm:max-h-none sm:aspect-video flex items-center justify-center shadow-inner">
+                <div
+                  ref={videoStageRef}
+                  className="relative rounded-[6px] overflow-hidden bg-[#0c1b13] border-2 border-[#6e5018] h-[38dvh] min-h-[220px] max-h-[340px] sm:h-auto sm:max-h-none sm:aspect-video flex items-center justify-center shadow-inner select-none"
+                >
                   {cameraError ? (
                     <div className="p-6 text-center space-y-3 max-w-md">
                       <AlertCircle className="w-8 h-8 text-[#f3dc8f] mx-auto" />
@@ -1416,46 +1846,128 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                         ref={videoRef}
                         playsInline
                         muted
+                        onLoadedMetadata={recomputeVideoDrawRect}
                         className={`w-full h-full object-contain ${mirrorPreview ? '-scale-x-100' : ''}`}
                       />
 
-                      {/* Auto-Detected Card Lock Badge */}
-                      {liveBox && (liveBox.method === 'auto-edge' || liveBox.method === 'auto-dark-border') && (
-                        <div className="pointer-events-none absolute top-2.5 right-2.5 px-2 py-0.5 rounded-[2px] bg-[#1d4a25]/90 border border-[#9fe0a8] text-[10px] font-mono-num font-bold text-[#dff2e1] flex items-center gap-1">
-                          <Target className="w-3 h-3" />
-                          Card Locked ({liveBox.cardW}×{liveBox.cardH})
+                      {/* Auto-Detected or Custom Crop Lock Badge */}
+                      {calibration.customCardBox ? (
+                        <div className="pointer-events-none absolute top-2.5 right-2.5 px-2 py-0.5 rounded-[2px] bg-[#2b5276]/95 border border-[#9cc7ea] text-[10px] font-mono-num font-bold text-[#e8f4ff] flex items-center gap-1">
+                          <Crop className="w-3 h-3" />
+                          {cropEditMode ? 'Drag Corners to Crop' : 'Custom Crop Active'}
                         </div>
+                      ) : (
+                        liveBox &&
+                        (liveBox.method === 'auto-edge' || liveBox.method === 'auto-dark-border') && (
+                          <div className="pointer-events-none absolute top-2.5 right-2.5 px-2 py-0.5 rounded-[2px] bg-[#1d4a25]/90 border border-[#9fe0a8] text-[10px] font-mono-num font-bold text-[#dff2e1] flex items-center gap-1">
+                            <Target className="w-3 h-3" />
+                            Card Locked ({liveBox.cardW}×{liveBox.cardH})
+                          </div>
+                        )
                       )}
 
-                      {/* Clean Card Alignment Frame (detailed 4-zone guides appear during Calibration) */}
-                      <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                        <div className="relative h-[84%] aspect-[488/680] rounded-xl border-2 border-[#f3dc8f]/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.18)]">
-                          {calibOpen && (
-                            <>
-                              <div className="absolute left-[5%] right-[15%] top-[4%] h-[12%] rounded border border-dashed border-[#f3dc8f] bg-[#f3dc8f]/10 flex items-center justify-center">
-                                <span className="text-[9px] font-arena font-bold uppercase tracking-wider text-[#f3dc8f] bg-black/75 px-1.5 py-0.5 rounded">
-                                  Title
-                                </span>
-                              </div>
-                              <div className="absolute left-[8%] right-[8%] top-[13.5%] h-[41%] rounded border border-dotted border-[#9fe0a8]/60 flex items-end justify-end p-1">
-                                <span className="text-[8px] font-arena font-bold uppercase tracking-wider text-[#9fe0a8] bg-black/70 px-1 rounded">
-                                  Art Match
-                                </span>
-                              </div>
-                              <div className="absolute right-[5%] top-[55%] w-[13%] h-[7.5%] rounded border border-dashed border-[#f3a65e] bg-[#f3a65e]/15 flex items-center justify-center">
-                                <span className="text-[7px] font-arena font-bold text-[#ffd29d] bg-black/80 px-0.5 rounded">
-                                  Set
-                                </span>
-                              </div>
-                              <div className="absolute left-[3%] w-[65%] bottom-[1%] h-[11.5%] rounded border border-dashed border-[#9cc7ea] bg-[#9cc7ea]/10 flex items-center justify-center">
-                                <span className="text-[8px] font-arena font-bold uppercase tracking-wider text-[#9cc7ea] bg-black/75 px-1 rounded">
-                                  Set / # / Artist
-                                </span>
-                              </div>
-                            </>
-                          )}
+                      {/* Interactive Touch Custom Crop Box (when Custom Crop is set) OR Clean Default Alignment Frame */}
+                      {calibration.customCardBox && videoDrawRect ? (
+                        (() => {
+                          const cb = calibration.customCardBox;
+                          const drawLeft =
+                            videoDrawRect.left +
+                            (mirrorPreview ? 1 - cb.x - cb.w : cb.x) * videoDrawRect.width;
+                          const drawTop = videoDrawRect.top + cb.y * videoDrawRect.height;
+                          const drawWidth = cb.w * videoDrawRect.width;
+                          const drawHeight = cb.h * videoDrawRect.height;
+                          return (
+                            <div
+                              style={{
+                                left: `${drawLeft}px`,
+                                top: `${drawTop}px`,
+                                width: `${drawWidth}px`,
+                                height: `${drawHeight}px`,
+                                touchAction: cropEditMode ? 'none' : 'auto',
+                              }}
+                              onPointerDown={cropEditMode ? (e) => handleCropPointerDown(e, 'move') : undefined}
+                              onPointerMove={cropEditMode ? handleCropPointerMove : undefined}
+                              onPointerUp={cropEditMode ? handleCropPointerUp : undefined}
+                              onPointerCancel={cropEditMode ? handleCropPointerUp : undefined}
+                              className={`absolute rounded-lg border-2 shadow-[0_0_0_9999px_rgba(0,0,0,0.34)] ${
+                                cropEditMode
+                                  ? 'border-[#f3dc8f] cursor-move'
+                                  : 'border-[#9fe0a8] pointer-events-none'
+                              }`}
+                            >
+                              {(cropEditMode || calibOpen) && (
+                                <>
+                                  <div className="pointer-events-none absolute left-[5%] right-[15%] top-[4%] h-[11%] rounded border border-dashed border-[#f3dc8f] bg-[#f3dc8f]/15 flex items-center justify-center">
+                                    <span className="text-[8px] font-arena font-bold uppercase text-[#f3dc8f] bg-black/75 px-1 rounded">
+                                      Title
+                                    </span>
+                                  </div>
+                                  <div className="pointer-events-none absolute left-[3%] w-[60%] bottom-[1%] h-[10%] rounded border border-dashed border-[#9cc7ea] bg-[#9cc7ea]/20 flex items-center justify-center">
+                                    <span className="text-[8px] font-arena font-bold uppercase text-[#9cc7ea] bg-black/75 px-1 rounded">
+                                      Set / #
+                                    </span>
+                                  </div>
+                                </>
+                              )}
+
+                              {/* 4 Large 44x44 Touch-Friendly Corner Drag Handles (iPhone 15 friendly!) */}
+                              {cropEditMode && (
+                                <>
+                                  {(
+                                    [
+                                      { id: 'nw', pos: '-top-5 -left-5', corner: 'border-t-4 border-l-4 rounded-tl-md' },
+                                      { id: 'ne', pos: '-top-5 -right-5', corner: 'border-t-4 border-r-4 rounded-tr-md' },
+                                      { id: 'sw', pos: '-bottom-5 -left-5', corner: 'border-b-4 border-l-4 rounded-bl-md' },
+                                      { id: 'se', pos: '-bottom-5 -right-5', corner: 'border-b-4 border-r-4 rounded-br-md' },
+                                    ] as const
+                                  ).map((h) => (
+                                    <div
+                                      key={h.id}
+                                      style={{ touchAction: 'none' }}
+                                      onPointerDown={(e) => handleCropPointerDown(e, h.id)}
+                                      onPointerMove={handleCropPointerMove}
+                                      onPointerUp={handleCropPointerUp}
+                                      onPointerCancel={handleCropPointerUp}
+                                      className={`absolute ${h.pos} w-11 h-11 flex items-center justify-center z-20 cursor-grab active:cursor-grabbing`}
+                                    >
+                                      <div className={`w-5 h-5 border-[#f3dc8f] bg-black/35 ${h.corner}`} />
+                                    </div>
+                                  ))}
+                                </>
+                              )}
+                            </div>
+                          );
+                        })()
+                      ) : (
+                        <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                          <div className="relative h-[84%] aspect-[488/680] rounded-xl border-2 border-[#f3dc8f]/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.18)]">
+                            {calibOpen && (
+                              <>
+                                <div className="absolute left-[5%] right-[15%] top-[4%] h-[12%] rounded border border-dashed border-[#f3dc8f] bg-[#f3dc8f]/10 flex items-center justify-center">
+                                  <span className="text-[9px] font-arena font-bold uppercase tracking-wider text-[#f3dc8f] bg-black/75 px-1.5 py-0.5 rounded">
+                                    Title
+                                  </span>
+                                </div>
+                                <div className="absolute left-[8%] right-[8%] top-[13.5%] h-[41%] rounded border border-dotted border-[#9fe0a8]/60 flex items-end justify-end p-1">
+                                  <span className="text-[8px] font-arena font-bold uppercase tracking-wider text-[#9fe0a8] bg-black/70 px-1 rounded">
+                                    Art Match
+                                  </span>
+                                </div>
+                                <div className="absolute right-[5%] top-[55%] w-[13%] h-[7.5%] rounded border border-dashed border-[#f3a65e] bg-[#f3a65e]/15 flex items-center justify-center">
+                                  <span className="text-[7px] font-arena font-bold text-[#ffd29d] bg-black/80 px-0.5 rounded">
+                                    Set
+                                  </span>
+                                </div>
+                                <div className="absolute left-[3%] w-[65%] bottom-[1%] h-[11.5%] rounded border border-dashed border-[#9cc7ea] bg-[#9cc7ea]/10 flex items-center justify-center">
+                                  <span className="text-[8px] font-arena font-bold uppercase tracking-wider text-[#9cc7ea] bg-black/75 px-1 rounded">
+                                    Set / # / Artist
+                                  </span>
+                                </div>
+                              </>
+                            )}
+                          </div>
                         </div>
-                      </div>
+                      )}
 
                       {(scanning || artMatching) && (
                         <div className="absolute top-3 left-3 px-2.5 py-1 rounded-[2px] bg-[#1f130a]/90 border border-[#c9a24a] text-xs font-semibold text-[#f3dc8f] flex items-center gap-1.5">
@@ -1516,9 +2028,42 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                   </button>
                 </div>
 
-                {/* Quick Jig Toggles: Sleeved Cards + Calibrate (1 tap on phone!) */}
+                {/* Quick Jig Toggles: Custom Touch Crop + Sleeved Cards + Calibrate (1 tap on phone!) */}
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => (cropEditMode ? setCropEditMode(false) : startCustomCrop())}
+                      className={`px-2.5 py-1 rounded-[3px] text-[11px] font-arena font-bold flex items-center gap-1 border cursor-pointer transition-colors ${
+                        cropEditMode
+                          ? 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
+                          : calibration.customCardBox
+                            ? 'bg-[#1d4a25] text-white border-[#9fe0a8]'
+                            : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f] hover:bg-[#fff7df]'
+                      }`}
+                      title="Drag 4 touch handles directly on the camera preview to lock an exact custom crop for your jig"
+                    >
+                      <Crop className="w-3.5 h-3.5" />
+                      <span>
+                        {cropEditMode
+                          ? 'Done Cropping ✓'
+                          : calibration.customCardBox
+                            ? 'Edit Crop'
+                            : 'Touch Crop'}
+                      </span>
+                    </button>
+
+                    {calibration.customCardBox && (
+                      <button
+                        type="button"
+                        onClick={clearCustomCrop}
+                        className="px-2 py-1 rounded-[3px] text-[10px] font-bold text-[#9e2a1e] bg-[#f8d7d0] border border-[#9e2a1e]/50 cursor-pointer"
+                        title="Clear custom touch crop and return to Auto-Detect"
+                      >
+                        Auto
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       onClick={() => updateCalibration({ sleeveMode: !calibration.sleeveMode })}
@@ -1530,7 +2075,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                       title="Compensate for card sleeves (inward rim trim + anti-glare OCR processing)"
                     >
                       <Shield className="w-3.5 h-3.5" />
-                      <span>Sleeved Cards: {calibration.sleeveMode ? 'ON' : 'OFF'}</span>
+                      <span>Sleeved: {calibration.sleeveMode ? 'ON' : 'OFF'}</span>
                     </button>
 
                     <button
@@ -1543,7 +2088,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                       }`}
                     >
                       <Sliders className="w-3.5 h-3.5" />
-                      <span>{calibration.calibratedAt ? 'Jig Calibrated ✓' : 'Calibrate Jig'}</span>
+                      <span>{calibration.calibratedAt ? 'Calibrated ✓' : 'Calibrate'}</span>
                     </button>
                   </div>
 
@@ -1795,6 +2340,110 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                       />
                       Auto-detect physical card edges (recommended — ignores desk background)
                     </label>
+
+                    {/* Ground-Truth Verification: Tell the scanner what card is under the jig & double-check! */}
+                    <div className="rounded-[3px] bg-[#fbf3dc] border border-[#2b5276]/70 p-2.5 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <span className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#1d3c5c] flex items-center gap-1">
+                          <Target className="w-3.5 h-3.5" />
+                          VERIFY AGAINST KNOWN CARD UNDER CAMERA
+                        </span>
+                        {verifyTarget && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setVerifyTarget(null);
+                              setVerifyCandidates([]);
+                            }}
+                            className="text-[10px] font-bold text-[#9e2a1e] hover:underline cursor-pointer"
+                          >
+                            Change
+                          </button>
+                        )}
+                      </div>
+
+                      {!verifyTarget ? (
+                        <>
+                          <form onSubmit={handleSearchVerifyCard} className="flex gap-1.5">
+                            <input
+                              type="text"
+                              value={verifyQuery}
+                              onChange={(e) => setVerifyQuery(e.target.value)}
+                              placeholder='Type card under jig (e.g. "AKH 267" or "Sol Ring")'
+                              className="parch-input flex-1 px-2.5 py-1.5 text-xs"
+                            />
+                            <button
+                              type="submit"
+                              disabled={verifySearching || !verifyQuery.trim()}
+                              className="arena-btn-cyan px-3 py-1.5 text-[11px] flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-50"
+                            >
+                              {verifySearching ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Search className="w-3.5 h-3.5" />
+                              )}
+                              Find
+                            </button>
+                          </form>
+                          {verifyCandidates.length > 0 && (
+                            <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5 max-h-36 overflow-y-auto pt-1">
+                              {verifyCandidates.map((c) => (
+                                <button
+                                  key={c.id}
+                                  type="button"
+                                  onClick={() => setVerifyTarget(c)}
+                                  className="p-1 rounded-[2px] bg-[#1f130a] border border-[#6e5018] hover:border-[#f3dc8f] text-left cursor-pointer"
+                                >
+                                  {c.imageSmall && (
+                                    <img
+                                      src={c.imageSmall}
+                                      alt={c.name}
+                                      className="w-full aspect-[488/680] object-cover rounded-[2px]"
+                                    />
+                                  )}
+                                  <div className="text-[9px] font-mono-num text-[#f3dc8f] truncate mt-0.5">
+                                    {c.setCode} #{c.collectorNumber}
+                                  </div>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            {verifyTarget.imageSmall && (
+                              <img
+                                src={verifyTarget.imageSmall}
+                                alt={verifyTarget.name}
+                                className="w-8 h-11 rounded object-cover border border-[#5c4318] shrink-0"
+                              />
+                            )}
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-[#2a1606] truncate">
+                                {verifyTarget.name}
+                              </div>
+                              <div className="text-[10px] font-mono-num text-[#5a4325]">
+                                {verifyTarget.setCode} #{verifyTarget.collectorNumber}
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={runVerifyAgainstKnownCard}
+                            disabled={!cameraReady || !ocrReady || verifyBusy || scanning}
+                            className="arena-btn-primary px-3 py-1.5 text-[11px] flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-45"
+                          >
+                            {verifyBusy ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Check className="w-3.5 h-3.5" />
+                            )}
+                            {verifyBusy ? 'TESTING 5×...' : 'VERIFY CROP (5× TEST)'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
 
                     {calibReport && (
                       <div
@@ -2220,6 +2869,238 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             ref={detectedCardRef}
             className="order-2 lg:order-none lg:col-span-6 lg:col-start-7 lg:row-start-1 lg:row-span-2 flex flex-col gap-3"
           >
+            {/* Physical Deck Validator Live Verdict & Interactive Checklist */}
+            {isDeckValidateMode && validateDeck && (() => {
+              const pct =
+                deckTotalExpected > 0
+                  ? Math.round((deckTotalVerified / deckTotalExpected) * 100)
+                  : 0;
+              const remainingEntries = deckMainEntries
+                .filter((e) => (deckCheckedMap[e.card.id] || 0) < e.quantity)
+                .sort((a, b) => a.card.name.localeCompare(b.card.name));
+              const verifiedEntries = deckMainEntries
+                .filter((e) => (deckCheckedMap[e.card.id] || 0) > 0)
+                .sort((a, b) => a.card.name.localeCompare(b.card.name));
+              const remainingCount = deckTotalExpected - deckTotalVerified;
+              const unexpectedTotal = deckUnexpected.reduce((s, u) => s + u.count, 0);
+
+              return (
+                <div className="parch-inset p-3.5 space-y-2.5 border-2 border-[#2b5276]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-arena text-xs font-bold uppercase tracking-wider text-[#1d3c5c] flex items-center gap-1.5">
+                      <ClipboardCheck className="w-4 h-4" />
+                      DECK AUDIT: {deckTotalVerified} / {deckTotalExpected} ({pct}%)
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeckCheckedMap({});
+                        setDeckUnexpected([]);
+                        setDeckLastVerdict(null);
+                      }}
+                      className="text-[11px] font-bold text-[#9e2a1e] hover:underline cursor-pointer"
+                    >
+                      Reset Audit
+                    </button>
+                  </div>
+
+                  {/* Progress bar */}
+                  <div className="w-full h-2 rounded-full bg-[#dec792] overflow-hidden border border-[#a9874f]">
+                    <div
+                      className="h-full bg-[#2f6e3a] transition-all duration-200"
+                      style={{ width: `${Math.min(100, pct)}%` }}
+                    />
+                  </div>
+
+                  {/* Live Verdict Banner for Last Scanned Card */}
+                  {deckLastVerdict && (
+                    <div
+                      className={`rounded-[3px] px-3 py-2 border text-xs font-semibold flex items-center justify-between gap-2 ${
+                        deckLastVerdict.status === 'exact'
+                          ? 'bg-[#dff2e1] border-[#2f6e3a] text-[#1d4a25]'
+                          : deckLastVerdict.status === 'alt-printing'
+                            ? 'bg-[#dce8f5] border-[#2b5276] text-[#1d3c5c]'
+                            : deckLastVerdict.status === 'already-checked'
+                              ? 'bg-[#f8e6c8] border-[#b07d2b] text-[#5a3208]'
+                              : 'bg-[#f8d7d0] border-[#9e2a1e] text-[#7a1b12]'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="font-bold truncate">
+                          {deckLastVerdict.card.name} ({deckLastVerdict.card.setCode} #{deckLastVerdict.card.collectorNumber})
+                        </div>
+                        <div className="text-[11px]">{deckLastVerdict.message}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onInspectCard(deckLastVerdict.card, 'printings')}
+                        className="px-2 py-1 rounded-[2px] bg-white/70 hover:bg-white text-[10px] font-bold shrink-0 cursor-pointer"
+                      >
+                        Inspect
+                      </button>
+                    </div>
+                  )}
+
+                  {/* 3 Audit Tabs: Remaining / Verified / Unexpected */}
+                  <div className="grid grid-cols-3 gap-1 bg-[#e6d5ad] p-0.5 rounded-[3px] border border-[#a9874f]">
+                    <button
+                      type="button"
+                      onClick={() => setDeckAuditTab('remaining')}
+                      className={`py-1.5 text-[10px] font-arena font-bold rounded-[2px] cursor-pointer ${
+                        deckAuditTab === 'remaining'
+                          ? 'bg-[#2a1c0d] text-[#f3dc8f]'
+                          : 'text-[#4a2c0c] hover:text-[#2a1606]'
+                      }`}
+                    >
+                      Missing ({remainingCount})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeckAuditTab('verified')}
+                      className={`py-1.5 text-[10px] font-arena font-bold rounded-[2px] cursor-pointer ${
+                        deckAuditTab === 'verified'
+                          ? 'bg-[#2f6e3a] text-white'
+                          : 'text-[#4a2c0c] hover:text-[#2a1606]'
+                      }`}
+                    >
+                      Verified ({deckTotalVerified})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeckAuditTab('unexpected')}
+                      className={`py-1.5 text-[10px] font-arena font-bold rounded-[2px] cursor-pointer ${
+                        deckAuditTab === 'unexpected'
+                          ? 'bg-[#9e2a1e] text-white'
+                          : 'text-[#4a2c0c] hover:text-[#2a1606]'
+                      }`}
+                    >
+                      Not In Deck ({unexpectedTotal})
+                    </button>
+                  </div>
+
+                  {/* Checklist Body */}
+                  <div className="max-h-56 overflow-y-auto space-y-1 pr-0.5">
+                    {deckAuditTab === 'remaining' ? (
+                      remainingEntries.length === 0 ? (
+                        <div className="py-5 text-center text-xs font-bold text-[#1d4a25]">
+                          All {deckTotalExpected} cards in &ldquo;{validateDeck.name}&rdquo; are verified!
+                        </div>
+                      ) : (
+                        remainingEntries.map((entry) => {
+                          const checked = deckCheckedMap[entry.card.id] || 0;
+                          return (
+                            <div
+                              key={entry.card.id}
+                              className="flex items-center justify-between gap-2 bg-[#fbf3dc] border border-[#a9874f]/70 rounded-[2px] px-2.5 py-1.5 text-xs"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => onInspectCard(entry.card, 'printings')}
+                                className="flex items-center gap-2 min-w-0 text-left cursor-pointer"
+                              >
+                                <span className="font-mono-num text-[11px] font-bold text-[#7a5414] shrink-0">
+                                  {checked}/{entry.quantity}
+                                </span>
+                                <span className="font-semibold text-[#2a1606] truncate">
+                                  {entry.card.name}
+                                </span>
+                                <span className="text-[10px] font-mono-num text-[#5a4325] shrink-0">
+                                  {entry.card.setCode} #{entry.card.collectorNumber}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDeckCheckedMap((prev) => ({
+                                    ...prev,
+                                    [entry.card.id]: Math.min(entry.quantity, (prev[entry.card.id] || 0) + 1),
+                                  }))
+                                }
+                                title="Manually check off 1 copy"
+                                className="px-2 py-0.5 rounded-[2px] bg-[#dff2e1] hover:bg-[#c5e8c9] border border-[#2f6e3a] text-[#1d4a25] text-[10px] font-bold cursor-pointer shrink-0"
+                              >
+                                ✓ Check
+                              </button>
+                            </div>
+                          );
+                        })
+                      )
+                    ) : deckAuditTab === 'verified' ? (
+                      verifiedEntries.length === 0 ? (
+                        <div className="py-5 text-center text-xs italic text-[#5a4325]">
+                          Scan cards from your physical deck to check them off here.
+                        </div>
+                      ) : (
+                        verifiedEntries.map((entry) => {
+                          const checked = deckCheckedMap[entry.card.id] || 0;
+                          return (
+                            <div
+                              key={entry.card.id}
+                              className="flex items-center justify-between gap-2 bg-[#dff2e1]/75 border border-[#2f6e3a]/60 rounded-[2px] px-2.5 py-1.5 text-xs"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <Check className="w-3.5 h-3.5 text-[#2f6e3a] shrink-0" />
+                                <span className="font-mono-num text-[11px] font-bold text-[#1d4a25] shrink-0">
+                                  {checked}/{entry.quantity}
+                                </span>
+                                <span className="font-semibold text-[#2a1606] truncate">
+                                  {entry.card.name}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDeckCheckedMap((prev) => ({
+                                    ...prev,
+                                    [entry.card.id]: Math.max(0, (prev[entry.card.id] || 0) - 1),
+                                  }))
+                                }
+                                className="text-[10px] font-bold text-[#9e2a1e] hover:underline cursor-pointer shrink-0"
+                              >
+                                Undo
+                              </button>
+                            </div>
+                          );
+                        })
+                      )
+                    ) : deckUnexpected.length === 0 ? (
+                      <div className="py-5 text-center text-xs italic text-[#5a4325]">
+                        No unexpected cards scanned so far!
+                      </div>
+                    ) : (
+                      deckUnexpected.map((u) => (
+                        <div
+                          key={u.card.id}
+                          className="flex items-center justify-between gap-2 bg-[#f8d7d0]/80 border border-[#9e2a1e]/60 rounded-[2px] px-2.5 py-1.5 text-xs"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => onInspectCard(u.card, 'printings')}
+                            className="flex items-center gap-2 min-w-0 text-left cursor-pointer"
+                          >
+                            <span className="font-mono-num font-bold text-[#7a1b12]">×{u.count}</span>
+                            <span className="font-semibold text-[#2a1606] truncate">{u.card.name}</span>
+                            <span className="text-[10px] font-mono-num text-[#5a4325] shrink-0">
+                              {u.card.setCode} #{u.card.collectorNumber}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDeckUnexpected((prev) => prev.filter((item) => item.card.id !== u.card.id))
+                            }
+                            className="text-[10px] font-bold text-[#7a1b12] hover:underline cursor-pointer shrink-0"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* Best Match Panel */}
             <div className="parch-inset p-3.5 space-y-3 border-2 border-[#a9874f]">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#a9874f]/60 pb-1.5">

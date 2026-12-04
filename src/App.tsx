@@ -124,6 +124,7 @@ export function App() {
   const [selectedDeckId, setSelectedDeckId] = useState<string | null>(null);
   const [archidektOpen, setArchidektOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [validateDeckTarget, setValidateDeckTarget] = useState<CommanderDeck | null>(null);
   const [cardMeta, setCardMeta] = useState<Record<string, ArchidektCardMeta>>({});
 
   // Global Card Inspector / Printings Modal State
@@ -728,6 +729,10 @@ export function App() {
                 }
                 onSendMissingToWantList={handleSendMissingToWantList}
                 onAddDeckToCollection={handleAddDeckToCollection}
+                onOpenDeckValidator={(deck) => {
+                  setValidateDeckTarget(deck);
+                  setScannerOpen(true);
+                }}
               />
             ) : activeTab === 'explorer' ? (
               <ExplorerView
@@ -801,7 +806,11 @@ export function App() {
           <CameraScannerModal
             open={scannerOpen}
             collection={vault.collection}
-            onClose={() => setScannerOpen(false)}
+            validateDeck={validateDeckTarget}
+            onClose={() => {
+              setScannerOpen(false);
+              setValidateDeckTarget(null);
+            }}
             onAddCollection={handleQuickAddCollection}
             onBulkAddCollection={handleBulkAddScannedItems}
             onInspectCard={(card, tab = 'printings') => setInspected({ card, tab })}
