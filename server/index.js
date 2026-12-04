@@ -23,6 +23,50 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '25mb' }));
 
+// Health check for cloud hosts (Render, Railway, Fly.io, Docker)
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true });
+});
+
+// Optional single-user password gate for personal web hosting (set VAULT_PASSWORD env var)
+const VAULT_PASSWORD = (process.env.VAULT_PASSWORD || '').trim();
+const VAULT_USERNAME = (process.env.VAULT_USERNAME || 'admin').trim();
+if (VAULT_PASSWORD) {
+  const expectedBuf = Buffer.from(`${VAULT_USERNAME}:${VAULT_PASSWORD}`, 'utf8');
+  app.use((req, res, next) => {
+    if (req.path === '/api/health') return next();
+    const authHeader = req.headers.authorization || '';
+    if (authHeader.startsWith('Basic ')) {
+      try {
+        const decoded = Buffer.from(authHeader.slice(6), 'base64').toString('utf8');
+        const actualBuf = Buffer.from(decoded, 'utf8');
+        if (
+          actualBuf.length === expectedBuf.length &&
+          crypto.timingSafeEqual(actualBuf, expectedBuf)
+        ) {
+          return next();
+        }
+        // Also allow password-only match (any username + matching password)
+        const colonIdx = decoded.indexOf(':');
+        if (colonIdx !== -1) {
+          const passBuf = Buffer.from(decoded.slice(colonIdx + 1), 'utf8');
+          const targetPassBuf = Buffer.from(VAULT_PASSWORD, 'utf8');
+          if (
+            passBuf.length === targetPassBuf.length &&
+            crypto.timingSafeEqual(passBuf, targetPassBuf)
+          ) {
+            return next();
+          }
+        }
+      } catch {
+        // invalid base64 header
+      }
+    }
+    res.setHeader('WWW-Authenticate', 'Basic realm="My MTG Collection"');
+    return res.status(401).send('Authentication required.');
+  });
+}
+
 // Simple TTL cache for Scryfall requests
 const cache = new Map();
 const CACHE_TTL_MS = 15 * 60 * 1000;
@@ -2747,12 +2791,14 @@ const isDirectRun =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
 
 if (isDirectRun) {
-  const serveStatic = process.argv.includes('--prod');
+  const serveStatic = process.argv.includes('--prod') || process.env.NODE_ENV === 'production';
   if (serveStatic) {
     attachStaticFrontend();
   }
-  const host = process.env.HOST || '127.0.0.1';
+  const host = process.env.HOST || (serveStatic ? '0.0.0.0' : '127.0.0.1');
   app.listen(PORT, host, () => {
-    console.log(`My MTG Collection server running at http://localhost:${PORT}`);
+    console.log(
+      `My MTG Collection server running at http://${host}:${PORT}${VAULT_PASSWORD ? ' (password-protected)' : ''}`
+    );
   });
 }

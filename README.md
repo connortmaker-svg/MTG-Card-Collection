@@ -62,6 +62,15 @@ npm run dist:mac    # macOS (DMG + ZIP)
 npm run dist:linux  # Linux (AppImage + DEB)
 ```
 
+### Deploy as Your Personal Website (Render, Railway, Fly.io, or Docker)
+
+This repo includes a production [Dockerfile](./Dockerfile) and [render.yaml](./render.yaml) ready for single-user personal hosting over HTTPS (so the mobile Camera Scanner works on your phone too):
+
+1. Connect this GitHub repo to **Render**, **Railway**, **Fly.io**, or any Docker host.
+2. Attach a **persistent disk/volume** mounted at `/var/data` (so `vault.json` survives redeploys) and set `VAULT_DATA_DIR=/var/data`.
+3. Set `VAULT_PASSWORD=<your-password>` in your host's environment variables to lock the entire site with built-in HTTP Basic Auth (leave it unset when running locally).
+4. Once live, open **Collection → Import / Tools → Restore Vault Backup** to upload your local `vault.json` backup.
+
 ## Project Structure
 
 ```text

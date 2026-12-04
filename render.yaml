@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: my-mtg-collection
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: VAULT_DATA_DIR
+        value: /var/data
+      - key: VAULT_PASSWORD
+        sync: false # Set your personal password in the Render dashboard
+    disk:
+      name: mtg-vault-data
+      mountPath: /var/data
+      sizeGB: 1
