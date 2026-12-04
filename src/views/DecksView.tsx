@@ -1259,10 +1259,27 @@ export const DecksView: React.FC<DecksViewProps> = ({
               </button>
 
               {deckMenuOpen && (
-                <div
-                  role="menu"
-                  className="absolute right-0 mt-1.5 w-64 rounded-[3px] border border-[#5c4318] bg-[#fbf3dc] shadow-2xl z-30 p-1.5 space-y-0.5 text-left"
-                >
+                <>
+                  <div
+                    className="sm:hidden fixed inset-0 bg-black/55 z-40"
+                    onClick={() => setDeckMenuOpen(false)}
+                  />
+                  <div
+                    role="menu"
+                    className="fixed inset-x-3 bottom-20 max-h-[70dvh] overflow-y-auto sm:inset-auto sm:absolute sm:right-0 sm:mt-1.5 sm:w-64 sm:max-h-none rounded-[3px] border border-[#5c4318] bg-[#fbf3dc] shadow-2xl z-50 p-2 sm:p-1.5 space-y-0.5 text-left"
+                  >
+                    <div className="sm:hidden flex items-center justify-between px-2 pb-1.5 mb-1 border-b border-[#a9874f]/60">
+                      <span className="font-arena text-xs font-bold uppercase tracking-wider text-[#4a2c0c]">
+                        Deck Tools
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setDeckMenuOpen(false)}
+                        className="p-1 text-[#5a4325] hover:text-[#2a1606] cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
                   {activeDeck.cards.length > 0 && (
                     <button
                       type="button"
@@ -1387,7 +1404,8 @@ export const DecksView: React.FC<DecksViewProps> = ({
                       </div>
                     </button>
                   )}
-                </div>
+                  </div>
+                </>
               )}
             </div>
           </div>

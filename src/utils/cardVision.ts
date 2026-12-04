@@ -25,8 +25,12 @@ export interface CameraCalibration {
   footerHeightPct: number;
   /** Contrast multiplier for footer OCR (default 1.15; 0.85..2.0) */
   footerContrast: number;
-  /** Low percentile cut for dark black border background (default 0.10) */
+  /** Low percentile cut for dark black border background (default 0.60) */
   footerBlackCut: number;
+  /** Keep phone flashlight / torch ON automatically for this camera / jig */
+  torchEnabled?: boolean;
+  /** Compensate for card sleeves (inward rim trim + anti-glare OCR processing) */
+  sleeveMode?: boolean;
   /** Calibrated successfully flag + timestamp */
   calibratedAt?: string;
   lastCalibratedCard?: string;
@@ -39,6 +43,8 @@ export const DEFAULT_CALIBRATION: CameraCalibration = {
   footerHeightPct: 0.062,
   footerContrast: 1.15,
   footerBlackCut: 0.60,
+  torchEnabled: false,
+  sleeveMode: false,
 };
 
 const CALIB_STORAGE_PREFIX = 'mtg_vault_cam_calib_v1:';
@@ -93,6 +99,9 @@ export function detectCardBounds(
     return { cardX: 0, cardY: 0, cardW: srcW, cardH: srcH, srcW, srcH, method: 'full-image' };
   }
 
+  // Sleeved cards add ~2.8% outer sleeve rim around the physical card on all 4 sides
+  const effectiveInset = calibration.cardInsetPct + (calibration.sleeveMode ? 0.028 : 0);
+
   const fallbackCenter = (): DetectedCardBox => {
     let cardH = srcH * 0.82;
     let cardW = cardH * (488 / 680);
@@ -102,7 +111,7 @@ export function detectCardBounds(
     }
     const cardX = (srcW - cardW) / 2;
     const cardY = (srcH - cardH) / 2;
-    return applyCardInset({ cardX, cardY, cardW, cardH, srcW, srcH, method: 'center-guide' }, calibration.cardInsetPct);
+    return applyCardInset({ cardX, cardY, cardW, cardH, srcW, srcH, method: 'center-guide' }, effectiveInset);
   };
 
   if (!calibration.autoDetectCard) {
@@ -187,7 +196,7 @@ export function detectCardBounds(
                 srcH,
                 method: 'auto-dark-border',
               },
-              calibration.cardInsetPct
+              effectiveInset
             );
           }
         }
@@ -251,7 +260,7 @@ export function detectCardBounds(
               srcH,
               method: 'auto-edge',
             },
-            calibration.cardInsetPct
+            effectiveInset
           );
         }
       }
@@ -416,7 +425,7 @@ export function preprocessOcrStrip(
   sh: number,
   mode: 'soft' | 'soft-inv' | 'otsu-inv' | 'otsu' = 'soft',
   scale = 3.2,
-  opts?: { contrast?: number; blackCut?: number }
+  opts?: { contrast?: number; blackCut?: number; sleeveMode?: boolean }
 ): HTMLCanvasElement {
   const innerW = Math.max(24, Math.round(sw * scale));
   const innerH = Math.max(24, Math.round(sh * scale));
@@ -436,16 +445,23 @@ export function preprocessOcrStrip(
   const d = imgData.data;
   const totalPx = innerW * innerH;
   const gray = new Float32Array(totalPx);
+  const sleeveMode = Boolean(opts?.sleeveMode);
 
   for (let i = 0; i < totalPx; i++) {
     const p = i * 4;
-    gray[i] = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+    let lum = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+    // In Sleeve Mode, softly compress specular white glare spikes (>232) from glossy sleeves + flashlight
+    if (sleeveMode && lum > 232) {
+      lum = 232 + (lum - 232) * 0.25;
+    }
+    gray[i] = lum;
   }
 
   if (mode === 'soft-inv') {
-    // Subtract local illumination gradient (two fast box-blur passes approximate Gaussian sigma ~25px)
-    const blur1 = boxBlurGray(gray, innerW, innerH, 24);
-    const bg = boxBlurGray(blur1, innerW, innerH, 24);
+    // Subtract local illumination gradient (tighter 16px radius in Sleeve Mode to flatten flashlight glare spots!)
+    const blurRadius = sleeveMode ? 16 : 24;
+    const blur1 = boxBlurGray(gray, innerW, innerH, blurRadius);
+    const bg = boxBlurGray(blur1, innerW, innerH, blurRadius);
     const diff = new Float32Array(totalPx);
     const hist = new Uint32Array(256);
     for (let i = 0; i < totalPx; i++) {
@@ -454,8 +470,9 @@ export function preprocessOcrStrip(
       hist[Math.round(v)]++;
     }
 
-    const lowFrac = opts?.blackCut ?? 0.60;
-    const highFrac = 0.004;
+    const lowFrac = opts?.blackCut ?? (sleeveMode ? 0.56 : 0.60);
+    // In Sleeve Mode, trim top 1.5% specular reflection outliers so glare doesn't crush text contrast
+    const highFrac = sleeveMode ? 0.015 : 0.004;
     let pLo = 0;
     let pHi = 255;
     let acc = 0;

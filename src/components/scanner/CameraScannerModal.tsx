@@ -25,6 +25,8 @@ import {
   Sliders,
   Target,
   ChevronDown,
+  Flashlight,
+  Shield,
 } from 'lucide-react';
 import { createWorker, type Worker as TesseractWorker } from 'tesseract.js';
 import { api } from '../../api';
@@ -138,6 +140,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const [mirrorPreview, setMirrorPreview] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraReady, setCameraReady] = useState(false);
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
 
   // OCR engine state
   const workerRef = useRef<TesseractWorker | null>(null);
@@ -265,6 +269,21 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     };
   }, []);
 
+  const applyTorchToStream = useCallback(async (stream: MediaStream | null, on: boolean): Promise<boolean> => {
+    const track = stream?.getVideoTracks?.()[0];
+    if (!track) return false;
+    try {
+      const caps = track.getCapabilities?.() as (MediaTrackCapabilities & { torch?: boolean }) | undefined;
+      if (!caps || !caps.torch) return false;
+      await track.applyConstraints({
+        advanced: [{ torch: on } as MediaTrackConstraintSet],
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
   const stopCamera = useCallback(() => {
     if (autoScanTimerRef.current) {
       window.clearInterval(autoScanTimerRef.current);
@@ -272,12 +291,24 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     }
     setAutoScan(false);
     if (streamRef.current) {
-      for (const track of streamRef.current.getTracks()) track.stop();
+      for (const track of streamRef.current.getTracks()) {
+        try {
+          const caps = track.getCapabilities?.() as (MediaTrackCapabilities & { torch?: boolean }) | undefined;
+          if (caps?.torch) {
+            void track.applyConstraints({ advanced: [{ torch: false } as MediaTrackConstraintSet] }).catch(() => {});
+          }
+        } catch {
+          // ignore
+        }
+        track.stop();
+      }
       streamRef.current = null;
     }
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    setTorchOn(false);
+    setTorchSupported(false);
     setCameraReady(false);
   }, []);
 
@@ -316,7 +347,19 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         if (!deviceId && cams.length > 0) {
           setSelectedDeviceId(activeId);
         }
-        setCalibration(loadCameraCalibration(activeId));
+        const loadedCalib = loadCameraCalibration(activeId);
+        setCalibration(loadedCalib);
+
+        // Detect phone flashlight (torch) support and automatically restore saved jig torch state
+        const caps = activeTrack?.getCapabilities?.() as (MediaTrackCapabilities & { torch?: boolean }) | undefined;
+        const canTorch = Boolean(caps?.torch);
+        setTorchSupported(canTorch);
+        if (canTorch && loadedCalib.torchEnabled) {
+          const ok = await applyTorchToStream(stream, true);
+          setTorchOn(ok);
+        } else {
+          setTorchOn(false);
+        }
       } catch (err) {
         setCameraError(
           err instanceof Error
@@ -325,8 +368,21 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         );
       }
     },
-    [stopCamera]
+    [stopCamera, applyTorchToStream]
   );
+
+  const toggleTorch = useCallback(async () => {
+    const next = !torchOn;
+    const ok = await applyTorchToStream(streamRef.current, next);
+    if (ok) {
+      setTorchOn(next);
+      setCalibration((prev) => {
+        const updated = { ...prev, torchEnabled: next };
+        saveCameraCalibration(selectedDeviceId || 'default', updated);
+        return updated;
+      });
+    }
+  }, [torchOn, applyTorchToStream, selectedDeviceId]);
 
   // Manage camera lifecycle based on modal open & active tab
   useEffect(() => {
@@ -476,7 +532,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         box.cardH * calibration.footerHeightPct,
         'soft-inv',
         3.0,
-        { contrast: calibration.footerContrast, blackCut: calibration.footerBlackCut }
+        {
+          contrast: calibration.footerContrast,
+          blackCut: calibration.footerBlackCut,
+          sleeveMode: Boolean(calibration.sleeveMode),
+        }
       );
       setCalibPreviews({
         cardUrl,
@@ -507,7 +567,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         box.cardW * 0.74,
         box.cardH * 0.064,
         'soft',
-        2.6
+        2.6,
+        { sleeveMode: Boolean(calib.sleeveMode) }
       );
       const titleRes = await worker.recognize(titleCanvas);
       const titleText = (titleRes.data?.text || '').trim();
@@ -521,7 +582,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         box.cardH * calib.footerHeightPct,
         'soft-inv',
         3.2,
-        { contrast: calib.footerContrast, blackCut: calib.footerBlackCut }
+        {
+          contrast: calib.footerContrast,
+          blackCut: calib.footerBlackCut,
+          sleeveMode: Boolean(calib.sleeveMode),
+        }
       );
       const footerRes = await worker.recognize(footerCanvas);
       let bottomText = (footerRes.data?.text || '').trim();
@@ -536,7 +601,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           box.cardH * calib.footerHeightPct,
           'soft-inv',
           3.2,
-          { contrast: calib.footerContrast, blackCut: calib.footerBlackCut }
+          {
+            contrast: calib.footerContrast,
+            blackCut: calib.footerBlackCut,
+            sleeveMode: Boolean(calib.sleeveMode),
+          }
         );
         const leftRes = await worker.recognize(leftCodeCanvas);
         const leftText = (leftRes.data?.text || '').trim();
@@ -554,7 +623,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           box.cardW * 0.56,
           box.cardH * calib.footerHeightPct,
           'soft',
-          3.0
+          3.0,
+          { sleeveMode: Boolean(calib.sleeveMode) }
         );
         const lightRes = await worker.recognize(lightCanvas);
         const lightText = (lightRes.data?.text || '').trim();
@@ -580,21 +650,24 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       const diag = analyzeCameraFrame(video, box);
       setLiveDiag(diag);
 
-      // Sweep proven footer offsets & contrast profiles on the live card to find the cleanest exact hit
+      // Sweep proven footer offsets & contrast profiles (accounting for active Flashlight + Sleeve Mode!)
       const candidatesToTry: Partial<CameraCalibration>[] = [
-        { autoDetectCard: true, footerTopPct: 0.922, footerHeightPct: 0.062, footerContrast: 1.15, footerBlackCut: 0.60 },
-        { autoDetectCard: true, footerTopPct: 0.915, footerHeightPct: 0.070, footerContrast: 1.25, footerBlackCut: 0.55 },
-        { autoDetectCard: true, footerTopPct: 0.928, footerHeightPct: 0.060, footerContrast: 1.30, footerBlackCut: 0.65 },
-        { autoDetectCard: true, footerTopPct: 0.905, footerHeightPct: 0.080, footerContrast: 1.15, footerBlackCut: 0.58 },
+        { autoDetectCard: true, footerTopPct: 0.922, footerHeightPct: 0.062, footerContrast: 1.15, footerBlackCut: 0.60, torchEnabled: torchOn },
+        { autoDetectCard: true, footerTopPct: 0.915, footerHeightPct: 0.070, footerContrast: 1.25, footerBlackCut: 0.55, torchEnabled: torchOn },
+        // Sleeve anti-glare & slight inward rim-trim presets (automatically tested if card is sleeved!)
+        { autoDetectCard: true, sleeveMode: true, footerTopPct: 0.920, footerHeightPct: 0.065, footerContrast: 1.25, footerBlackCut: 0.52, torchEnabled: torchOn },
+        { autoDetectCard: true, footerTopPct: 0.928, footerHeightPct: 0.060, footerContrast: 1.30, footerBlackCut: 0.65, torchEnabled: torchOn },
+        { autoDetectCard: true, footerTopPct: 0.905, footerHeightPct: 0.080, footerContrast: 1.15, footerBlackCut: 0.58, torchEnabled: torchOn },
       ];
 
-      let bestCalib: CameraCalibration = { ...calibration, autoDetectCard: true };
+      let bestCalib: CameraCalibration = { ...calibration, autoDetectCard: true, torchEnabled: torchOn };
       let matchedCard: CardData | null = null;
       let matchedExact = false;
 
       for (const preset of candidatesToTry) {
         const trialCalib: CameraCalibration = { ...calibration, ...preset };
-        const { titleText, bottomText } = await runSequentialOcrWithCalib(video, box, trialCalib);
+        const trialBox = detectCardBounds(video, false, trialCalib);
+        const { titleText, bottomText } = await runSequentialOcrWithCalib(video, trialBox, trialCalib);
         setOcrDebug({ title: titleText, bottom: bottomText });
         if (!titleText && !bottomText) continue;
         const res = await api.recognizeCard({
@@ -664,8 +737,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
       setCalibReport({
         ok: exactHits >= 4 || mossHits >= 4,
-        summary: `Calibrated on ${matchedCard.name} (${matchedCard.setCode} #${matchedCard.collectorNumber}) — ${exactHits}/5 OCR exact, ${mossHits}/5 Moss pHash hits!`,
-        detail: `Saved for this camera (${diag.resolution}, Sharpness ${diag.sharpness}, Footer Y=${Math.round(finalCalib.footerTopPct * 100)}%, Contrast ${finalCalib.footerContrast.toFixed(2)}x${matchedExact ? ', Exact Collector Code Locked' : ''}).`,
+        summary: `Calibrated on ${matchedCard.name} (${matchedCard.setCode} #${matchedCard.collectorNumber}) — ${exactHits}/5 OCR exact, ${mossHits}/5 Visual hits!`,
+        detail: `Saved for this jig (${diag.resolution}, Focus ${diag.sharpness}, Glare ${diag.glarePct}%, Flashlight ${finalCalib.torchEnabled ? 'ON' : 'OFF'}, Sleeved ${finalCalib.sleeveMode ? 'ON' : 'OFF'}${matchedExact ? ', Exact Code Locked' : ''}).`,
       });
     } catch (err) {
       setCalibReport({
@@ -676,7 +749,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       isBusyRef.current = false;
       setCalibrating(false);
     }
-  }, [calibration, preferredSet, refreshMossStats, runSequentialOcrWithCalib, selectedDeviceId]);
+  }, [calibration, preferredSet, refreshMossStats, runSequentialOcrWithCalib, selectedDeviceId, torchOn]);
 
   // Core Exact-Printing Recognition Protocol (Auto-Card-Bounds + Moss RGB-DCT pHash + Soft-Inv Sequential OCR)
   const scanSourceElement = useCallback(
@@ -1415,6 +1488,21 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                     </span>
                   </button>
 
+                  {torchSupported && (
+                    <button
+                      type="button"
+                      onClick={() => void toggleTorch()}
+                      disabled={!cameraReady}
+                      title={torchOn ? 'Turn phone flashlight OFF' : 'Turn phone flashlight ON for clearer jig scans'}
+                      className={`px-3 py-3 sm:py-2.5 text-xs flex items-center justify-center gap-1 cursor-pointer shrink-0 disabled:opacity-40 ${
+                        torchOn ? 'arena-btn-cyan' : 'arena-btn-secondary'
+                      }`}
+                    >
+                      <Flashlight className="w-4 h-4" />
+                      <span className="hidden sm:inline">{torchOn ? 'Light On' : 'Light'}</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => setAutoScan((v) => !v)}
@@ -1424,8 +1512,42 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                     }`}
                   >
                     {autoScan ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                    <span>{autoScan ? 'Stop Auto' : 'Auto-Scan'}</span>
+                    <span>{autoScan ? 'Stop' : 'Auto'}</span>
                   </button>
+                </div>
+
+                {/* Quick Jig Toggles: Sleeved Cards + Calibrate (1 tap on phone!) */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => updateCalibration({ sleeveMode: !calibration.sleeveMode })}
+                      className={`px-2.5 py-1 rounded-[3px] text-[11px] font-arena font-bold flex items-center gap-1 border cursor-pointer transition-colors ${
+                        calibration.sleeveMode
+                          ? 'bg-[#2b5276] text-white border-[#9cc7ea]'
+                          : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f] hover:bg-[#fff7df]'
+                      }`}
+                      title="Compensate for card sleeves (inward rim trim + anti-glare OCR processing)"
+                    >
+                      <Shield className="w-3.5 h-3.5" />
+                      <span>Sleeved Cards: {calibration.sleeveMode ? 'ON' : 'OFF'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setCalibOpen((v) => !v)}
+                      className={`px-2.5 py-1 rounded-[3px] text-[11px] font-arena font-bold flex items-center gap-1 border cursor-pointer transition-colors ${
+                        calibOpen
+                          ? 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
+                          : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f] hover:bg-[#fff7df]'
+                      }`}
+                    >
+                      <Sliders className="w-3.5 h-3.5" />
+                      <span>{calibration.calibratedAt ? 'Jig Calibrated ✓' : 'Calibrate Jig'}</span>
+                    </button>
+                  </div>
+
+                  {!ocrReady && <span className="text-[11px] text-[#8a5a14] font-semibold">{ocrStatus}</span>}
                 </div>
 
                 <div className="hidden sm:flex text-[11px] text-[#5a4325] flex-wrap items-center justify-between gap-2">
@@ -1480,9 +1602,9 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                       </div>
                     </div>
 
-                    {/* Live Health Meters */}
+                    {/* Live Health Meters (including Sleeve Glare %) */}
                     {liveDiag && (
-                      <div className="grid grid-cols-4 gap-1.5 text-center font-mono-num">
+                      <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 text-center font-mono-num">
                         <div className="bg-[#fbf3dc] border border-[#a9874f] rounded-[2px] px-1.5 py-1">
                           <div className="text-[9px] font-arena uppercase text-[#5a4325]">Res</div>
                           <div className="text-[11px] font-bold text-[#2a1c0d]">{liveDiag.resolution}</div>
@@ -1514,6 +1636,20 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                           </div>
                         </div>
                         <div className="bg-[#fbf3dc] border border-[#a9874f] rounded-[2px] px-1.5 py-1">
+                          <div className="text-[9px] font-arena uppercase text-[#5a4325]">Glare</div>
+                          <div
+                            className={`text-[11px] font-bold ${
+                              liveDiag.glarePct < 6
+                                ? 'text-[#2f6e3a]'
+                                : liveDiag.glarePct < 12
+                                  ? 'text-[#8a5a14]'
+                                  : 'text-[#9e2a1e]'
+                            }`}
+                          >
+                            {liveDiag.glarePct}% {liveDiag.glarePct < 6 ? 'Clean' : liveDiag.glarePct < 12 ? 'Mild' : 'High'}
+                          </div>
+                        </div>
+                        <div className="bg-[#fbf3dc] border border-[#a9874f] rounded-[2px] px-1.5 py-1 col-span-2 sm:col-span-1">
                           <div className="text-[9px] font-arena uppercase text-[#5a4325]">Card Lock</div>
                           <div
                             className={`text-[11px] font-bold ${
@@ -1525,6 +1661,38 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                         </div>
                       </div>
                     )}
+
+                    {/* Jig Flashlight + Sleeve Mode Calibration Controls */}
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[2px] bg-[#fbf3dc] border border-[#a9874f] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(calibration.sleeveMode)}
+                          onChange={(e) => updateCalibration({ sleeveMode: e.target.checked })}
+                          className="accent-[#2b5276]"
+                        />
+                        <span className="font-semibold text-[#2a1c0d]">
+                          Sleeved Cards (Anti-Glare + 2.8% Rim Trim)
+                        </span>
+                      </label>
+
+                      {torchSupported ? (
+                        <button
+                          type="button"
+                          onClick={() => void toggleTorch()}
+                          className={`px-2.5 py-1 rounded-[2px] font-arena text-[10px] font-bold flex items-center gap-1 cursor-pointer ${
+                            torchOn ? 'arena-btn-cyan' : 'arena-btn-secondary'
+                          }`}
+                        >
+                          <Flashlight className="w-3.5 h-3.5" />
+                          {torchOn ? 'Flashlight: ON (Saved)' : 'Flashlight: OFF'}
+                        </button>
+                      ) : (
+                        <span className="text-[10px] italic text-[#5a4325]">
+                          Flashlight control is available on supported phone rear cameras (HTTPS).
+                        </span>
+                      )}
+                    </div>
 
                     {/* Live What-The-Scanner-Sees Crop Previews */}
                     {calibPreviews && (

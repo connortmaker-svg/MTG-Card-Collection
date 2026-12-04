@@ -425,10 +425,27 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
             </button>
 
             {importMenuOpen && (
-              <div
-                role="menu"
-                className="arena-panel-gold absolute right-0 top-full mt-2 w-68 p-1.5 z-50 space-y-1 shadow-2xl"
-              >
+              <>
+                <div
+                  className="sm:hidden fixed inset-0 bg-black/55 z-40"
+                  onClick={() => setImportMenuOpen(false)}
+                />
+                <div
+                  role="menu"
+                  className="arena-panel-gold fixed inset-x-3 bottom-20 max-h-[70dvh] overflow-y-auto sm:inset-auto sm:absolute sm:right-0 sm:top-full sm:mt-2 sm:w-72 sm:max-h-none p-2 sm:p-1.5 z-50 space-y-1 shadow-2xl"
+                >
+                  <div className="sm:hidden flex items-center justify-between px-2 pb-1.5 mb-1 border-b border-[#a9874f]/60">
+                    <span className="font-arena text-xs font-bold uppercase tracking-wider text-[#4a2c0c]">
+                      Import &amp; Collection Tools
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setImportMenuOpen(false)}
+                      className="p-1 text-[#5a4325] hover:text-[#2a1606] cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
                 <button
                   type="button"
                   role="menuitem"
@@ -596,6 +613,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
                   </button>
                 )}
               </div>
+              </>
             )}
 
             <input
