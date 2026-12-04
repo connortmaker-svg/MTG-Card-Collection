@@ -113,6 +113,10 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   // Per-camera Calibration Check & live diagnostics state
   const [calibOpen, setCalibOpen] = useState(false);
   const [manualLookupOpen, setManualLookupOpen] = useState(false);
+  const [cameraToolsOpen, setCameraToolsOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+  const detectedCardRef = useRef<HTMLDivElement>(null);
   const [calibration, setCalibration] = useState<CameraCalibration>(() =>
     loadCameraCalibration('default')
   );
@@ -211,6 +215,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     setScanUseMarket(false);
     setScanPaidError(null);
     setBulkQtyInput('1');
+    if (bestMatch && typeof window !== 'undefined' && window.innerWidth < 1024) {
+      window.setTimeout(() => {
+        detectedCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }, 60);
+    }
   }, [bestMatch?.id]);
 
   // Initialize local Tesseract OCR worker once when modal opens
@@ -311,7 +320,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       } catch (err) {
         setCameraError(
           err instanceof Error
-            ? `Could not access camera: ${err.message}. Check Windows Camera Privacy settings or use Upload Photo.`
+            ? `Could not access camera: ${err.message}. Check your browser camera permissions or use Upload Photo.`
             : 'Could not access camera.'
         );
       }
@@ -1180,82 +1189,93 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/85 backdrop-blur-sm">
-      <div className="arena-panel-gold w-full max-w-6xl max-h-[94dvh] flex flex-col rounded-xl overflow-hidden">
-        {/* Header */}
-        <div className="px-4 sm:px-5 py-3 wood-bar flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2.5">
-            <Camera className="w-5 h-5 text-[#f3dc8f]" />
-            <h2 className="font-arena text-sm sm:text-base font-bold text-[#f3dc8f] tracking-wider">
-              SMART CARD SCANNER
-            </h2>
-            <span
-              className={`px-2 py-0.5 rounded-[2px] text-[10px] font-arena font-bold uppercase border ${
-                ocrReady
-                  ? 'bg-[#2f6e3a] text-white border-[#9fe0a8]'
-                  : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
-              }`}
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-4 bg-black/85 backdrop-blur-sm">
+      <div className="arena-panel-gold w-full max-w-6xl h-[100dvh] sm:h-auto sm:max-h-[94dvh] flex flex-col rounded-none sm:rounded-xl overflow-hidden">
+        {/* Header (compact 2-tier on mobile, single row on desktop) */}
+        <div className="px-3 sm:px-5 py-2.5 sm:py-3 wood-bar pt-safe flex flex-col md:flex-row md:items-center md:justify-between gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Camera className="w-5 h-5 text-[#f3dc8f] shrink-0" />
+              <h2 className="font-arena text-sm sm:text-base font-bold text-[#f3dc8f] tracking-wider truncate">
+                CARD SCANNER
+              </h2>
+              <span
+                className={`px-2 py-0.5 rounded-[2px] text-[10px] font-arena font-bold uppercase border shrink-0 ${
+                  ocrReady
+                    ? 'bg-[#2f6e3a] text-white border-[#9fe0a8]'
+                    : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
+                }`}
+              >
+                {ocrReady ? 'Ready' : 'Loading…'}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={requestSafeClose}
+              title="Close scanner"
+              className="md:hidden p-2 -mr-1 rounded text-[#f0e4c6] hover:text-[#f3dc8f] hover:bg-white/10 cursor-pointer shrink-0"
             >
-              {ocrReady ? 'OCR Ready' : 'Loading OCR...'}
-            </span>
+              <X className="w-5 h-5" />
+            </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Bulk Lot vs Single Card Workflow Toggle */}
-            <div className="flex rounded-[3px] bg-[#1f130a] border border-[#6e5018] p-0.5">
+          <div className="grid grid-cols-2 md:flex items-center gap-2">
+            {/* Camera vs Photo Upload Toggle */}
+            <div className="grid grid-cols-2 md:flex rounded-[3px] bg-[#1f130a] border border-[#6e5018] p-0.5">
+              <button
+                type="button"
+                onClick={() => setMode('camera')}
+                className={`px-2 sm:px-2.5 py-1.5 md:py-1 text-[11px] font-arena font-bold tracking-wider rounded-[2px] flex items-center justify-center gap-1 cursor-pointer ${
+                  mode === 'camera'
+                    ? 'bg-[#2b5276] text-white'
+                    : 'text-[#f0e4c6] hover:text-[#f3dc8f]'
+                }`}
+              >
+                <Camera className="w-3.5 h-3.5 shrink-0" />
+                <span>Camera</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('upload')}
+                className={`px-2 sm:px-2.5 py-1.5 md:py-1 text-[11px] font-arena font-bold tracking-wider rounded-[2px] flex items-center justify-center gap-1 cursor-pointer ${
+                  mode === 'upload'
+                    ? 'bg-[#2b5276] text-white'
+                    : 'text-[#f0e4c6] hover:text-[#f3dc8f]'
+                }`}
+              >
+                <Upload className="w-3.5 h-3.5 shrink-0" />
+                <span>Photo</span>
+              </button>
+            </div>
+
+            {/* Bulk Stack vs Single Card Workflow Toggle */}
+            <div className="grid grid-cols-2 md:flex rounded-[3px] bg-[#1f130a] border border-[#6e5018] p-0.5">
               <button
                 type="button"
                 onClick={() => setScanWorkflow('bulk')}
-                className={`px-2.5 py-1 text-[11px] font-arena font-bold tracking-wider rounded-[2px] flex items-center gap-1 cursor-pointer ${
+                className={`px-2 sm:px-2.5 py-1.5 md:py-1 text-[11px] font-arena font-bold tracking-wider rounded-[2px] flex items-center justify-center gap-1 cursor-pointer ${
                   scanWorkflow === 'bulk'
                     ? 'bg-gradient-to-b from-[#fff0b8] to-[#c9a24a] text-[#2a1c0d]'
                     : 'text-[#f0e4c6] hover:text-[#f3dc8f]'
                 }`}
                 title="Scan a stack of cards, then enter one total bulk price to divide evenly across all of them"
               >
-                <Layers className="w-3.5 h-3.5" />
-                BULK LOT{bulkTotalCards > 0 ? ` (${bulkTotalCards})` : ''}
+                <Layers className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Bulk{bulkTotalCards > 0 ? ` (${bulkTotalCards})` : ''}</span>
               </button>
               <button
                 type="button"
                 onClick={() => setScanWorkflow('single')}
-                className={`px-2.5 py-1 text-[11px] font-arena font-bold tracking-wider rounded-[2px] flex items-center gap-1 cursor-pointer ${
+                className={`px-2 sm:px-2.5 py-1.5 md:py-1 text-[11px] font-arena font-bold tracking-wider rounded-[2px] flex items-center justify-center gap-1 cursor-pointer ${
                   scanWorkflow === 'single'
                     ? 'bg-gradient-to-b from-[#fff0b8] to-[#c9a24a] text-[#2a1c0d]'
                     : 'text-[#f0e4c6] hover:text-[#f3dc8f]'
                 }`}
                 title="Add cards one by one with an individual paid price per card"
               >
-                <DollarSign className="w-3.5 h-3.5" />
-                SINGLE CARD
-              </button>
-            </div>
-
-            {/* Camera vs Photo Upload Toggle */}
-            <div className="flex rounded-[3px] bg-[#1f130a] border border-[#6e5018] p-0.5">
-              <button
-                type="button"
-                onClick={() => setMode('camera')}
-                className={`px-2.5 py-1 text-[11px] font-arena font-bold tracking-wider rounded-[2px] flex items-center gap-1 cursor-pointer ${
-                  mode === 'camera'
-                    ? 'bg-[#2b5276] text-white'
-                    : 'text-[#f0e4c6] hover:text-[#f3dc8f]'
-                }`}
-              >
-                <Camera className="w-3.5 h-3.5" />
-                CAMERA
-              </button>
-              <button
-                type="button"
-                onClick={() => setMode('upload')}
-                className={`px-2.5 py-1 text-[11px] font-arena font-bold tracking-wider rounded-[2px] flex items-center gap-1 cursor-pointer ${
-                  mode === 'upload'
-                    ? 'bg-[#2b5276] text-white'
-                    : 'text-[#f0e4c6] hover:text-[#f3dc8f]'
-                }`}
-              >
-                <Upload className="w-3.5 h-3.5" />
-                PHOTO
+                <DollarSign className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Single</span>
               </button>
             </div>
 
@@ -1263,7 +1283,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               type="button"
               onClick={requestSafeClose}
               title="Close scanner"
-              className="p-1.5 rounded text-[#f0e4c6] hover:text-[#f3dc8f] hover:bg-white/10 cursor-pointer"
+              className="hidden md:inline-flex p-1.5 rounded text-[#f0e4c6] hover:text-[#f3dc8f] hover:bg-white/10 cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>
@@ -1297,86 +1317,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           </div>
         )}
 
-        {/* Body */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* LEFT: Live Camera Viewfinder OR Uploaded Photo (front and center!) */}
-          <div className="lg:col-span-6 flex flex-col gap-3">
+        {/* Body: on mobile, Camera (1) -> Detected Card (2) -> Tools & Manual Lookup (3); on desktop, 2 columns */}
+        <div className="flex-1 overflow-y-auto p-3 sm:p-5 pb-safe grid grid-cols-1 lg:grid-cols-12 lg:grid-rows-[auto_1fr] gap-3 sm:gap-4 items-start">
+          {/* SECTION 1: Live Camera Viewfinder OR Uploaded Photo + Big Thumb-Friendly Scan Bar */}
+          <div className="order-1 lg:order-none lg:col-span-6 lg:col-start-1 lg:row-start-1 flex flex-col gap-2.5">
             {mode === 'camera' ? (
               <>
-                {/* Camera Controls Bar */}
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    {devices.length > 0 && (
-                      <select
-                        value={selectedDeviceId}
-                        onChange={(e) => {
-                          setSelectedDeviceId(e.target.value);
-                          startCamera(e.target.value);
-                        }}
-                        className="parch-input px-2 py-1 text-xs max-w-[180px]"
-                      >
-                        {devices.map((d, i) => (
-                          <option key={d.deviceId} value={d.deviceId}>
-                            {d.label || `Camera ${i + 1}`}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setMirrorPreview((v) => !v)}
-                      className={`px-2 py-1 text-xs flex items-center gap-1 cursor-pointer ${
-                        mirrorPreview ? 'arena-btn-cyan' : 'arena-btn-secondary'
-                      }`}
-                      title="Mirror preview (OCR always reads un-mirrored)"
-                    >
-                      <FlipHorizontal2 className="w-3.5 h-3.5" />
-                      Mirror
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setCalibOpen((v) => !v)}
-                      className={`px-2 py-1 text-xs flex items-center gap-1 cursor-pointer ${
-                        calibOpen ? 'arena-btn-primary' : 'arena-btn-secondary'
-                      }`}
-                      title="Open live Camera Calibration Check (focus, lighting, live OCR crops & 5x repeatability auto-tuner)"
-                    >
-                      <Sliders className="w-3.5 h-3.5" />
-                      {calibration.calibratedAt ? 'Calibrated ✓' : 'Calibrate'}
-                    </button>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setAutoScan((v) => !v)}
-                      disabled={!cameraReady || !ocrReady}
-                      className={`px-2.5 py-1.5 text-xs flex items-center gap-1 cursor-pointer disabled:opacity-40 ${
-                        autoScan ? 'arena-btn-pink' : 'arena-btn-secondary'
-                      }`}
-                    >
-                      {autoScan ? <Square className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-                      {autoScan ? 'STOP AUTO' : 'AUTO-SCAN'}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => videoRef.current && scanSourceElement(videoRef.current, false)}
-                      disabled={!cameraReady || !ocrReady || scanning}
-                      className="arena-btn-primary px-3.5 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer"
-                    >
-                      {scanning ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <ScanLine className="w-3.5 h-3.5" />
-                      )}
-                      SCAN (SPACE)
-                    </button>
-                  </div>
-                </div>
-
-                {/* Live Video Stage */}
-                <div className="relative rounded-[4px] overflow-hidden bg-[#0c1b13] border-2 border-[#6e5018] aspect-[3/4] sm:aspect-video flex items-center justify-center shadow-inner">
+                {/* Live Video Stage (sized cleanly for iPhone 15 so Scan + Detected Card stay right below!) */}
+                <div className="relative rounded-[6px] overflow-hidden bg-[#0c1b13] border-2 border-[#6e5018] h-[38dvh] min-h-[220px] max-h-[340px] sm:h-auto sm:max-h-none sm:aspect-video flex items-center justify-center shadow-inner">
                   {cameraError ? (
                     <div className="p-6 text-center space-y-3 max-w-md">
                       <AlertCircle className="w-8 h-8 text-[#f3dc8f] mx-auto" />
@@ -1448,7 +1396,39 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                   )}
                 </div>
 
-                <div className="text-[11px] text-[#5a4325] flex flex-wrap items-center justify-between gap-2">
+                {/* Big Thumb-Friendly Primary Scan Bar RIGHT below the viewfinder */}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => videoRef.current && scanSourceElement(videoRef.current, false)}
+                    disabled={!cameraReady || !ocrReady || scanning}
+                    className="flex-1 arena-btn-primary py-3 sm:py-2.5 px-4 text-sm sm:text-xs flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45"
+                  >
+                    {scanning ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <ScanLine className="w-4 h-4" />
+                    )}
+                    <span>
+                      {scanning ? 'SCANNING...' : 'SCAN CARD'}
+                      <span className="hidden sm:inline"> (SPACE)</span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setAutoScan((v) => !v)}
+                    disabled={!cameraReady || !ocrReady}
+                    className={`px-3.5 py-3 sm:py-2.5 text-xs flex items-center justify-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-40 ${
+                      autoScan ? 'arena-btn-pink' : 'arena-btn-secondary'
+                    }`}
+                  >
+                    {autoScan ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                    <span>{autoScan ? 'Stop Auto' : 'Auto-Scan'}</span>
+                  </button>
+                </div>
+
+                <div className="hidden sm:flex text-[11px] text-[#5a4325] flex-wrap items-center justify-between gap-2">
                   <span>
                     <strong className="text-[#2a1c0d]">Space</strong> to scan
                     {scanWorkflow === 'bulk' && (
@@ -1457,7 +1437,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                         <strong className="text-[#2f6e3a]">Enter</strong> to queue detected card
                       </>
                     )}
-                    {' • '}Auto card-edge detection active (Full HD 1080p).
+                    {' • '}Auto card-edge detection active.
                   </span>
                   {!ocrReady && <span className="text-[#8a5a14] font-semibold">{ocrStatus}</span>}
                 </div>
@@ -1735,10 +1715,78 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 )}
               </div>
             )}
+          </div>
 
-            {/* Visual Set Index & Set Lock (compact secondary bar beneath camera) */}
-            <div className="parch-inset px-3 py-2 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+          {/* SECTION 2: Camera Tools, Set Lock / Visual Set Index & Manual Lookup (below Detected Card on mobile, below Camera on desktop) */}
+          <div className="order-3 lg:order-none lg:col-span-6 lg:col-start-1 lg:row-start-2 flex flex-col gap-2.5">
+            {/* Collapsible Camera Tools & Visual Set Index */}
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => setCameraToolsOpen((v) => !v)}
+                aria-expanded={cameraToolsOpen}
+                className="w-full parch-inset px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-[#fff7df] transition-colors cursor-pointer"
+              >
+                <span className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#4a2c0c] flex items-center gap-1.5">
+                  <Sliders className="w-3.5 h-3.5 text-[#7a5428]" />
+                  <span>
+                    Camera Settings &amp; Set Index
+                    {preferredSet ? ` (Locked: ${preferredSet})` : ''}
+                  </span>
+                </span>
+                <ChevronDown
+                  className={`w-4 h-4 text-[#5a4325] transition-transform ${
+                    cameraToolsOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {cameraToolsOpen && (
+                <div className="parch-inset px-3 py-2.5 space-y-2.5">
+                  {mode === 'camera' && (
+                    <div className="flex flex-wrap items-center gap-2 pb-2 border-b border-[#a9874f]/45">
+                      {devices.length > 0 && (
+                        <select
+                          value={selectedDeviceId}
+                          onChange={(e) => {
+                            setSelectedDeviceId(e.target.value);
+                            startCamera(e.target.value);
+                          }}
+                          className="parch-input px-2 py-1.5 text-xs flex-1 min-w-[140px]"
+                        >
+                          {devices.map((d, i) => (
+                            <option key={d.deviceId} value={d.deviceId}>
+                              {d.label || `Camera ${i + 1}`}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setMirrorPreview((v) => !v)}
+                        className={`px-2.5 py-1.5 text-xs flex items-center gap-1 cursor-pointer ${
+                          mirrorPreview ? 'arena-btn-cyan' : 'arena-btn-secondary'
+                        }`}
+                        title="Mirror preview (OCR always reads un-mirrored)"
+                      >
+                        <FlipHorizontal2 className="w-3.5 h-3.5" />
+                        Mirror
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCalibOpen((v) => !v)}
+                        className={`px-2.5 py-1.5 text-xs flex items-center gap-1 cursor-pointer ${
+                          calibOpen ? 'arena-btn-primary' : 'arena-btn-secondary'
+                        }`}
+                        title="Open live Camera Calibration Check"
+                      >
+                        <Sliders className="w-3.5 h-3.5" />
+                        {calibration.calibratedAt ? 'Calibrated ✓' : 'Calibrate'}
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   {preferredSet ? (
                     <Lock className="w-3.5 h-3.5 text-[#2f6e3a] shrink-0" />
@@ -1863,6 +1911,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 )}
                 {indexError && <div className="text-[10px] font-semibold text-[#9e2a1e]">{indexError}</div>}
               </div>
+                </div>
+              )}
             </div>
 
             {/* Collapsible Manual Fallback (2-Line Bottom Code Lookup + Name Search) */}
@@ -1997,21 +2047,24 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             </div>
           </div>
 
-          {/* RIGHT: Matched Card + Inline Basic Land Visual Picker + Bulk Queue / Session History */}
-          <div className="lg:col-span-6 flex flex-col gap-3">
+          {/* SECTION 3: Detected Card (immediately below Scan button on mobile; Right column on desktop) */}
+          <div
+            ref={detectedCardRef}
+            className="order-2 lg:order-none lg:col-span-6 lg:col-start-7 lg:row-start-1 lg:row-span-2 flex flex-col gap-3"
+          >
             {/* Best Match Panel */}
-            <div className="parch-inset p-3.5 space-y-3">
+            <div className="parch-inset p-3.5 space-y-3 border-2 border-[#a9874f]">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#a9874f]/60 pb-1.5">
                 <span className="font-arena text-xs font-bold tracking-wider text-[#4a2c0c] flex items-center gap-1.5">
                   DETECTED CARD
                   {isLandMode && (
                     <span className="px-1.5 py-0.5 rounded-[2px] text-[9px] bg-[#2f6e3a] text-white">
-                      BASIC LAND SMART MATCH
+                      BASIC LAND
                     </span>
                   )}
                 </span>
                 {bestReason && (
-                  <span className="text-[11px] px-2 py-0.5 rounded-[2px] bg-[#e3edf7] border border-[#2b5276] text-[#1d3c5c] font-semibold truncate max-w-[260px]">
+                  <span className="text-[10px] sm:text-[11px] px-2 py-0.5 rounded-[2px] bg-[#e3edf7] border border-[#2b5276] text-[#1d3c5c] font-semibold truncate max-w-[210px] sm:max-w-[260px]">
                     {bestReason}
                   </span>
                 )}
@@ -2025,39 +2078,52 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               )}
 
               {bestMatch ? (
-                <div className="flex gap-3.5">
-                  <div
-                    onClick={() => onInspectCard(bestMatch, 'printings')}
-                    className="w-28 sm:w-32 shrink-0 rounded-lg overflow-hidden aspect-[488/680] border-2 border-[#5c4318] cursor-pointer hover:border-[#c9a24a] transition-colors"
-                  >
-                    {bestMatch.imageNormal && (
-                      <img
-                        src={bestMatch.imageNormal}
-                        alt={bestMatch.name}
-                        className="w-full h-full object-cover"
-                      />
-                    )}
+                <div className="flex flex-col sm:flex-row gap-3.5">
+                  <div className="flex flex-col items-center sm:items-start shrink-0">
+                    <div
+                      onClick={() => onInspectCard(bestMatch, 'printings')}
+                      className="w-44 sm:w-32 rounded-xl overflow-hidden aspect-[488/680] border-2 border-[#5c4318] shadow-md cursor-pointer hover:border-[#c9a24a] transition-colors"
+                    >
+                      {bestMatch.imageNormal ? (
+                        <img
+                          src={bestMatch.imageNormal}
+                          alt={bestMatch.name}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="w-full h-full bg-[#1f130a] text-[#f3dc8f] flex items-center justify-center p-2 text-center text-xs font-bold">
+                          {bestMatch.name}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onInspectCard(bestMatch, 'printings')}
+                      className="mt-1 text-[11px] font-semibold text-[#2b5276] hover:underline cursor-pointer"
+                    >
+                      Tap to inspect / printings
+                    </button>
                   </div>
-                  <div className="flex-1 min-w-0 flex flex-col justify-between gap-2">
-                    <div>
-                      <div className="font-arena font-bold text-base text-[#2a1606] leading-snug">
+
+                  <div className="flex-1 min-w-0 flex flex-col justify-between gap-2.5">
+                    <div className="text-center sm:text-left">
+                      <div className="font-arena font-black text-lg sm:text-base text-[#2a1606] leading-snug">
                         {bestMatch.name}
                       </div>
-                      <div className="text-xs font-mono-num text-[#5a4325] mt-0.5">
-                        {bestMatch.setCode} #{bestMatch.collectorNumber} •{' '}
-                        <span className="text-[#2f6e3a] font-bold">
+                      <div className="flex flex-wrap items-center justify-center sm:justify-start gap-1.5 mt-1">
+                        <span className="plaque-gilt px-2 py-0.5 text-[11px] font-mono-num font-bold uppercase">
+                          {bestMatch.setCode} #{bestMatch.collectorNumber}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-[2px] bg-[#dff2e1] border border-[#2f6e3a] text-[#1d4a25] text-xs font-mono-num font-bold">
                           {formatUsd(bestMatch.priceUsd ?? bestMatch.priceUsdFoil)}
                         </span>
+                        <span className="px-2 py-0.5 rounded-[2px] bg-[#fbf3dc] border border-[#a9874f] text-[#4a2c0c] text-xs font-mono-num">
+                          Owned: <strong>{getOwnershipSummary(bestMatch, collection).anyPrintingTotal}</strong>
+                        </span>
                       </div>
-                      <div className="text-[11px] text-[#5a4325] truncate">
+                      <div className="text-xs text-[#5a4325] mt-1 truncate">
                         {bestMatch.setName}
                         {bestMatch.artist ? ` • ${bestMatch.artist}` : ''}
-                      </div>
-                      <div className="text-xs text-[#5a4325] mt-0.5">
-                        Owned:{' '}
-                        <strong className="text-[#2f6e3a] font-mono-num">
-                          {getOwnershipSummary(bestMatch, collection).anyPrintingTotal}
-                        </strong>
                       </div>
                     </div>
 
@@ -2156,25 +2222,25 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                         </div>
                       )}
 
-                      <div className="flex gap-1.5">
+                      <div className="flex gap-2">
                         <button
                           type="button"
                           onClick={() => handleCardAction(bestMatch, false)}
-                          className="flex-1 arena-btn-primary py-2 text-xs flex items-center justify-center gap-1 cursor-pointer"
+                          className="flex-1 arena-btn-primary py-3 sm:py-2 text-sm sm:text-xs flex items-center justify-center gap-1.5 cursor-pointer"
                         >
                           {justAddedId === `${bestMatch.id}-n` ? (
-                            <Check className="w-3.5 h-3.5" />
+                            <Check className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                           ) : (
-                            <Plus className="w-3.5 h-3.5" />
+                            <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                           )}
-                          {scanWorkflow === 'bulk' ? `QUEUE +${parsedBulkQty}` : 'ADD +1'}
+                          {scanWorkflow === 'bulk' ? `ADD TO STACK (+${parsedBulkQty})` : 'ADD TO COLLECTION'}
                         </button>
                         <button
                           type="button"
                           onClick={() => handleCardAction(bestMatch, true)}
-                          className="arena-btn-secondary px-3 py-2 text-xs flex items-center gap-1 cursor-pointer"
+                          className="arena-btn-secondary px-4 sm:px-3 py-3 sm:py-2 text-sm sm:text-xs flex items-center justify-center gap-1 cursor-pointer shrink-0"
                         >
-                          <Sparkles className="w-3.5 h-3.5 text-[#f3dc8f]" />
+                          <Sparkles className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-[#f3dc8f]" />
                           {scanWorkflow === 'bulk' && parsedBulkQty > 1 ? `FOIL +${parsedBulkQty}` : 'FOIL'}
                         </button>
                       </div>
