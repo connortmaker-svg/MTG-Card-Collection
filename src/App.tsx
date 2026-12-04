@@ -125,6 +125,7 @@ export function App() {
   const [archidektOpen, setArchidektOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [validateDeckTarget, setValidateDeckTarget] = useState<CommanderDeck | null>(null);
+  const [validateCollectionMode, setValidateCollectionMode] = useState(false);
   const [cardMeta, setCardMeta] = useState<Record<string, ArchidektCardMeta>>({});
 
   // Global Card Inspector / Printings Modal State
@@ -707,7 +708,16 @@ export function App() {
                   setVault((prev) => ({ ...prev, collection: nextCol }))
                 }
                 onBulkAddText={handleBulkAddText}
-                onOpenCameraScanner={() => setScannerOpen(true)}
+                onOpenCameraScanner={() => {
+                  setValidateDeckTarget(null);
+                  setValidateCollectionMode(false);
+                  setScannerOpen(true);
+                }}
+                onOpenCollectionValidator={() => {
+                  setValidateDeckTarget(null);
+                  setValidateCollectionMode(true);
+                  setScannerOpen(true);
+                }}
                 onOpenArchidektImport={() => setArchidektOpen(true)}
                 onExportBackup={handleExportBackup}
                 onImportBackupFile={handleImportBackupFile}
@@ -730,6 +740,7 @@ export function App() {
                 onSendMissingToWantList={handleSendMissingToWantList}
                 onAddDeckToCollection={handleAddDeckToCollection}
                 onOpenDeckValidator={(deck) => {
+                  setValidateCollectionMode(false);
                   setValidateDeckTarget(deck);
                   setScannerOpen(true);
                 }}
@@ -807,9 +818,11 @@ export function App() {
             open={scannerOpen}
             collection={vault.collection}
             validateDeck={validateDeckTarget}
+            validateCollection={validateCollectionMode}
             onClose={() => {
               setScannerOpen(false);
               setValidateDeckTarget(null);
+              setValidateCollectionMode(false);
             }}
             onAddCollection={handleQuickAddCollection}
             onBulkAddCollection={handleBulkAddScannedItems}

@@ -29,6 +29,8 @@ import {
   Shield,
   Crop,
   ClipboardCheck,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { createWorker, type Worker as TesseractWorker } from 'tesseract.js';
 import { api } from '../../api';
@@ -76,6 +78,8 @@ interface CameraScannerModalProps {
   onInspectCard: (card: CardData, tab?: 'details' | 'printings') => void;
   /** Optional: open scanner directly in Physical Deck Validation mode to verify every card in this deck */
   validateDeck?: CommanderDeck | null;
+  /** Optional: open scanner in Collection Validation mode to verify your entire collection */
+  validateCollection?: boolean;
 }
 
 interface CandidateMatch {
@@ -100,8 +104,10 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   onBulkAddCollection,
   onInspectCard,
   validateDeck = null,
+  validateCollection = false,
 }) => {
-  const isDeckValidateMode = Boolean(validateDeck);
+  const isDeckValidateMode = Boolean(validateDeck || validateCollection);
+  const auditLabel = validateDeck ? validateDeck.name : 'Collection';
   const [mode, setMode] = useState<'camera' | 'upload'>('camera');
   const [scanWorkflow, setScanWorkflow] = useState<'single' | 'bulk'>('bulk');
 
@@ -152,7 +158,73 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     message: string;
   } | null>(null);
   const [deckAuditTab, setDeckAuditTab] = useState<'remaining' | 'verified' | 'unexpected'>('remaining');
+  const [deckAuditFilter, setDeckAuditFilter] = useState('');
+  const [deckSoundEnabled, setDeckSoundEnabled] = useState(true);
+  const audioCtxRef = useRef<AudioContext | null>(null);
   const lastDeckAutoCheckRef = useRef<{ id: string; at: number }>({ id: '', at: 0 });
+
+  // Unlock & play crisp Web Audio feedback chimes (works on iPhone 15 Safari after first tap!)
+  const unlockAudio = useCallback(() => {
+    try {
+      const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctx) return null;
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new Ctx();
+      }
+      if (audioCtxRef.current.state === 'suspended') {
+        void audioCtxRef.current.resume().catch(() => {});
+      }
+      return audioCtxRef.current;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const playAuditPing = useCallback(
+    (kind: 'exact' | 'alt-printing' | 'already-checked' | 'not-in-deck') => {
+      if (!deckSoundEnabled) return;
+      const ctx = unlockAudio();
+      if (!ctx) return;
+      try {
+        const now = ctx.currentTime;
+        const playTone = (
+          freq: number,
+          startOffset: number,
+          duration: number,
+          type: OscillatorType = 'sine',
+          gainPeak = 0.22
+        ) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = type;
+          osc.frequency.setValueAtTime(freq, now + startOffset);
+          gain.gain.setValueAtTime(0.0001, now + startOffset);
+          gain.gain.exponentialRampToValueAtTime(gainPeak, now + startOffset + 0.012);
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + duration);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now + startOffset);
+          osc.stop(now + startOffset + duration + 0.02);
+        };
+
+        if (kind === 'exact' || kind === 'alt-printing') {
+          // Crisp, pleasant two-note verification ping (A5 -> E6)
+          playTone(880, 0, 0.11, 'sine', 0.22);
+          playTone(1318.5, 0.075, 0.18, 'sine', 0.24);
+        } else if (kind === 'not-in-deck') {
+          // Low double-buzz alert so you hear immediately if a wrong card is in the deck
+          playTone(260, 0, 0.12, 'triangle', 0.22);
+          playTone(195, 0.12, 0.18, 'triangle', 0.22);
+        } else {
+          // Soft neutral blip for already-checked card
+          playTone(523.25, 0, 0.09, 'sine', 0.14);
+        }
+      } catch {
+        // ignore audio errors
+      }
+    },
+    [deckSoundEnabled, unlockAudio]
+  );
 
   const [manualLookupOpen, setManualLookupOpen] = useState(false);
   const [cameraToolsOpen, setCameraToolsOpen] = useState<boolean>(() =>
@@ -676,19 +748,29 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     [selectedDeviceId]
   );
 
-  // Physical Deck Validation derived list & match recorder
-  const deckMainEntries = useMemo(
-    () => (validateDeck ? validateDeck.cards.filter((c) => !c.isMaybeboard) : []),
-    [validateDeck]
-  );
+  // Physical Deck OR Whole-Collection Validation derived list & match recorder
+  const deckMainEntries = useMemo(() => {
+    if (validateDeck) {
+      return validateDeck.cards
+        .filter((c) => !c.isMaybeboard)
+        .map((c) => ({ card: c.card, quantity: c.quantity }));
+    }
+    if (validateCollection) {
+      return Object.values(collection)
+        .filter((e) => (e.quantity || 0) + (e.foilQuantity || 0) > 0)
+        .map((e) => ({ card: e.card, quantity: (e.quantity || 0) + (e.foilQuantity || 0) }));
+    }
+    return [];
+  }, [validateDeck, validateCollection, collection]);
 
   useEffect(() => {
     setDeckCheckedMap({});
     setDeckUnexpected([]);
     setDeckLastVerdict(null);
     setDeckAuditTab('remaining');
+    setDeckAuditFilter('');
     lastDeckAutoCheckRef.current = { id: '', at: 0 };
-  }, [validateDeck?.id, open]);
+  }, [validateDeck?.id, validateCollection, open]);
 
   const deckTotalExpected = useMemo(
     () => deckMainEntries.reduce((s, e) => s + e.quantity, 0),
@@ -706,8 +788,9 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
   const recordDeckScanMatch = useCallback(
     (scannedCard: CardData, fromAutoScan = false) => {
-      if (!validateDeck) return;
+      if (!isDeckValidateMode) return;
       const now = Date.now();
+      const targetNoun = validateDeck ? 'deck' : 'collection';
       // Debounce identical rapid auto-scans while holding a card steady in the jig
       if (
         fromAutoScan &&
@@ -718,7 +801,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       }
       lastDeckAutoCheckRef.current = { id: scannedCard.id, at: now };
 
-      // 1. Exact printing match in deck
+      // 1. Exact printing match
       const exactEntry = deckMainEntries.find((e) => e.card.id === scannedCard.id);
       if (exactEntry) {
         const prevChecked = deckCheckedMap[exactEntry.card.id] || 0;
@@ -728,14 +811,16 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           setDeckLastVerdict({
             status: 'exact',
             card: scannedCard,
-            message: `Verified in deck! (${nextCount}/${exactEntry.quantity} — exact printing)`,
+            message: `Verified in ${targetNoun}! (${nextCount}/${exactEntry.quantity} — exact printing)`,
           });
+          playAuditPing('exact');
         } else {
           setDeckLastVerdict({
             status: 'already-checked',
             card: scannedCard,
             message: `Already verified (${prevChecked}/${exactEntry.quantity}) — possible extra copy`,
           });
+          playAuditPing('already-checked');
         }
         return;
       }
@@ -755,19 +840,21 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           setDeckLastVerdict({
             status: 'alt-printing',
             card: scannedCard,
-            message: `In deck (${nextCount}/${nameEntry.quantity}), different printing (deck lists ${nameEntry.card.setCode} #${nameEntry.card.collectorNumber})`,
+            message: `In ${targetNoun} (${nextCount}/${nameEntry.quantity}), different printing (listed as ${nameEntry.card.setCode} #${nameEntry.card.collectorNumber})`,
           });
+          playAuditPing('alt-printing');
         } else {
           setDeckLastVerdict({
             status: 'already-checked',
             card: scannedCard,
             message: `Already verified (${prevChecked}/${nameEntry.quantity}) — alt printing ${scannedCard.setCode} #${scannedCard.collectorNumber}`,
           });
+          playAuditPing('already-checked');
         }
         return;
       }
 
-      // 3. Not in this deck!
+      // 3. Not in this deck / collection!
       setDeckUnexpected((prev) => {
         const idx = prev.findIndex((u) => u.card.id === scannedCard.id);
         if (idx !== -1) {
@@ -780,10 +867,13 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       setDeckLastVerdict({
         status: 'not-in-deck',
         card: scannedCard,
-        message: `NOT in "${validateDeck.name}"!`,
+        message: validateDeck
+          ? `NOT in "${validateDeck.name}"!`
+          : 'NOT logged in your Collection yet!',
       });
+      playAuditPing('not-in-deck');
     },
-    [validateDeck, deckMainEntries, deckCheckedMap]
+    [isDeckValidateMode, validateDeck, deckMainEntries, deckCheckedMap, playAuditPing]
   );
 
   // Known-card search for Ground-Truth Calibration Check ("tell it what card is underneath")
@@ -840,12 +930,13 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       const cardUrl = captureCardCropBase64(video, box.cardX, box.cardY, box.cardW, box.cardH, 220) || '';
       const titleCanvas = preprocessOcrStrip(
         video,
-        box.cardX + box.cardW * 0.06,
-        box.cardY + box.cardH * 0.042,
-        box.cardW * 0.74,
-        box.cardH * 0.064,
+        box.cardX + box.cardW * 0.04,
+        box.cardY + box.cardH * 0.025,
+        box.cardW * 0.80,
+        box.cardH * 0.095,
         'soft',
-        2.2
+        2.2,
+        { sleeveMode: Boolean(calibration.sleeveMode) }
       );
       const footerCanvas = preprocessOcrStrip(
         video,
@@ -882,13 +973,13 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       const worker = workerRef.current;
       if (!worker) return { titleText: '', bottomText: '' };
 
-      // 1. Title strip (tight interior of title bar — zero top green border line!)
+      // 1. Title strip (generous margin so dropped sleeved cards that shift slightly still read cleanly!)
       const titleCanvas = preprocessOcrStrip(
         source,
-        box.cardX + box.cardW * 0.06,
-        box.cardY + box.cardH * 0.042,
-        box.cardW * 0.74,
-        box.cardH * 0.064,
+        box.cardX + box.cardW * 0.04,
+        box.cardY + box.cardH * 0.025,
+        box.cardW * 0.80,
+        box.cardH * 0.095,
         'soft',
         2.6,
         { sleeveMode: Boolean(calib.sleeveMode) }
@@ -1689,8 +1780,10 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 <Camera className="w-5 h-5 text-[#f3dc8f] shrink-0" />
               )}
               <h2 className="font-arena text-sm sm:text-base font-bold text-[#f3dc8f] tracking-wider truncate">
-                {isDeckValidateMode && validateDeck
-                  ? `VERIFY DECK: ${validateDeck.name.toUpperCase()}`
+                {isDeckValidateMode
+                  ? validateDeck
+                    ? `VERIFY DECK: ${validateDeck.name.toUpperCase()}`
+                    : 'VERIFY COLLECTION'
                   : 'CARD SCANNER'}
               </h2>
               {isDeckValidateMode ? (
@@ -1897,7 +1990,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                             >
                               {(cropEditMode || calibOpen) && (
                                 <>
-                                  <div className="pointer-events-none absolute left-[5%] right-[15%] top-[4%] h-[11%] rounded border border-dashed border-[#f3dc8f] bg-[#f3dc8f]/15 flex items-center justify-center">
+                                  <div className="pointer-events-none absolute left-[4%] right-[12%] top-[2.5%] h-[13.5%] rounded border border-dashed border-[#f3dc8f] bg-[#f3dc8f]/15 flex items-center justify-center">
                                     <span className="text-[8px] font-arena font-bold uppercase text-[#f3dc8f] bg-black/75 px-1 rounded">
                                       Title
                                     </span>
@@ -1943,7 +2036,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                           <div className="relative h-[84%] aspect-[488/680] rounded-xl border-2 border-[#f3dc8f]/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.18)]">
                             {calibOpen && (
                               <>
-                                <div className="absolute left-[5%] right-[15%] top-[4%] h-[12%] rounded border border-dashed border-[#f3dc8f] bg-[#f3dc8f]/10 flex items-center justify-center">
+                                <div className="absolute left-[4%] right-[12%] top-[2.5%] h-[13.5%] rounded border border-dashed border-[#f3dc8f] bg-[#f3dc8f]/10 flex items-center justify-center">
                                   <span className="text-[9px] font-arena font-bold uppercase tracking-wider text-[#f3dc8f] bg-black/75 px-1.5 py-0.5 rounded">
                                     Title
                                   </span>
@@ -1985,7 +2078,10 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => videoRef.current && scanSourceElement(videoRef.current, false)}
+                    onClick={() => {
+                      unlockAudio();
+                      if (videoRef.current) scanSourceElement(videoRef.current, false);
+                    }}
                     disabled={!cameraReady || !ocrReady || scanning}
                     className="flex-1 arena-btn-primary py-3 sm:py-2.5 px-4 text-sm sm:text-xs flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45"
                   >
@@ -2017,7 +2113,10 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => setAutoScan((v) => !v)}
+                    onClick={() => {
+                      unlockAudio();
+                      setAutoScan((v) => !v);
+                    }}
                     disabled={!cameraReady || !ocrReady}
                     className={`px-3.5 py-3 sm:py-2.5 text-xs flex items-center justify-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-40 ${
                       autoScan ? 'arena-btn-pink' : 'arena-btn-secondary'
@@ -2869,18 +2968,25 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             ref={detectedCardRef}
             className="order-2 lg:order-none lg:col-span-6 lg:col-start-7 lg:row-start-1 lg:row-span-2 flex flex-col gap-3"
           >
-            {/* Physical Deck Validator Live Verdict & Interactive Checklist */}
-            {isDeckValidateMode && validateDeck && (() => {
+            {/* Physical Deck OR Whole-Collection Validator Live Verdict & Interactive Checklist */}
+            {isDeckValidateMode && (() => {
               const pct =
                 deckTotalExpected > 0
                   ? Math.round((deckTotalVerified / deckTotalExpected) * 100)
                   : 0;
+              const fq = deckAuditFilter.trim().toLowerCase();
+              const matchesFilter = (c: CardData) =>
+                !fq ||
+                c.name.toLowerCase().includes(fq) ||
+                (c.setCode || '').toLowerCase().includes(fq) ||
+                (c.collectorNumber || '').toLowerCase().includes(fq);
               const remainingEntries = deckMainEntries
-                .filter((e) => (deckCheckedMap[e.card.id] || 0) < e.quantity)
+                .filter((e) => (deckCheckedMap[e.card.id] || 0) < e.quantity && matchesFilter(e.card))
                 .sort((a, b) => a.card.name.localeCompare(b.card.name));
               const verifiedEntries = deckMainEntries
-                .filter((e) => (deckCheckedMap[e.card.id] || 0) > 0)
+                .filter((e) => (deckCheckedMap[e.card.id] || 0) > 0 && matchesFilter(e.card))
                 .sort((a, b) => a.card.name.localeCompare(b.card.name));
+              const unexpectedFiltered = deckUnexpected.filter((u) => matchesFilter(u.card));
               const remainingCount = deckTotalExpected - deckTotalVerified;
               const unexpectedTotal = deckUnexpected.reduce((s, u) => s + u.count, 0);
 
@@ -2889,19 +2995,38 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="font-arena text-xs font-bold uppercase tracking-wider text-[#1d3c5c] flex items-center gap-1.5">
                       <ClipboardCheck className="w-4 h-4" />
-                      DECK AUDIT: {deckTotalVerified} / {deckTotalExpected} ({pct}%)
+                      {validateDeck ? 'DECK' : 'COLLECTION'} AUDIT: {deckTotalVerified} / {deckTotalExpected} ({pct}%)
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDeckCheckedMap({});
-                        setDeckUnexpected([]);
-                        setDeckLastVerdict(null);
-                      }}
-                      className="text-[11px] font-bold text-[#9e2a1e] hover:underline cursor-pointer"
-                    >
-                      Reset Audit
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = !deckSoundEnabled;
+                          setDeckSoundEnabled(next);
+                          if (next) unlockAudio();
+                        }}
+                        title={deckSoundEnabled ? 'Mute Deck Audit ping sound' : 'Enable Deck Audit ping sound'}
+                        className={`px-2 py-0.5 rounded-[2px] border text-[10px] font-arena font-bold flex items-center gap-1 cursor-pointer ${
+                          deckSoundEnabled
+                            ? 'bg-[#dff2e1] border-[#2f6e3a] text-[#1d4a25]'
+                            : 'bg-[#ead9b1] border-[#a9874f] text-[#5a4325]'
+                        }`}
+                      >
+                        {deckSoundEnabled ? <Volume2 className="w-3 h-3" /> : <VolumeX className="w-3 h-3" />}
+                        <span>{deckSoundEnabled ? 'Ping ON' : 'Muted'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeckCheckedMap({});
+                          setDeckUnexpected([]);
+                          setDeckLastVerdict(null);
+                        }}
+                        className="text-[11px] font-bold text-[#9e2a1e] hover:underline cursor-pointer"
+                      >
+                        Reset Audit
+                      </button>
+                    </div>
                   </div>
 
                   {/* Progress bar */}
@@ -2974,64 +3099,88 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                           : 'text-[#4a2c0c] hover:text-[#2a1606]'
                       }`}
                     >
-                      Not In Deck ({unexpectedTotal})
+                      {validateDeck ? 'Not In Deck' : 'Not Logged'} ({unexpectedTotal})
                     </button>
                   </div>
+
+                  {/* Quick filter for large collections/decks */}
+                  {deckMainEntries.length > 25 && (
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-[#7a5428] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={deckAuditFilter}
+                        onChange={(e) => setDeckAuditFilter(e.target.value)}
+                        placeholder={`Filter ${auditLabel.toLowerCase()} list (name, set, #)...`}
+                        className="parch-input w-full pl-8 pr-2.5 py-1 text-xs"
+                      />
+                    </div>
+                  )}
 
                   {/* Checklist Body */}
                   <div className="max-h-56 overflow-y-auto space-y-1 pr-0.5">
                     {deckAuditTab === 'remaining' ? (
                       remainingEntries.length === 0 ? (
                         <div className="py-5 text-center text-xs font-bold text-[#1d4a25]">
-                          All {deckTotalExpected} cards in &ldquo;{validateDeck.name}&rdquo; are verified!
+                          {fq
+                            ? 'No missing cards match that filter.'
+                            : `All ${deckTotalExpected} cards in "${auditLabel}" are verified!`}
                         </div>
                       ) : (
-                        remainingEntries.map((entry) => {
-                          const checked = deckCheckedMap[entry.card.id] || 0;
-                          return (
-                            <div
-                              key={entry.card.id}
-                              className="flex items-center justify-between gap-2 bg-[#fbf3dc] border border-[#a9874f]/70 rounded-[2px] px-2.5 py-1.5 text-xs"
-                            >
-                              <button
-                                type="button"
-                                onClick={() => onInspectCard(entry.card, 'printings')}
-                                className="flex items-center gap-2 min-w-0 text-left cursor-pointer"
+                        <>
+                          {remainingEntries.slice(0, 80).map((entry) => {
+                            const checked = deckCheckedMap[entry.card.id] || 0;
+                            return (
+                              <div
+                                key={entry.card.id}
+                                className="flex items-center justify-between gap-2 bg-[#fbf3dc] border border-[#a9874f]/70 rounded-[2px] px-2.5 py-1.5 text-xs"
                               >
-                                <span className="font-mono-num text-[11px] font-bold text-[#7a5414] shrink-0">
-                                  {checked}/{entry.quantity}
-                                </span>
-                                <span className="font-semibold text-[#2a1606] truncate">
-                                  {entry.card.name}
-                                </span>
-                                <span className="text-[10px] font-mono-num text-[#5a4325] shrink-0">
-                                  {entry.card.setCode} #{entry.card.collectorNumber}
-                                </span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setDeckCheckedMap((prev) => ({
-                                    ...prev,
-                                    [entry.card.id]: Math.min(entry.quantity, (prev[entry.card.id] || 0) + 1),
-                                  }))
-                                }
-                                title="Manually check off 1 copy"
-                                className="px-2 py-0.5 rounded-[2px] bg-[#dff2e1] hover:bg-[#c5e8c9] border border-[#2f6e3a] text-[#1d4a25] text-[10px] font-bold cursor-pointer shrink-0"
-                              >
-                                ✓ Check
-                              </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onInspectCard(entry.card, 'printings')}
+                                  className="flex items-center gap-2 min-w-0 text-left cursor-pointer"
+                                >
+                                  <span className="font-mono-num text-[11px] font-bold text-[#7a5414] shrink-0">
+                                    {checked}/{entry.quantity}
+                                  </span>
+                                  <span className="font-semibold text-[#2a1606] truncate">
+                                    {entry.card.name}
+                                  </span>
+                                  <span className="text-[10px] font-mono-num text-[#5a4325] shrink-0">
+                                    {entry.card.setCode} #{entry.card.collectorNumber}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDeckCheckedMap((prev) => ({
+                                      ...prev,
+                                      [entry.card.id]: Math.min(entry.quantity, (prev[entry.card.id] || 0) + 1),
+                                    }));
+                                    playAuditPing('exact');
+                                  }}
+                                  title="Manually check off 1 copy"
+                                  className="px-2 py-0.5 rounded-[2px] bg-[#dff2e1] hover:bg-[#c5e8c9] border border-[#2f6e3a] text-[#1d4a25] text-[10px] font-bold cursor-pointer shrink-0"
+                                >
+                                  ✓ Check
+                                </button>
+                              </div>
+                            );
+                          })}
+                          {remainingEntries.length > 80 && (
+                            <div className="py-1.5 text-center text-[10px] italic text-[#5a4325]">
+                              Showing 80 of {remainingEntries.length} remaining — type above to filter.
                             </div>
-                          );
-                        })
+                          )}
+                        </>
                       )
                     ) : deckAuditTab === 'verified' ? (
                       verifiedEntries.length === 0 ? (
                         <div className="py-5 text-center text-xs italic text-[#5a4325]">
-                          Scan cards from your physical deck to check them off here.
+                          Scan cards to check them off here.
                         </div>
                       ) : (
-                        verifiedEntries.map((entry) => {
+                        verifiedEntries.slice(0, 80).map((entry) => {
                           const checked = deckCheckedMap[entry.card.id] || 0;
                           return (
                             <div
@@ -3063,12 +3212,12 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                           );
                         })
                       )
-                    ) : deckUnexpected.length === 0 ? (
+                    ) : unexpectedFiltered.length === 0 ? (
                       <div className="py-5 text-center text-xs italic text-[#5a4325]">
                         No unexpected cards scanned so far!
                       </div>
                     ) : (
-                      deckUnexpected.map((u) => (
+                      unexpectedFiltered.map((u) => (
                         <div
                           key={u.card.id}
                           className="flex items-center justify-between gap-2 bg-[#f8d7d0]/80 border border-[#9e2a1e]/60 rounded-[2px] px-2.5 py-1.5 text-xs"
@@ -3084,15 +3233,33 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                               {u.card.setCode} #{u.card.collectorNumber}
                             </span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setDeckUnexpected((prev) => prev.filter((item) => item.card.id !== u.card.id))
-                            }
-                            className="text-[10px] font-bold text-[#7a1b12] hover:underline cursor-pointer shrink-0"
-                          >
-                            Dismiss
-                          </button>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {validateCollection && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await onAddCollection(u.card, false, 0);
+                                  setDeckCheckedMap((prev) => ({
+                                    ...prev,
+                                    [u.card.id]: (prev[u.card.id] || 0) + 1,
+                                  }));
+                                  setDeckUnexpected((prev) => prev.filter((item) => item.card.id !== u.card.id));
+                                }}
+                                className="px-2 py-0.5 rounded-[2px] bg-[#2f6e3a] text-white text-[10px] font-bold cursor-pointer"
+                              >
+                                + Add
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDeckUnexpected((prev) => prev.filter((item) => item.card.id !== u.card.id))
+                              }
+                              className="text-[10px] font-bold text-[#7a1b12] hover:underline cursor-pointer"
+                            >
+                              Dismiss
+                            </button>
+                          </div>
                         </div>
                       ))
                     )}
