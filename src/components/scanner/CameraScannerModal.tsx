@@ -46,9 +46,12 @@ import {
   loadCameraCalibration,
   loadReferenceCardSignature,
   preprocessOcrStrip,
+  sampleCardColorProfile,
   saveCameraCalibration,
+  scoreCardFrameColorDelta,
   type CameraCalibration,
   type CameraDiagnostics,
+  type CardColorProfile,
   type CardVisualSignature,
   type DetectedCardBox,
   type NormalizedCropBox,
@@ -236,6 +239,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   );
   const [liveDiag, setLiveDiag] = useState<CameraDiagnostics | null>(null);
   const [liveBox, setLiveBox] = useState<DetectedCardBox | null>(null);
+  const [liveColorProfile, setLiveColorProfile] = useState<CardColorProfile | null>(null);
   const [calibPreviews, setCalibPreviews] = useState<{
     cardUrl: string;
     titleUrl: string;
@@ -570,12 +574,16 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 : undefined;
 
             let combinedScore: number | undefined;
+            const frameDelta = scoreCardFrameColorDelta(scanSig?.colorProfile, item.card);
             if (mossPct !== undefined && breakdown) {
-              combinedScore = Math.round(mossPct * 0.58 + breakdown.combined * 0.42);
+              combinedScore = Math.max(
+                0,
+                Math.min(100, Math.round(mossPct * 0.50 + breakdown.combined * 0.50 + frameDelta))
+              );
             } else if (mossPct !== undefined) {
-              combinedScore = mossPct;
+              combinedScore = Math.max(0, Math.min(100, Math.round(mossPct + frameDelta)));
             } else if (breakdown) {
-              combinedScore = breakdown.combined;
+              combinedScore = Math.max(0, Math.min(100, Math.round(breakdown.combined + frameDelta)));
             }
 
             return {
@@ -926,6 +934,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       setLiveBox(box);
       const diag = analyzeCameraFrame(video, box);
       setLiveDiag(diag);
+      setLiveColorProfile(sampleCardColorProfile(video, box.cardX, box.cardY, box.cardW, box.cardH));
 
       const cardUrl = captureCardCropBase64(video, box.cardX, box.cardY, box.cardW, box.cardH, 220) || '';
       const titleCanvas = preprocessOcrStrip(
@@ -1266,32 +1275,46 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         setLiveBox(box);
         const { cardX, cardY, cardW, cardH } = box;
 
-        // Capture Moss Machine Hybrid RGB-DCT pHash probes (64->16 + 32->8, 3 scales + 180°) + 4-region signature
+        // Capture Moss Machine Hybrid RGB-DCT pHash probes (64->16 + 32->8, 3 scales + 180°) + 4-region & 6-spot color signature
         const mossProbes = computeMossProbeHashes(source, cardX, cardY, cardW, cardH);
         lastMossProbesRef.current = mossProbes;
         const cardSig = extractCardVisualSignature(source, cardX, cardY, cardW, cardH);
         lastCardSigRef.current = cardSig;
+        if (cardSig?.colorProfile) setLiveColorProfile(cardSig.colorProfile);
 
-        // Stage 0 (Moss Machine Pure-CV Fast Path): Search local Hybrid RGB-DCT pHash DB in <2ms!
+        // Stage 0 (Moss Machine Pure-CV Fast Path + 6-Spot Frame Color Scoring): Search local Hybrid RGB-DCT pHash DB!
         if (mossProbes.length > 0 && mossStats.totalCards > 0) {
-          const dbMatches = await searchMossHashDb(mossProbes, {
+          const rawDbMatches = await searchMossHashDb(mossProbes, {
             setCode: preferredSet.trim() || undefined,
             topK: 16,
           });
+          // Apply frame-color spot compatibility delta so wrong-color cards never win on noisy sleeve glare
+          const dbMatches = rawDbMatches
+            .map((m) => {
+              const colorDelta = scoreCardFrameColorDelta(cardSig?.colorProfile, m.card);
+              const blendedPct = Math.max(
+                0,
+                Math.min(100, Math.round((m.similarityPct + colorDelta * 0.75) * 10) / 10)
+              );
+              return { ...m, similarityPct: blendedPct, rawHashPct: m.similarityPct };
+            })
+            .sort((a, b) => b.similarityPct - a.similarityPct);
+
           const topHit = dbMatches[0];
           const secondHit = dbMatches[1];
           const marginPct =
             topHit && secondHit ? topHit.similarityPct - secondHit.similarityPct : 100;
-          // Live-calibrated Full HD webcam confidence gate (20/20 = 100% on AKH #267!)
+          // Live-calibrated confidence gate (requires strong raw pHash + color-spot agreement)
           const isConfidentMossHit =
             Boolean(topHit) &&
+            topHit.rawHashPct >= 70 &&
             (topHit.similarityPct >= 78 || (topHit.similarityPct >= 72 && marginPct >= 5));
 
           if (isConfidentMossHit && topHit) {
             const landFlag = isBasicLand(topHit.card);
             setBestMatch(topHit.card);
             setBestReason(
-              `Moss pHash (${topHit.similarityPct}% • +${marginPct.toFixed(1)}% margin)`
+              `Visual + Color (${topHit.similarityPct}% • ${cardSig?.colorProfile.frameLabel || 'Auto'} • +${marginPct.toFixed(1)}%)`
             );
             setCandidates(
               dbMatches.map((m) => ({
@@ -2372,6 +2395,37 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                               className="h-9 w-full object-contain object-left bg-white rounded-[2px] border border-[#9cc7ea]"
                             />
                           </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Live 6-Spot Color Fingerprint Preview (shows exact colors sampled across the card!) */}
+                    {liveColorProfile && liveColorProfile.spots.length > 0 && (
+                      <div className="rounded-[3px] bg-[#fbf3dc] border border-[#a9874f] px-2.5 py-2 space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+                          <span className="font-arena font-bold uppercase tracking-wider text-[#4a2c0c]">
+                            6-SPOT COLOR MATCHER
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded-[2px] bg-[#2a1c0d] text-[#f3dc8f] font-mono-num font-bold">
+                            Frame: {liveColorProfile.frameLabel} ({Math.round(liveColorProfile.frameConfidence * 100)}%)
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+                          {liveColorProfile.spots.map((spot) => (
+                            <div
+                              key={spot.id}
+                              title={`${spot.label}: ${spot.hex} (H:${Math.round(spot.h)}° S:${Math.round(spot.s * 100)}%)`}
+                              className="flex items-center gap-1.5 rounded-[2px] bg-[#f0e4c6] border border-[#a9874f]/70 px-1.5 py-1 min-w-0"
+                            >
+                              <span
+                                className="w-3.5 h-3.5 rounded-full border border-black/40 shrink-0 shadow-inner"
+                                style={{ backgroundColor: spot.hex }}
+                              />
+                              <span className="text-[9px] font-semibold text-[#2a1c0d] truncate">
+                                {spot.label}
+                              </span>
+                            </div>
+                          ))}
                         </div>
                       </div>
                     )}

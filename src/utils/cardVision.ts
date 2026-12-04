@@ -1,16 +1,43 @@
 import type { CardData } from '../types';
 
+export type MtgFrameColor = 'W' | 'U' | 'B' | 'R' | 'G' | 'M' | 'C';
+
+export interface CardColorSpot {
+  id: 'leftRail' | 'rightRail' | 'titleBar' | 'typeBar' | 'artTop' | 'artBottom';
+  label: string;
+  r: number; // 0..255
+  g: number; // 0..255
+  b: number; // 0..255
+  hex: string;
+  /** Lighting-invariant chromaticity ratios (r/sum, g/sum, b/sum) */
+  rn: number;
+  gn: number;
+  bn: number;
+  h: number; // 0..360
+  s: number; // 0..1
+  v: number; // 0..1
+}
+
+export interface CardColorProfile {
+  spots: CardColorSpot[];
+  detectedFrame: MtgFrameColor;
+  frameLabel: string;
+  frameConfidence: number; // 0..1
+}
+
 export interface CardVisualSignature {
   artRgb: Float32Array;
   artDHash: Uint8Array;
   frameRgb: Float32Array;
   setSymbolGrad: Float32Array;
   borderBrightness: number; // 0..255
+  colorProfile: CardColorProfile;
 }
 
 export interface VisualMatchBreakdown {
   combined: number; // 0..100
   art: number; // 0..100
+  color: number; // 0..100 (6-spot color match)
   frame: number; // 0..100
   symbol: number; // 0..100
 }
@@ -790,6 +817,283 @@ function sampleBorderBrightness(
   return count > 0 ? sum / count : 0;
 }
 
+const COLOR_SPOT_DEFS: {
+  id: CardColorSpot['id'];
+  label: string;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}[] = [
+  { id: 'leftRail', label: 'Left Rail', x0: 0.045, y0: 0.24, x1: 0.088, y1: 0.48 },
+  { id: 'rightRail', label: 'Right Rail', x0: 0.912, y0: 0.24, x1: 0.955, y1: 0.48 },
+  { id: 'titleBar', label: 'Title Bar', x0: 0.12, y0: 0.06, x1: 0.36, y1: 0.095 },
+  { id: 'typeBar', label: 'Type Bar', x0: 0.12, y0: 0.565, x1: 0.36, y1: 0.60 },
+  { id: 'artTop', label: 'Upper Art', x0: 0.20, y0: 0.17, x1: 0.80, y1: 0.33 },
+  { id: 'artBottom', label: 'Lower Art', x0: 0.20, y0: 0.35, x1: 0.80, y1: 0.51 },
+];
+
+const FRAME_COLOR_LABELS: Record<MtgFrameColor, string> = {
+  W: 'White',
+  U: 'Blue',
+  B: 'Black',
+  R: 'Red',
+  G: 'Green',
+  M: 'Gold / Multi',
+  C: 'Colorless / Artifact',
+};
+
+function rgbToHsv(r: number, g: number, b: number): { h: number; s: number; v: number } {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const d = max - min;
+  let h = 0;
+  if (d > 0.0001) {
+    if (max === rn) h = ((gn - bn) / d + (gn < bn ? 6 : 0)) * 60;
+    else if (max === gn) h = ((bn - rn) / d + 2) * 60;
+    else h = ((rn - gn) / d + 4) * 60;
+  }
+  const s = max > 0.0001 ? d / max : 0;
+  return { h, s, v: max };
+}
+
+function rgbToHex(r: number, g: number, b: number): string {
+  const to2 = (v: number) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
+  return `#${to2(r)}${to2(g)}${to2(b)}`;
+}
+
+/**
+ * Sample 6 strategic color spots on the card (2 frame rails, title bar, type bar, upper & lower art)
+ * using glare-resistant median RGB + lighting-invariant chromaticity + MTG frame color classification.
+ */
+export function sampleCardColorProfile(
+  source: HTMLVideoElement | HTMLImageElement,
+  cardX: number,
+  cardY: number,
+  cardW: number,
+  cardH: number
+): CardColorProfile {
+  const cw = 48;
+  const ch = 68;
+  const canvas = document.createElement('canvas');
+  canvas.width = cw;
+  canvas.height = ch;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+  const makeFallback = (): CardColorProfile => ({
+    spots: [],
+    detectedFrame: 'C',
+    frameLabel: FRAME_COLOR_LABELS.C,
+    frameConfidence: 0,
+  });
+
+  if (!ctx || !cardW || !cardH) return makeFallback();
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'medium';
+  ctx.drawImage(source, cardX, cardY, cardW, cardH, 0, 0, cw, ch);
+  const data = ctx.getImageData(0, 0, cw, ch).data;
+
+  const spots: CardColorSpot[] = COLOR_SPOT_DEFS.map((def) => {
+    const xStart = Math.max(0, Math.floor(def.x0 * cw));
+    const xEnd = Math.min(cw - 1, Math.ceil(def.x1 * cw));
+    const yStart = Math.max(0, Math.floor(def.y0 * ch));
+    const yEnd = Math.min(ch - 1, Math.ceil(def.y1 * ch));
+
+    const rs: number[] = [];
+    const gs: number[] = [];
+    const bs: number[] = [];
+    const allRs: number[] = [];
+    const allGs: number[] = [];
+    const allBs: number[] = [];
+
+    for (let y = yStart; y <= yEnd; y++) {
+      for (let x = xStart; x <= xEnd; x++) {
+        const p = (y * cw + x) * 4;
+        const r = data[p];
+        const g = data[p + 1];
+        const b = data[p + 2];
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        allRs.push(r);
+        allGs.push(g);
+        allBs.push(b);
+        // Ignore pure specular sleeve-glare pixels (>242) when non-glare pixels are available
+        if (lum <= 242) {
+          rs.push(r);
+          gs.push(g);
+          bs.push(b);
+        }
+      }
+    }
+
+    const useR = rs.length >= 4 ? rs : allRs;
+    const useG = gs.length >= 4 ? gs : allGs;
+    const useB = bs.length >= 4 ? bs : allBs;
+    useR.sort((a, b) => a - b);
+    useG.sort((a, b) => a - b);
+    useB.sort((a, b) => a - b);
+
+    const mid = useR.length >> 1;
+    const r = useR[mid] ?? 128;
+    const g = useG[mid] ?? 128;
+    const b = useB[mid] ?? 128;
+    const sum = r + g + b + 1;
+    const { h, s, v } = rgbToHsv(r, g, b);
+
+    return {
+      id: def.id,
+      label: def.label,
+      r,
+      g,
+      b,
+      hex: rgbToHex(r, g, b),
+      rn: r / sum,
+      gn: g / sum,
+      bn: b / sum,
+      h,
+      s,
+      v,
+    };
+  });
+
+  // Classify MTG Frame Color from the 4 frame spots (rails weighted 2x since they have zero text!)
+  const left = spots[0];
+  const right = spots[1];
+  const title = spots[2];
+  const type = spots[3];
+  const fr = (left.r * 2 + right.r * 2 + title.r + type.r) / 6;
+  const fg = (left.g * 2 + right.g * 2 + title.g + type.g) / 6;
+  const fb = (left.b * 2 + right.b * 2 + title.b + type.b) / 6;
+  const { h, s, v } = rgbToHsv(fr, fg, fb);
+
+  let detectedFrame: MtgFrameColor = 'C';
+  let frameConfidence = 0.4;
+
+  if (s >= 0.17) {
+    if (h >= 82 && h <= 168) {
+      detectedFrame = 'G';
+      frameConfidence = Math.min(1, 0.55 + s);
+    } else if (h >= 182 && h <= 252) {
+      detectedFrame = 'U';
+      frameConfidence = Math.min(1, 0.55 + s);
+    } else if (h <= 22 || h >= 338) {
+      detectedFrame = 'R';
+      frameConfidence = Math.min(1, 0.55 + s);
+    } else if (h >= 28 && h <= 62 && s >= 0.26 && v >= 0.34) {
+      detectedFrame = 'M';
+      frameConfidence = Math.min(1, 0.45 + s * 0.9);
+    } else if (v >= 0.68) {
+      detectedFrame = 'W';
+      frameConfidence = 0.55;
+    } else if (v <= 0.34) {
+      detectedFrame = 'B';
+      frameConfidence = 0.6;
+    }
+  } else {
+    if (v >= 0.68) {
+      detectedFrame = 'W';
+      frameConfidence = 0.62;
+    } else if (v <= 0.34) {
+      detectedFrame = 'B';
+      frameConfidence = 0.68;
+    } else {
+      detectedFrame = 'C';
+      frameConfidence = 0.45;
+    }
+  }
+
+  return {
+    spots,
+    detectedFrame,
+    frameLabel: FRAME_COLOR_LABELS[detectedFrame],
+    frameConfidence: Math.round(frameConfidence * 100) / 100,
+  };
+}
+
+/** Compare two 6-spot color profiles (lighting-invariant chromaticity + HSV hue/value), returning 0..100. */
+export function compareColorProfiles(a: CardColorProfile, b: CardColorProfile): number {
+  if (!a.spots.length || a.spots.length !== b.spots.length) return 50;
+  // Weight frame rails + art spots slightly higher than text-bearing title/type bars
+  const weights = [1.25, 1.25, 0.85, 0.85, 1.35, 1.35];
+  let scoreSum = 0;
+  let wSum = 0;
+  for (let i = 0; i < a.spots.length; i++) {
+    const s1 = a.spots[i];
+    const s2 = b.spots[i];
+    const w = weights[i] ?? 1;
+    // Chromaticity L1 distance (0 = identical color ratio regardless of exposure; ~0.45 = very different)
+    const chromDist = Math.abs(s1.rn - s2.rn) + Math.abs(s1.gn - s2.gn) + Math.abs(s1.bn - s2.bn);
+    const chromSim = Math.max(0, 1 - chromDist / 0.42);
+    // Relative luminance similarity
+    const valSim = Math.max(0, 1 - Math.abs(s1.v - s2.v) / 0.75);
+    // Hue similarity (only meaningful when both spots have noticeable saturation)
+    let hueSim = 1 - Math.abs(s1.s - s2.s);
+    if (s1.s >= 0.16 && s2.s >= 0.16) {
+      const rawDiff = Math.abs(s1.h - s2.h);
+      const angDiff = Math.min(rawDiff, 360 - rawDiff);
+      hueSim = Math.max(0, 1 - angDiff / 120);
+    }
+    const spotScore = (chromSim * 0.55 + hueSim * 0.25 + valSim * 0.20) * 100;
+    scoreSum += spotScore * w;
+    wSum += w;
+  }
+  return Math.round(scoreSum / (wSum || 1));
+}
+
+/**
+ * Score how well a Scryfall card's actual colors/frame agree with the live camera's detected frame color.
+ * Returns a gentle delta in [-6, +6] percentage points to break ties & eliminate wrong-color false hits.
+ */
+export function scoreCardFrameColorDelta(
+  profile: CardColorProfile | null | undefined,
+  card: Pick<CardData, 'colors' | 'colorIdentity' | 'typeLine'>
+): number {
+  if (!profile || profile.frameConfidence < 0.5) return 0;
+  const detected = profile.detectedFrame;
+  const colors = (card.colors || []).map((c) => c.toUpperCase());
+  const id = (card.colorIdentity || []).map((c) => c.toUpperCase());
+  const tl = (card.typeLine || '').toLowerCase();
+  const isLand = tl.includes('land');
+  const isArtifact = tl.includes('artifact');
+
+  // Effective expected frame colors for this card
+  const effectiveColors = colors.length > 0 ? colors : isLand ? id : [];
+
+  if (detected === 'M') {
+    if (effectiveColors.length >= 2) return 5;
+    if (effectiveColors.length === 1 && (effectiveColors[0] === 'W' || effectiveColors[0] === 'G' || effectiveColors[0] === 'R')) {
+      return 0; // warm lighting on W/G/R can look slightly gold
+    }
+    return -3;
+  }
+
+  if (detected === 'C') {
+    if (effectiveColors.length === 0 || isArtifact || isLand) return 3;
+    return 0;
+  }
+
+  // Detected one of W, U, B, R, G
+  if (effectiveColors.length === 1 && effectiveColors[0] === detected) {
+    return Math.round(5.5 * profile.frameConfidence);
+  }
+  if (effectiveColors.includes(detected)) {
+    return Math.round(2.5 * profile.frameConfidence);
+  }
+  // Clear chromatic mismatch (e.g. bright Green card vs mono-Blue candidate)
+  if (
+    (detected === 'G' || detected === 'U' || detected === 'R') &&
+    effectiveColors.length === 1 &&
+    effectiveColors[0] !== detected &&
+    profile.frameConfidence >= 0.72
+  ) {
+    return -6;
+  }
+  return 0;
+}
+
 export function extractCardVisualSignature(
   source: HTMLVideoElement | HTMLImageElement,
   cardX: number,
@@ -814,6 +1118,7 @@ export function extractCardVisualSignature(
       frameRgb: sampleNormalizedRgb(source, cardX, cardY, cardW, cardH, 10, 14),
       setSymbolGrad: sampleSetSymbolGrad(source, symX, symY, symW, symH),
       borderBrightness: sampleBorderBrightness(source, cardX, cardY, cardW, cardH),
+      colorProfile: sampleCardColorProfile(source, cardX, cardY, cardW, cardH),
     };
   } catch {
     return null;
@@ -852,14 +1157,16 @@ export function compareCardSignatures(
   const artHashSim = dHashSimScore(scan.artDHash, ref.artDHash);
   const art = Math.round(artHashSim * 0.55 + artRgbSim * 0.45);
 
+  const color = compareColorProfiles(scan.colorProfile, ref.colorProfile);
+
   const frameRgbSim = cosineSimScore(scan.frameRgb, ref.frameRgb);
   const borderSim = Math.max(0, 100 - (Math.abs(scan.borderBrightness - ref.borderBrightness) / 255) * 100);
   const frame = Math.round(frameRgbSim * 0.78 + borderSim * 0.22);
 
   const symbol = Math.round(cosineSimScore(scan.setSymbolGrad, ref.setSymbolGrad));
 
-  const combined = Math.round(art * 0.48 + frame * 0.28 + symbol * 0.24);
-  return { combined, art, frame, symbol };
+  const combined = Math.round(art * 0.38 + color * 0.24 + frame * 0.18 + symbol * 0.20);
+  return { combined, art, color, frame, symbol };
 }
 
 const refSigCache = new Map<string, CardVisualSignature | null>();
