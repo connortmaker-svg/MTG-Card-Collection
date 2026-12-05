@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Swords, Plus, Link2, Trash2, Crown, X, FlaskConical, GitBranch } from 'lucide-react';
+import { Swords, Plus, Link2, Trash2, Crown, X, FlaskConical, GitBranch, Wand2 } from 'lucide-react';
 import type { ArchidektCardMeta, CollectionEntry, CommanderDeck, DeckKind } from '../../types';
 import { ColorIdentityPips } from '../common/ManaCost';
 import { computeDeckStats, formatUsd, getDeckKind } from '../../utils/mtg';
@@ -15,6 +15,7 @@ interface DeckGalleryProps {
   onCreateWhatIfDeck: (sourceDeck: CommanderDeck) => Promise<void>;
   onDeleteDeck: (deckId: string) => Promise<void>;
   onOpenArchidektImport: () => void;
+  onOpenSynergyBuilder: () => void;
 }
 
 const MINI_BAR_SEGMENTS = [
@@ -38,6 +39,7 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
   onCreateWhatIfDeck,
   onDeleteDeck,
   onOpenArchidektImport,
+  onOpenSynergyBuilder,
 }) => {
   const [newDeckModal, setNewDeckModal] = useState(false);
   const [newDeckName, setNewDeckName] = useState('');
@@ -89,10 +91,18 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={onOpenSynergyBuilder}
+            title="Auto-build a synergistic 100-card What-If Commander deck from your owned physical cards"
+            className="arena-btn-pink px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+          >
+            <Wand2 className="w-4 h-4" />
+            AUTO-BUILD WHAT-IF
+          </button>
           <button
             onClick={onOpenArchidektImport}
-            className="arena-btn-cyan px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+            className="arena-btn-cyan px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
           >
             <Link2 className="w-4 h-4" />
             IMPORT COMMANDER DECK
@@ -102,7 +112,7 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
               setNewDeckKind(galleryTab);
               setNewDeckModal(true);
             }}
-            className="arena-btn-primary px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+            className="arena-btn-primary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             {galleryTab === 'collection' ? 'NEW PHYSICAL DECK' : 'NEW WHAT-IF DECK'}
@@ -186,6 +196,15 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
             </p>
           </div>
           <div className="flex flex-wrap justify-center gap-3 pt-2">
+            {galleryTab === 'sandbox' && (
+              <button
+                onClick={onOpenSynergyBuilder}
+                className="arena-btn-pink px-5 py-2.5 text-xs flex items-center gap-2 cursor-pointer"
+              >
+                <Wand2 className="w-4 h-4" />
+                AUTO-BUILD FROM MY PHYSICAL CARDS
+              </button>
+            )}
             <button
               onClick={() => {
                 setNewDeckKind(galleryTab);

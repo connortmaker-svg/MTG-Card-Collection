@@ -313,6 +313,26 @@ export function App() {
     return res.deck;
   };
 
+  const handleSaveBuiltWhatIfDeck = async (payload: {
+    name: string;
+    description: string;
+    coverArt: string;
+    cards: DeckCardEntry[];
+  }) => {
+    const res = await api.createDeck({
+      name: payload.name,
+      kind: 'sandbox',
+      description: payload.description,
+      coverArt: payload.coverArt,
+      cards: payload.cards,
+    });
+    setVault((prev) => ({ ...prev, decks: res.decks }));
+    setSelectedDeckId(res.deck.id);
+    setActiveTab('decks');
+    flashToast(`Created synergistic What-If deck "${res.deck.name}"!`);
+    return res.deck;
+  };
+
   const handleUpdateDeck = async (deckId: string, patch: Partial<CommanderDeck>) => {
     const res = await api.updateDeck(deckId, patch);
     setVault((prev) => ({ ...prev, decks: res.decks }));
@@ -731,9 +751,11 @@ export function App() {
                 onSelectDeck={setSelectedDeckId}
                 onCreateDeck={handleCreateDeck}
                 onCreateWhatIfDeck={handleCreateWhatIfDeck}
+                onSaveBuiltWhatIfDeck={handleSaveBuiltWhatIfDeck}
                 onUpdateDeck={handleUpdateDeck}
                 onDeleteDeck={handleDeleteDeck}
                 onOpenArchidektImport={() => setArchidektOpen(true)}
+                onInspectCard={(card, tab = 'details') => setInspected({ card, tab })}
                 onInspectDeckCard={(card, tab, onSwap) =>
                   setInspected({ card, tab, onSwapPrinting: onSwap })
                 }

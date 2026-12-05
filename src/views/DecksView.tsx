@@ -56,6 +56,11 @@ const DeckCombosModal = lazy(() =>
 const DeckOptimizerModal = lazy(() =>
   import('../components/deck/DeckOptimizerModal').then((m) => ({ default: m.DeckOptimizerModal }))
 );
+const CollectionDeckBuilderModal = lazy(() =>
+  import('../components/deck/CollectionDeckBuilderModal').then((m) => ({
+    default: m.CollectionDeckBuilderModal,
+  }))
+);
 import {
   allowsMultipleCopies,
   buildCollectionIndex,
@@ -78,9 +83,16 @@ interface DecksViewProps {
   onSelectDeck: (deckId: string | null) => void;
   onCreateDeck: (name: string, kind: DeckKind) => Promise<CommanderDeck>;
   onCreateWhatIfDeck: (sourceDeck: CommanderDeck) => Promise<CommanderDeck>;
+  onSaveBuiltWhatIfDeck: (payload: {
+    name: string;
+    description: string;
+    coverArt: string;
+    cards: DeckCardEntry[];
+  }) => Promise<CommanderDeck>;
   onUpdateDeck: (deckId: string, patch: Partial<CommanderDeck>) => Promise<void>;
   onDeleteDeck: (deckId: string) => Promise<void>;
   onOpenArchidektImport: () => void;
+  onInspectCard: (card: CardData, tab?: 'details' | 'printings') => void;
   onInspectDeckCard: (card: CardData, tab: 'details' | 'printings', onSwap: (newCard: CardData) => void) => void;
   onSendMissingToWantList: (deck: CommanderDeck, missing: { entry: DeckCardEntry; needed: number }[]) => Promise<number>;
   onAddDeckToCollection: (deck: CommanderDeck) => Promise<number>;
@@ -394,15 +406,18 @@ export const DecksView: React.FC<DecksViewProps> = ({
   onSelectDeck,
   onCreateDeck,
   onCreateWhatIfDeck,
+  onSaveBuiltWhatIfDeck,
   onUpdateDeck,
   onDeleteDeck,
   onOpenArchidektImport,
+  onInspectCard,
   onInspectDeckCard,
   onSendMissingToWantList,
   onAddDeckToCollection,
   onOpenDeckValidator,
 }) => {
   const [galleryTab, setGalleryTab] = useState<DeckKind>('collection');
+  const [synergyBuilderOpen, setSynergyBuilderOpen] = useState(false);
 
   // Inside Deck Builder state
   const [ownershipFilter, setOwnershipFilter] = useState<'all' | 'owned' | 'missing'>('all');
@@ -1069,21 +1084,39 @@ export const DecksView: React.FC<DecksViewProps> = ({
   // ========================
   if (!activeDeck || !deckStats) {
     return (
-      <DeckGallery
-        decks={decks}
-        collection={collection}
-        cardMeta={cardMeta}
-        galleryTab={galleryTab}
-        onChangeGalleryTab={setGalleryTab}
-        onSelectDeck={onSelectDeck}
-        onCreateDeck={handleCreateDeckFromGallery}
-        onCreateWhatIfDeck={async (sourceDeck) => {
-          await onCreateWhatIfDeck(sourceDeck);
-          setGalleryTab('sandbox');
-        }}
-        onDeleteDeck={onDeleteDeck}
-        onOpenArchidektImport={onOpenArchidektImport}
-      />
+      <>
+        <DeckGallery
+          decks={decks}
+          collection={collection}
+          cardMeta={cardMeta}
+          galleryTab={galleryTab}
+          onChangeGalleryTab={setGalleryTab}
+          onSelectDeck={onSelectDeck}
+          onCreateDeck={handleCreateDeckFromGallery}
+          onCreateWhatIfDeck={async (sourceDeck) => {
+            await onCreateWhatIfDeck(sourceDeck);
+            setGalleryTab('sandbox');
+          }}
+          onDeleteDeck={onDeleteDeck}
+          onOpenArchidektImport={onOpenArchidektImport}
+          onOpenSynergyBuilder={() => setSynergyBuilderOpen(true)}
+        />
+        {synergyBuilderOpen && (
+          <Suspense fallback={null}>
+            <CollectionDeckBuilderModal
+              open={synergyBuilderOpen}
+              collection={collection}
+              decks={decks}
+              onClose={() => setSynergyBuilderOpen(false)}
+              onInspectCard={(card) => onInspectCard(card, 'details')}
+              onSaveWhatIfDeck={async (payload) => {
+                await onSaveBuiltWhatIfDeck(payload);
+                setGalleryTab('sandbox');
+              }}
+            />
+          </Suspense>
+        )}
+      </>
     );
   }
 
