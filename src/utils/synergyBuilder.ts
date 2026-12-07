@@ -8,6 +8,7 @@ import type {
 import {
   allowsMultipleCopies,
   canBeCommander,
+  computeDeckStats,
   computeUsedInRealDecks,
   estimateCardSalt,
   getDeckKind,
@@ -123,57 +124,57 @@ export const SYNERGY_THEMES: SynergyThemeDef[] = [
     id: 'counters',
     label: '+1/+1 Counters',
     commanderRe: /\+1\/\+1 counter|proliferate|modular|adapt|evolve|bolster|graft|scavenge|backup|modified/i,
-    cardRe: /\+1\/\+1 counter|proliferate|modular|adapt|evolve|bolster|graft|scavenge|backup|modified|counter on/i,
-    payoffRe: /put (?:a|two|three|x|\d+) \+1\/\+1 counters?|double the number of|proliferate|whenever .* \+1\/\+1 counter/i,
+    cardRe: /\+1\/\+1 counter|proliferate|modular|adapt|evolve|bolster|graft|scavenge|backup|modified/i,
+    payoffRe: /put (?:a|two|three|x|\d+) \+1\/\+1 counters?|double the number of [^.\n]* counters?|proliferate|whenever [^.\n]* \+1\/\+1 counter|creatures you control with \+1\/\+1 counters?/i,
   },
   {
     id: 'tokens',
     label: 'Tokens & Go-Wide',
-    commanderRe: /create (?:a|an|two|three|four|x|\d+|that many).*token|populate|convoke|myriad|offspring|mobilize|creature tokens? you control/i,
-    cardRe: /create (?:a|an|two|three|four|x|\d+|that many).*token|populate|convoke|myriad|offspring|mobilize|token|creatures you control get \+/i,
-    payoffRe: /twice that many.*tokens|creatures you control get \+[1-9]\/\+[0-9]|for each creature you control|whenever one or more .* tokens? enter/i,
+    commanderRe: /\bcreate (?:a|an|two|three|four|x|\d+|that many)[^.\n]*creature token|populate|convoke|myriad|offspring|mobilize|creature tokens? you control/i,
+    cardRe: /\bcreate (?:a|an|two|three|four|x|\d+|that many)[^.\n]*creature token|populate|convoke|myriad|offspring|mobilize|creature tokens? you control|creatures you control get \+[1-9]\/|for each creature you control/i,
+    payoffRe: /twice that many[^.\n]*tokens?|creatures you control get \+[1-9]\/\+[0-9]|for each creature you control|whenever one or more [^.\n]*tokens? enter|creature tokens? you control/i,
   },
   {
     id: 'aristocrats',
     label: 'Sacrifice & Aristocrats',
-    commanderRe: /sacrifice (?:a|another|an|two|x)|whenever .* dies|when .* dies|death trigger|exploit|decayed/i,
-    cardRe: /sacrifice (?:a|another|an)|whenever .* dies|when .* dies|each opponent loses \d+ life|blood artist|exploit|afterlife/i,
+    commanderRe: /sacrifice (?:a|another|an|two|x) (?:creature|permanent)|whenever (?:a|another) creature (?:you control )?dies|death trigger|exploit|decayed/i,
+    cardRe: /sacrifice (?:a|another|an) (?:creature|permanent)|whenever (?:a|another) creature (?:you control )?dies|each opponent loses \d+ life and you gain|blood artist|exploit|afterlife/i,
     payoffRe: /whenever (?:another )?creature (?:you control )?dies|sacrifice (?:a|another) creature:|each opponent loses \d+ life and you gain/i,
   },
   {
     id: 'graveyard',
     label: 'Graveyard & Reanimator',
     commanderRe: /from (?:your|a) graveyard|mill|reanimate|flashback|unearth|delve|dredge|escape|surveil|descend|delirium|undergrowth|threshold/i,
-    cardRe: /graveyard|mill|flashback|unearth|delve|dredge|escape|surveil|descend|delirium|undergrowth|return target .* from your graveyard/i,
-    payoffRe: /return target .* card from your graveyard to the battlefield|you may cast .* from your graveyard|mill (?:two|three|four|five|\d+)/i,
+    cardRe: /from (?:your|a) graveyard|mill (?:a|two|three|four|five|x|\d+)|flashback|unearth|delve|dredge|escape|surveil|descend|delirium|undergrowth|creature cards? in your graveyard|put [^.\n]* into your graveyard from your library/i,
+    payoffRe: /return target [^.\n]* card from your graveyard to the battlefield|you may cast [^.\n]* from your graveyard|mill (?:two|three|four|five|\d+)|for each creature card in your graveyard/i,
   },
   {
     id: 'artifacts',
     label: 'Artifacts & Treasures',
-    commanderRe: /\bartifact\b|treasure|clue|food|blood token|powerstone|affinity|improvise|metalcraft|modular|fabricate|craft/i,
-    cardRe: /\bartifact\b|treasure|clue|food|powerstone|affinity|improvise|metalcraft|modular|fabricate/i,
-    payoffRe: /whenever an artifact enters|artifacts? you control|for each artifact you control|create (?:a|two|three|x) .*treasure/i,
+    commanderRe: /\bartifacts?\b (?:you control|enter|spell|card|creature)|treasure token|clue token|food token|blood token|powerstone|affinity|improvise|metalcraft|modular|fabricate|craft/i,
+    cardRe: /\bartifacts?\b (?:you control|enter|spell|card|creature|cost)|create (?:a|an|two|three|x|\d+)[^.\n]*(?:treasure|clue|food|blood|powerstone|thopter|servo|construct|myr)[^.\n]*token|affinity for artifacts|improvise|metalcraft|modular|fabricate|charge counter/i,
+    payoffRe: /whenever an artifact enters|artifacts? you control|for each artifact you control|whenever you cast an artifact spell|artifact spells you cast cost/i,
   },
   {
     id: 'enchantments',
     label: 'Enchantress & Auras',
-    commanderRe: /\benchantment\b|\baura\b|constellation|eerie|bestow|saga|enchanted/i,
-    cardRe: /\benchantment\b|\baura\b|constellation|eerie|bestow|saga|enchanted/i,
-    payoffRe: /whenever an enchantment enters|whenever you cast an enchantment|for each enchantment you control/i,
+    commanderRe: /\benchantments?\b (?:you control|enter|spell|card)|\bauras?\b|constellation|eerie|bestow|saga|enchanted creature/i,
+    cardRe: /\benchantments?\b (?:you control|enter|spell|card)|constellation|eerie|bestow|enchanted creature|whenever you cast an enchantment|aura card/i,
+    payoffRe: /whenever an enchantment enters|whenever you cast an enchantment|for each enchantment you control|constellation|eerie/i,
   },
   {
     id: 'spellslinger',
     label: 'Spellslinger & Prowess',
     commanderRe: /instant or sorcery|noncreature spell|magecraft|prowess|storm|copy target (?:instant|sorcery)|cascade|flashback/i,
-    cardRe: /instant or sorcery|noncreature spell|magecraft|prowess|storm|copy target|cascade|flashback|rebound|overload/i,
-    payoffRe: /whenever you cast an instant or sorcery|whenever you cast a noncreature spell|copy target instant or sorcery/i,
+    cardRe: /instant or sorcery|noncreature spell|magecraft|prowess|storm|copy target (?:instant|sorcery)|cascade|flashback|rebound|overload/i,
+    payoffRe: /whenever you cast an instant or sorcery|whenever you cast a noncreature spell|copy target instant or sorcery|instant and sorcery spells you cast cost/i,
   },
   {
     id: 'landfall',
     label: 'Lands & Landfall',
-    commanderRe: /landfall|whenever a land (?:you control )?enters|play an additional land|lands? you control|land card from your graveyard|search your library for .* land/i,
-    cardRe: /landfall|whenever a land (?:you control )?enters|play an additional land|search your library for (?:a|up to|any).*land|land card from your graveyard/i,
-    payoffRe: /landfall|whenever a land .* enters|play an additional land|put .* land cards? .* onto the battlefield/i,
+    commanderRe: /landfall|whenever a land (?:you control )?enters|play an additional land|lands? you control|land card from your graveyard|search your library for [^.\n]* land/i,
+    cardRe: /landfall|whenever a land (?:you control )?enters|play an additional land|land card from your graveyard|put [^.\n]* land cards? [^.\n]* onto the battlefield/i,
+    payoffRe: /landfall|whenever a land [^.\n]* enters|play an additional land|put [^.\n]* land cards? [^.\n]* onto the battlefield/i,
   },
   {
     id: 'lifegain',
@@ -185,67 +186,102 @@ export const SYNERGY_THEMES: SynergyThemeDef[] = [
   {
     id: 'voltron',
     label: 'Equipment & Voltron',
-    commanderRe: /\bequip\b|equipped creature|enchanted creature|commander damage|double strike|exalted|aura|modified/i,
-    cardRe: /\bequip\b|equipped creature|enchanted creature|double strike|hexproof|ward|unblockable|can't be blocked|exalted|aura/i,
-    payoffRe: /equipped creature|enchanted creature|attach .* equipment|search your library for an (?:equipment|aura)/i,
+    commanderRe: /\bequip\b|equipped creature|enchanted creature|commander damage|double strike|exalted|modified/i,
+    cardRe: /\bequip\b|equipped creature|enchanted creature|double strike|exalted|equipment you control|attach [^.\n]* equipment/i,
+    payoffRe: /equipped creature|enchanted creature|attach [^.\n]* equipment|search your library for an (?:equipment|aura)|equip abilities you activate cost/i,
   },
   {
     id: 'blink',
     label: 'Blink & ETB Value',
-    commanderRe: /exile target .* return (?:it|that card) to the battlefield|enters the battlefield|whenever .* enters|flicker|warp|evoke|conjure/i,
-    cardRe: /exile (?:target|up to) .* return .* to the battlefield|when .* enters|whenever .* enters|evoke|flicker|blink/i,
-    payoffRe: /exile .* return .* to the battlefield|triggers an additional time|when ~ enters|when .* enters, draw|when .* enters, create/i,
+    commanderRe: /exile target [^.\n]* return (?:it|that card) to the battlefield|flicker|warp|evoke|triggers an additional time/i,
+    cardRe: /exile (?:target|up to|another) [^.\n]* return [^.\n]* to the battlefield|evoke|flicker|triggers an additional time|whenever another creature you control enters/i,
+    payoffRe: /exile [^.\n]* return [^.\n]* to the battlefield|triggers an additional time|whenever another creature you control enters/i,
   },
   {
     id: 'stompy',
     label: 'Big Mana & Stompy',
-    commanderRe: /power \d+ or greater|mana value \d+ or greater|ferocious|trample|haste|fight|mana pool|add \{[wubrgc]\}\{[wubrgc]\}/i,
-    cardRe: /power [4-9] or greater|mana value [4-9] or greater|trample|haste|fight|double|add \{[wubrgc]\}\{[wubrgc]\}|creatures you control have trample/i,
+    commanderRe: /power \d+ or greater|mana value \d+ or greater|ferocious|creatures you control have trample|fight target/i,
+    cardRe: /power [4-9] or greater|mana value [4-9] or greater|ferocious|creatures you control have trample|double [^.\n]* power/i,
     payoffRe: /whenever a creature (?:you control )?with power 4 or greater|creatures you control have trample and haste|power equal to/i,
   },
   {
     id: 'discard',
     label: 'Discard, Wheels & Madness',
-    commanderRe: /whenever (?:you|a player|an opponent) discards?|madness|cycling|connive|wheel|discard your hand/i,
-    cardRe: /discard|madness|cycling|connive|draw .* then discard|each player discards/i,
+    commanderRe: /whenever (?:you|a player|an opponent) discards?|madness|cycling|connive|discard your hand/i,
+    cardRe: /whenever (?:you|a player|an opponent) discards?|madness|cycling|connive|each player discards|discard your hand/i,
     payoffRe: /whenever (?:you|a player|an opponent) discards?|each player discards their hand and draws/i,
   },
   {
     id: 'combat',
     label: 'Combat & Aggro',
-    commanderRe: /whenever (?:one or more )?creatures? (?:you control )?attacks?|additional combat phase|attacking creature|goad|raid|battle cry|menace|first strike|double strike|exert|myriad/i,
-    cardRe: /whenever .* attacks|additional combat phase|attacking creature|goad|raid|battle cry|menace|double strike|haste|can't block/i,
+    commanderRe: /whenever (?:one or more )?creatures? (?:you control )?attacks?|additional combat phase|attacking creature|goad|raid|battle cry|exert|myriad/i,
+    cardRe: /whenever (?:one or more )?creatures? (?:you control )?attacks?|additional combat phase|attacking creatures? you control|goad|raid|battle cry|myriad/i,
     payoffRe: /additional combat phase|whenever one or more creatures you control deal combat damage|attacking creatures you control get \+/i,
   },
   {
     id: 'exile',
     label: 'Cast From Exile / Impulse',
-    commanderRe: /cast .* from exile|from anywhere other than your hand|cascade|discover|foretell|plot|suspend|adventure|impulse/i,
-    cardRe: /exile the top .* you may (?:play|cast)|from exile|cascade|discover|foretell|plot|suspend|adventure|from anywhere other than your hand/i,
+    commanderRe: /cast [^.\n]* from exile|from anywhere other than your hand|cascade|discover|foretell|plot|suspend|adventure/i,
+    cardRe: /exile the top [^.\n]* you may (?:play|cast)|from exile|cascade|discover|foretell|plot|suspend|from anywhere other than your hand/i,
     payoffRe: /whenever you cast a spell from exile|from anywhere other than your hand|cascade|discover/i,
   },
   {
     id: 'control',
     label: 'Control, Flash & Tempo',
-    commanderRe: /counter target|during each opponent's turn|flash|opponents can't|tap target|stun counter|return target .* to its owner's hand/i,
-    cardRe: /counter target|flash|opponents can't|stun counter|tap target|return target .* to its owner's hand|draw .* on an opponent's turn/i,
-    payoffRe: /whenever you cast a spell during an opponent's turn|counter target|spells you cast have flash/i,
+    commanderRe: /counter target|during each opponent's turn|opponents can't|stun counter|return target [^.\n]* to its owner's hand/i,
+    cardRe: /during each opponent's turn|spells you cast have flash|opponents can't|stun counter|draw [^.\n]* on an opponent's turn|whenever you counter a spell/i,
+    payoffRe: /whenever you cast a spell during an opponent's turn|spells you cast have flash|whenever you counter a spell/i,
   },
   {
     id: 'legendary',
     label: 'Legends & Historic',
-    commanderRe: /\blegendary\b.*\b(?:spell|creature|permanent)\b|historic|ring tempts/i,
-    cardRe: /\blegendary\b|historic|saga|ring tempts/i,
-    payoffRe: /whenever you cast a (?:legendary|historic) spell|legendary creatures you control/i,
+    commanderRe: /\blegendary\b (?:spell|creature|permanent)|historic|ring tempts/i,
+    cardRe: /\blegendary\b (?:spell|creature|permanent)|historic|ring tempts/i,
+    payoffRe: /whenever you cast a (?:legendary|historic) spell|legendary creatures you control|other legendary creatures/i,
   },
   {
     id: 'energy-poison',
     label: 'Counters, Energy & Poison',
     commanderRe: /\{e\}|energy counter|poison counter|toxic|infect|proliferate|oil counter|experience counter|charge counter|rad counter/i,
     cardRe: /\{e\}|energy counter|poison counter|toxic|infect|proliferate|oil counter|charge counter|rad counter/i,
-    payoffRe: /proliferate|poison counter|\{e\}\{e\}|toxic \d/i,
+    payoffRe: /proliferate|poison counter|\{e\}\{e\}|toxic \d|charge counter/i,
   },
 ];
+
+// Fast mana & free/premier competitive interaction (distinguishes Bracket 4–5 from Bracket 2–3)
+const HIGH_POWER_CATALYSTS = new Set<string>([
+  'sol ring', 'mana vault', 'mana crypt', 'chrome mox', 'mox diamond', 'mox opal', 'mox amber',
+  'lotus petal', 'jeweled lotus', 'lion\'s eye diamond', 'grim monolith', 'ancient tomb', 'gaea\'s cradle',
+  'serra\'s sanctum', 'cabal coffers', 'nykthos, shrine to nyx',
+  'force of will', 'force of negation', 'fierce guardianship', 'deflecting swat', 'deadly rollick',
+  'flawless maneuver', 'pact of negation', 'mental misstep', 'mindbreak trap', 'flare of denial',
+  'rhystic study', 'mystic remora', 'smothering tithe', 'the one ring', 'esper sentinel',
+  'cyclonic rift', 'necropotence', 'ad nauseam', 'underworld breach', 'thassa\'s oracle',
+  'demonic consultation', 'tainted pact', 'demonic tutor', 'vampiric tutor', 'imperial seal',
+  'mystical tutor', 'enlightened tutor', 'worldly tutor', 'gamble', 'intuition', 'survival of the fittest',
+  'bolas\'s citadel', 'drannith magistrate', 'grand abolisher', 'silence', 'ragavan, nimble pilferer',
+  'orcish bowmasters', 'dockside extortionist', 'jeska\'s will', 'dark ritual', 'cabal ritual',
+  'culling the weak', 'carpet of flowers', 'birds of paradise', 'delighted halfling', 'bloom tender',
+]);
+
+function matchesThemeOnCard(theme: SynergyThemeDef, oracleLow: string): { matched: boolean; isPayoff: boolean } {
+  // Prevent removal/counter spells that give the opponent/target's controller a compensation token
+  // (e.g., Swan Song, Pongify, Rapid Hybridization, Beast Within, Generous Gift) from matching Tokens!
+  if (
+    theme.id === 'tokens' &&
+    /(?:its controller|that (?:creature's|permanent's) controller|target opponent|defending player) creates? /.test(oracleLow) &&
+    !/you create /.test(oracleLow)
+  ) {
+    return { matched: false, isPayoff: false };
+  }
+  if (theme.payoffRe && theme.payoffRe.test(oracleLow)) {
+    return { matched: true, isPayoff: true };
+  }
+  if (theme.cardRe.test(oracleLow)) {
+    return { matched: true, isPayoff: false };
+  }
+  return { matched: false, isPayoff: false };
+}
 
 // Common MTG creature tribes (lowercased) for automatic Kindred / Tribal detection
 const KNOWN_TRIBES = new Set<string>([
@@ -431,10 +467,18 @@ const KEYWORD_SYNERGY_HINTS = [
 ];
 
 export function analyzeCommanderProfile(card: CardData): CommanderProfile {
-  const text = `${card.name}\n${card.typeLine}\n${card.oracleText || ''}`;
   const oracle = (card.oracleText || '').toLowerCase();
 
-  const themes = SYNERGY_THEMES.filter((t) => t.commanderRe.test(text));
+  // Score themes strictly against the commander's oracle text (not type line) and keep top 2 primary themes
+  const matchedThemes = SYNERGY_THEMES.filter((t) => t.commanderRe.test(oracle))
+    .map((t) => ({
+      theme: t,
+      strength: (t.payoffRe && t.payoffRe.test(oracle) ? 2 : 1),
+    }))
+    .sort((a, b) => b.strength - a.strength)
+    .slice(0, 2)
+    .map((x) => x.theme);
+
   const ownTribes = extractSubtypes(card.typeLine || '');
   const explicitTribes: string[] = [];
 
@@ -450,7 +494,7 @@ export function analyzeCommanderProfile(card: CardData): CommanderProfile {
   return {
     card,
     colorIdentity: (card.colorIdentity || []).map((c) => c.toUpperCase()),
-    themes,
+    themes: matchedThemes,
     explicitTribes,
     ownTribes,
     keywords,
@@ -668,7 +712,6 @@ function scoreCardForCommander(
   const nameLow = card.name.toLowerCase();
   const typeLow = (card.typeLine || '').toLowerCase();
   const oracleLow = (card.oracleText || '').toLowerCase();
-  const fullText = `${card.name}\n${card.typeLine}\n${card.oracleText || ''}`;
 
   const cardMeta = opt?.cardMeta;
   const bracketTarget = opt?.bracketTarget ?? 'any';
@@ -679,32 +722,33 @@ function scoreCardForCommander(
   const isGC = isGameChangerCard(card, cardMeta);
   const isET = liveMeta?.extraTurns !== undefined ? Boolean(liveMeta.extraTurns) : isExtraTurnCard(oracleLow);
   const isMld = liveMeta?.massLandDenial !== undefined ? Boolean(liveMeta.massLandDenial) : isMassLandDenial(oracleLow);
+  const isTutor = liveMeta?.tutor !== undefined ? Boolean(liveMeta.tutor) : roles.has('tutor');
+  if (isTutor) roles.add('tutor');
+  else if (liveMeta?.tutor === false) roles.delete('tutor');
   const salt = estimateCardSalt(card, cardMeta);
 
   let score = 10; // baseline playable score
   let synergyScore = 0;
-  let powerPoints = 10;
+  let powerPoints = 8;
   const reasons: string[] = [];
   const matchedThemeIds: string[] = [];
 
   const synBoost = powerFocus === 'synergy' ? 1.35 : 1.0;
 
-  // 1. Direct Commander Theme / Archetype Synergy
+  // 1. Direct Commander Theme / Archetype Synergy (evaluated against oracle text, with diminishing returns for overlapping themes)
+  let primaryThemeHits = 0;
   for (const theme of activeThemes) {
     const isFocus = focusThemeId && theme.id === focusThemeId;
     const mult = (isFocus ? 1.45 : 1.0) * synBoost;
-    if (theme.payoffRe && theme.payoffRe.test(fullText)) {
-      const pts = Math.round(28 * mult);
+    const m = matchesThemeOnCard(theme, oracleLow);
+    if (m.matched) {
+      const overlapDecay = primaryThemeHits === 0 ? 1.0 : 0.4;
+      primaryThemeHits++;
+      const basePts = m.isPayoff ? 28 : 17;
+      const pts = Math.round(basePts * mult * overlapDecay);
       score += pts;
       synergyScore += pts;
-      powerPoints += 14;
-      matchedThemeIds.push(theme.id);
-      reasons.push(theme.label);
-    } else if (theme.cardRe.test(fullText)) {
-      const pts = Math.round(17 * mult);
-      score += pts;
-      synergyScore += pts;
-      powerPoints += 8;
+      powerPoints += m.isPayoff ? 3 : 1.5;
       matchedThemeIds.push(theme.id);
       reasons.push(theme.label);
     }
@@ -723,7 +767,7 @@ function scoreCardForCommander(
       const pts = Math.round((isTribalPayoff ? 34 : 24) * synBoost);
       score += pts;
       synergyScore += pts;
-      powerPoints += isTribalPayoff ? 15 : 9;
+      powerPoints += isTribalPayoff ? 5 : 2;
       reasons.push(`${hitTribe[0].toUpperCase()}${hitTribe.slice(1)} Tribal`);
     }
   } else if (profile.ownTribes.length > 0) {
@@ -735,7 +779,7 @@ function scoreCardForCommander(
       const pts = Math.round(20 * synBoost);
       score += pts;
       synergyScore += pts;
-      powerPoints += 9;
+      powerPoints += 3;
       reasons.push(`${lordTribe[0].toUpperCase()}${lordTribe.slice(1)} Synergy`);
     }
   }
@@ -748,7 +792,6 @@ function scoreCardForCommander(
       if (kwHits <= 2) {
         score += 7;
         synergyScore += 7;
-        powerPoints += 3;
       }
     }
   }
@@ -760,25 +803,33 @@ function scoreCardForCommander(
   for (const secId of poolSecondaryThemeIds) {
     if (matchedThemeIds.includes(secId)) continue;
     const secTheme = SYNERGY_THEMES.find((t) => t.id === secId);
-    if (secTheme && secTheme.cardRe.test(fullText)) {
-      const pts = secTheme.payoffRe && secTheme.payoffRe.test(fullText) ? 14 : 8;
-      score += pts;
-      synergyScore += pts;
-      powerPoints += 5;
-      matchedThemeIds.push(secTheme.id);
-      if (reasons.length < 2) reasons.push(secTheme.label);
+    if (secTheme) {
+      const m = matchesThemeOnCard(secTheme, oracleLow);
+      if (m.matched) {
+        const pts = m.isPayoff ? 14 : 8;
+        score += pts;
+        synergyScore += pts;
+        powerPoints += 2;
+        matchedThemeIds.push(secTheme.id);
+        if (reasons.length < 2) reasons.push(secTheme.label);
+      }
     }
   }
 
   // 5. Proven Commander Staples, Game Changers & Multi-Role Efficiency
   const isPowerMode = powerFocus === 'strongest' || bracketTarget === 4 || bracketTarget === 5;
-  if (COMMANDER_STAPLES.has(nameLow)) {
-    score += isPowerMode ? 24 : 16;
-    powerPoints += 22;
+  const frontNameLow = normalizeCardNameKey(card.name);
+  if (HIGH_POWER_CATALYSTS.has(nameLow) || HIGH_POWER_CATALYSTS.has(frontNameLow)) {
+    score += isPowerMode ? 24 : 14;
+    powerPoints += 18;
+  }
+  if (COMMANDER_STAPLES.has(nameLow) || COMMANDER_STAPLES.has(frontNameLow)) {
+    score += isPowerMode ? 20 : 14;
+    powerPoints += 12;
     if (reasons.length < 2) reasons.push('Commander Staple');
   }
   if (isGC) {
-    powerPoints += 26;
+    powerPoints += 22;
     if (bracketTarget === 4 || bracketTarget === 5 || (bracketTarget === 'any' && powerFocus === 'strongest')) {
       score += 24;
       if (reasons.length < 3) reasons.push('Game Changer');
@@ -976,69 +1027,66 @@ interface BracketLimits {
   maxExtraTurns: number;
   maxMld: number;
   maxTutors: number;
+  maxWipes: number;
+  maxCounterspells: number;
+  maxSalt: number;
 }
 
 function getBracketLimits(bracketTarget: BracketTarget = 'any'): BracketLimits {
   switch (bracketTarget) {
     case 1:
-      return { maxGameChangers: 0, maxExtraTurns: 0, maxMld: 0, maxTutors: 0 };
+      // Matches computeDeckStats Bracket 1 (Exhibition): 0 GC, 0 ET, 0 MLD, 0 tutors, <=1 wipe, <=1 counter, <15 salt
+      return {
+        maxGameChangers: 0,
+        maxExtraTurns: 0,
+        maxMld: 0,
+        maxTutors: 0,
+        maxWipes: 1,
+        maxCounterspells: 1,
+        maxSalt: 14.9,
+      };
     case 2:
-      return { maxGameChangers: 0, maxExtraTurns: 0, maxMld: 0, maxTutors: 2 };
+      return {
+        maxGameChangers: 0,
+        maxExtraTurns: 0,
+        maxMld: 0,
+        maxTutors: 2,
+        maxWipes: 999,
+        maxCounterspells: 999,
+        maxSalt: 999,
+      };
     case 3:
-      return { maxGameChangers: 3, maxExtraTurns: 1, maxMld: 0, maxTutors: 999 };
+      return {
+        maxGameChangers: 3,
+        maxExtraTurns: 2,
+        maxMld: 0,
+        maxTutors: 999,
+        maxWipes: 999,
+        maxCounterspells: 999,
+        maxSalt: 999,
+      };
     case 4:
     case 5:
     case 'any':
     default:
-      return { maxGameChangers: 999, maxExtraTurns: 999, maxMld: 999, maxTutors: 999 };
+      return {
+        maxGameChangers: 999,
+        maxExtraTurns: 999,
+        maxMld: 999,
+        maxTutors: 999,
+        maxWipes: 999,
+        maxCounterspells: 999,
+        maxSalt: 999,
+      };
   }
 }
 
 export function classifySaltRating(saltScore: number): 'Mild' | 'Spicy' | 'Salty' | 'Extra Salty' {
-  if (saltScore >= 60) return 'Extra Salty';
-  if (saltScore >= 35) return 'Salty';
-  if (saltScore >= 15) return 'Spicy';
+  // Exact same thresholds as computeDeckStats in src/utils/mtg.ts
+  if (saltScore >= 45) return 'Extra Salty';
+  if (saltScore >= 30) return 'Salty';
+  if (saltScore >= 18) return 'Spicy';
   return 'Mild';
-}
-
-function estimateBuiltDeckBracket(params: {
-  gameChangersCount: number;
-  extraTurnsCount: number;
-  mldCount: number;
-  tutorsCount: number;
-  avgCmc: number;
-  powerScore: number;
-}): { bracket: 1 | 2 | 3 | 4 | 5; name: 'Exhibition' | 'Core' | 'Upgraded' | 'Optimized' | 'cEDH' } {
-  const { gameChangersCount, extraTurnsCount, mldCount, tutorsCount, avgCmc, powerScore } = params;
-
-  if (
-    gameChangersCount >= 5 &&
-    tutorsCount >= 4 &&
-    avgCmc <= 2.65 &&
-    powerScore >= 84
-  ) {
-    return { bracket: 5, name: 'cEDH' };
-  }
-  if (
-    gameChangersCount >= 4 ||
-    mldCount > 0 ||
-    extraTurnsCount >= 2 ||
-    (gameChangersCount >= 3 && tutorsCount >= 4 && avgCmc <= 2.95)
-  ) {
-    return { bracket: 4, name: 'Optimized' };
-  }
-  if (
-    gameChangersCount >= 1 ||
-    extraTurnsCount >= 1 ||
-    tutorsCount >= 3 ||
-    powerScore >= 72
-  ) {
-    return { bracket: 3, name: 'Upgraded' };
-  }
-  if (tutorsCount >= 1 || powerScore >= 52) {
-    return { bracket: 2, name: 'Core' };
-  }
-  return { bracket: 1, name: 'Exhibition' };
 }
 
 /**
@@ -1123,75 +1171,88 @@ export function rankOwnedCommanders(
     for (const item of legalNonLands) {
       const sc = scoreCardForCommander(item, profile, activeThemes, emptySec, null, opt);
       scoredAll.push(sc);
-      if (sc.synergyScore >= 14) {
+      if (sc.synergyScore >= 16) {
         synergyHits++;
-        totalSynergyPts += Math.min(35, sc.synergyScore);
+        totalSynergyPts += Math.min(36, sc.synergyScore);
       }
       for (const r of sc.roles) seenRoles.add(r);
     }
     const roleCoverage = seenRoles.size;
 
-    // Inspect top 63 scored non-lands for power & salt ceiling estimation
+    // Inspect top 63 scored non-lands for realistic power, synergy & salt estimation
     scoredAll.sort((a, b) => b.score - a.score);
     const top63 = scoredAll.slice(0, 63);
-    const avgTopPower =
-      top63.length > 0
-        ? top63.reduce((s, c) => s + c.powerPoints, 0) / Math.max(1, top63.length)
-        : 0;
     const topSaltSum =
       estimateCardSalt(cmd, cardMeta) + top63.reduce((s, c) => s + c.salt, 0);
     const topGcCount =
       (isGameChangerCard(cmd, cardMeta) ? 1 : 0) +
       top63.filter((c) => c.isGameChanger).length;
     const topTutorCount = top63.filter((c) => c.roles.has('tutor')).length;
+    const topCatalystCount = top63.filter((c) => {
+      const nl = c.card.name.toLowerCase();
+      return HIGH_POWER_CATALYSTS.has(nl) || HIGH_POWER_CATALYSTS.has(normalizeCardNameKey(c.card.name));
+    }).length;
+    const topStapleCount = top63.filter((c) => {
+      const nl = c.card.name.toLowerCase();
+      return COMMANDER_STAPLES.has(nl) || COMMANDER_STAPLES.has(normalizeCardNameKey(c.card.name));
+    }).length;
+    const topAvgCmc =
+      top63.length > 0
+        ? top63.reduce((s, c) => s + (c.card.cmc || 0), 0) / top63.length
+        : 4.0;
+    const topSynPieces = top63.filter((c) => c.synergyScore >= 16).length;
 
     // Pool depth: can we fill 63 non-land slots?
     const depthRatio = Math.min(1, legalNonLands.length / 63);
-    const synergyDensity = Math.min(1, synergyHits / 32);
-    const avgSynergyQuality = synergyHits > 0 ? Math.min(1, totalSynergyPts / (synergyHits * 26)) : 0;
+    const synergyDensity = Math.min(1, topSynPieces / 40);
+    const avgSynergyQuality = synergyHits > 0 ? Math.min(1, totalSynergyPts / (synergyHits * 32)) : 0;
     const roleRatio = Math.min(1, roleCoverage / 5);
 
-    const cmdBasePower =
-      (isGameChangerCard(cmd, cardMeta) ? 10 : 0) +
-      (COMMANDER_STAPLES.has(cmdNameLow) ? 6 : 0) +
-      ((cmd.cmc || 0) <= 3 ? 6 : (cmd.cmc || 0) <= 4 ? 3 : 0) +
-      Math.min(10, id.length * 2.5);
+    const speedPts =
+      topAvgCmc <= 2.2
+        ? 18
+        : topAvgCmc <= 2.6
+          ? 14
+          : topAvgCmc <= 3.0
+            ? 10.5
+            : topAvgCmc <= 3.4
+              ? 7.5
+              : 4.5;
+    const highPowerPts =
+      Math.min(16, topGcCount * 3.2) +
+      Math.min(10, topTutorCount * 2.2) +
+      Math.min(8, topCatalystCount * 1.3 + topStapleCount * 0.5);
+    const cmdBonus =
+      (isGameChangerCard(cmd, cardMeta) ? 4 : 0) +
+      ((cmd.cmc || 0) <= 3 ? 3 : (cmd.cmc || 0) <= 4 ? 1.5 : 0);
 
     const powerEstimate = Math.max(
-      10,
+      12,
       Math.min(
-        99,
+        96,
         Math.round(
-          depthRatio * 26 +
-            Math.min(1, avgTopPower / 44) * 42 +
-            Math.min(1, (topGcCount * 3 + topTutorCount * 2) / 14) * 14 +
-            synergyDensity * 10 +
-            Math.min(8, cmdBasePower * 0.4)
+          (highPowerPts + speedPts + roleRatio * 18 + synergyDensity * 16 + 10 + cmdBonus) *
+            depthRatio
         )
       )
     );
 
+    const synEst = Math.round(
+      (synergyDensity * 58 + avgSynergyQuality * 22 + roleRatio * 20) * depthRatio
+    );
+
     let rawScore: number;
     if (powerFocus === 'strongest' || bracketTarget === 4 || bracketTarget === 5) {
-      rawScore =
-        depthRatio * 34 +
-        (powerEstimate / 100) * 34 +
-        synergyDensity * 18 +
-        avgSynergyQuality * 8 +
-        roleRatio * 6;
+      rawScore = powerEstimate * 0.62 + synEst * 0.38;
     } else {
-      rawScore =
-        depthRatio * 40 +
-        synergyDensity * 36 +
-        avgSynergyQuality * 14 +
-        roleRatio * 10;
+      rawScore = synEst * 0.68 + powerEstimate * 0.32;
     }
 
     // Salt preference nudge on commander rankings
     if (saltPref === 'high') {
-      rawScore += Math.min(14, topSaltSum * 0.22);
+      rawScore += Math.min(14, topSaltSum * 0.25);
     } else if (saltPref === 'low') {
-      rawScore -= Math.min(16, Math.max(0, topSaltSum - 10) * 0.35);
+      rawScore -= Math.min(18, Math.max(0, topSaltSum - 10) * 0.45);
     }
 
     const detectedThemes = [
@@ -1206,10 +1267,10 @@ export function rankOwnedCommanders(
       explicitTribes: profile.explicitTribes,
       eligibleNonLandCount: legalNonLands.length,
       eligibleLandCount: legalNonBasicLands + ownedBasicCount,
-      synergyCardCount: synergyHits,
+      synergyCardCount: topSynPieces,
       recommendationScore: Math.max(1, Math.min(99, Math.round(rawScore))),
       powerEstimate,
-      saltEstimate: Math.round(topSaltSum * 10) / 10,
+      saltEstimate: Math.round(topSaltSum * 100) / 100,
       canFill100: legalNonLands.length >= 60,
     });
   }
@@ -1255,7 +1316,9 @@ export interface BuiltWhatIfDeckResult {
   saltScore: number;
   saltRating: 'Mild' | 'Spicy' | 'Salty' | 'Extra Salty';
   estimatedBracket: 1 | 2 | 3 | 4 | 5;
-  estimatedBracketName: 'Exhibition' | 'Core' | 'Upgraded' | 'Optimized' | 'cEDH';
+  estimatedBracketName: string;
+  bracketReasons: string[];
+  bracketExplanation: string;
   gameChangersCount: number;
   tutorsCount: number;
   extraTurnsCount: number;
@@ -1347,18 +1410,17 @@ export function buildSynergisticWhatIfDeck(
   // Pass 1: Detect the densest secondary synergy clusters in the user's ACTUAL owned pool!
   const themeDensity = new Map<string, number>();
   for (const item of legalNonLandItems) {
-    const txt = `${item.card.name}\n${item.card.typeLine}\n${item.card.oracleText || ''}`;
+    const oracleLow = (item.card.oracleText || '').toLowerCase();
     for (const theme of SYNERGY_THEMES) {
       if (activeThemeMap.has(theme.id)) continue;
-      if (theme.payoffRe && theme.payoffRe.test(txt)) {
-        themeDensity.set(theme.id, (themeDensity.get(theme.id) || 0) + 2);
-      } else if (theme.cardRe.test(txt)) {
-        themeDensity.set(theme.id, (themeDensity.get(theme.id) || 0) + 1);
+      const m = matchesThemeOnCard(theme, oracleLow);
+      if (m.matched) {
+        themeDensity.set(theme.id, (themeDensity.get(theme.id) || 0) + (m.isPayoff ? 2 : 1));
       }
     }
   }
   const topSecondaryIds = [...themeDensity.entries()]
-    .filter(([, count]) => count >= 8)
+    .filter(([, count]) => count >= 10)
     .sort((a, b) => b[1] - a[1])
     .slice(0, activeThemes.length === 0 ? 2 : 1)
     .map(([id]) => id);
@@ -1377,19 +1439,39 @@ export function buildSynergisticWhatIfDeck(
     )
     .sort((a, b) => b.score - a.score);
 
-  // Track hard Bracket limits (initialized with Commander's own flags)
+  // Track hard Bracket limits (aligned with computeDeckStats in src/utils/mtg.ts)
   const cmdOracleLow = (commander.oracleText || '').toLowerCase();
   const cmdRoles = classifyBuilderCardRoles(commander);
+  const cmdLiveMeta = cardMeta?.[commander.id];
+  const isCounterSpellText = (t: string) => /counter target (?:spell|creature|noncreature|instant|sorcery|artifact|enchantment|activated|triggered)/.test(t);
+
   let gcCount = isGameChangerCard(commander, cardMeta) ? 1 : 0;
-  let etCount = isExtraTurnCard(cmdOracleLow) ? 1 : 0;
-  let mldCount = isMassLandDenial(cmdOracleLow) ? 1 : 0;
-  let tutorCount = cmdRoles.has('tutor') ? 1 : 0;
+  let etCount = (cmdLiveMeta?.extraTurns !== undefined ? Boolean(cmdLiveMeta.extraTurns) : isExtraTurnCard(cmdOracleLow)) ? 1 : 0;
+  let mldCount = (cmdLiveMeta?.massLandDenial !== undefined ? Boolean(cmdLiveMeta.massLandDenial) : isMassLandDenial(cmdOracleLow)) ? 1 : 0;
+  let tutorCount = (cmdLiveMeta?.tutor !== undefined ? Boolean(cmdLiveMeta.tutor) : cmdRoles.has('tutor')) ? 1 : 0;
+  let wipeCount = cmdRoles.has('wipe') ? 1 : 0;
+  let counterCount = isCounterSpellText(cmdOracleLow) ? 1 : 0;
+  let runningSalt = estimateCardSalt(commander, cardMeta);
 
   const canPickUnderBracket = (cand: ScoredCandidate): boolean => {
-    if (cand.isGameChanger && gcCount + 1 > limits.maxGameChangers) return false;
-    if (cand.isExtraTurn && etCount + 1 > limits.maxExtraTurns) return false;
-    if (cand.isMld && mldCount + 1 > limits.maxMld) return false;
-    if (cand.roles.has('tutor') && tutorCount + 1 > limits.maxTutors) return false;
+    const nextGc = gcCount + (cand.isGameChanger ? 1 : 0);
+    const nextEt = etCount + (cand.isExtraTurn ? 1 : 0);
+    const nextMld = mldCount + (cand.isMld ? 1 : 0);
+    const nextTutor = tutorCount + (cand.roles.has('tutor') ? 1 : 0);
+    const isCounter = isCounterSpellText((cand.card.oracleText || '').toLowerCase());
+    const nextWipe = wipeCount + (cand.roles.has('wipe') ? 1 : 0);
+    const nextCounter = counterCount + (isCounter ? 1 : 0);
+    const nextSalt = runningSalt + cand.salt;
+
+    if (nextGc > limits.maxGameChangers) return false;
+    if (nextEt > limits.maxExtraTurns) return false;
+    if (nextMld > limits.maxMld) return false;
+    if (nextTutor > limits.maxTutors) return false;
+    if (nextWipe > limits.maxWipes) return false;
+    if (nextCounter > limits.maxCounterspells) return false;
+    if (nextSalt > limits.maxSalt) return false;
+    // Per computeDeckStats: 3+ GCs combined with 4+ tutors triggers Bracket 4
+    if (bracketTarget === 3 && nextGc >= 3 && nextTutor >= 4) return false;
     return true;
   };
 
@@ -1398,6 +1480,9 @@ export function buildSynergisticWhatIfDeck(
     if (cand.isExtraTurn) etCount++;
     if (cand.isMld) mldCount++;
     if (cand.roles.has('tutor')) tutorCount++;
+    if (cand.roles.has('wipe')) wipeCount++;
+    if (isCounterSpellText((cand.card.oracleText || '').toLowerCase())) counterCount++;
+    runningSalt += cand.salt;
   };
 
   // Step A: Fill Commander Role Skeleton adapted to powerFocus & bracketTarget
@@ -1740,35 +1825,61 @@ export function buildSynergisticWhatIfDeck(
   const totalCards = finalCards.reduce((s, e) => s + e.quantity, 0);
   const nonLandCount = chosenNonLands.length;
 
-  // Compute summary metrics
-  let cmcSum = 0;
-  let estVal = commander.priceUsd ?? commander.priceUsdFoil ?? 0;
+  // Evaluate Salt, Bracket, Tutors, Game Changers, Extra Turns, MLD, Avg MV & Value
+  // through the EXACT same computeDeckStats engine used by the Decks tab for 100% parity!
+  const syntheticDeck: CommanderDeck = {
+    id: '__what_if_preview__',
+    name: commander.name,
+    description: '',
+    kind: 'sandbox',
+    cards: finalCards,
+    createdAt: '',
+    updatedAt: '',
+  };
+  const deckStats = computeDeckStats(syntheticDeck, {}, cardMeta);
+
+  // Compute Synergy & Power indicators from the assembled 100-card list
   let synergyPieces = 0;
+  let strongPayoffPieces = 0;
   let totalSynPts = 0;
-  let totalPowerPts = 0;
-  let saltScore = cmdSalt;
+  let stapleCount = 0;
+  let catalystCount = 0;
+
+  const cmdNameCheck = commander.name.toLowerCase();
+  if (HIGH_POWER_CATALYSTS.has(cmdNameCheck) || HIGH_POWER_CATALYSTS.has(normalizeCardNameKey(commander.name))) {
+    catalystCount++;
+  }
+  if (COMMANDER_STAPLES.has(cmdNameCheck) || COMMANDER_STAPLES.has(normalizeCardNameKey(commander.name))) {
+    stapleCount++;
+  }
 
   for (const { cand } of chosenNonLands) {
-    cmcSum += cand.card.cmc || 0;
-    estVal += cand.card.priceUsd ?? cand.card.priceUsdFoil ?? 0;
-    totalPowerPts += cand.powerPoints;
-    saltScore += cand.salt;
-    if (cand.synergyScore >= 14) {
+    const nl = cand.card.name.toLowerCase();
+    const fk = normalizeCardNameKey(cand.card.name);
+    if (HIGH_POWER_CATALYSTS.has(nl) || HIGH_POWER_CATALYSTS.has(fk)) catalystCount++;
+    if (COMMANDER_STAPLES.has(nl) || COMMANDER_STAPLES.has(fk)) stapleCount++;
+    if (cand.synergyScore >= 16) {
       synergyPieces++;
-      totalSynPts += Math.min(35, cand.synergyScore);
+      totalSynPts += Math.min(38, cand.synergyScore);
+      if (cand.synergyScore >= 26) strongPayoffPieces++;
     }
   }
-  for (const l of chosenLandDetails) {
-    estVal += (l.entry.card.priceUsd ?? l.entry.card.priceUsdFoil ?? 0) * l.entry.quantity;
-    if (l.salt) saltScore += l.salt;
-  }
   for (const lc of chosenNonBasicCands) {
-    totalPowerPts += lc.powerPoints * 0.6;
+    const nl = lc.card.name.toLowerCase();
+    const fk = normalizeCardNameKey(lc.card.name);
+    if (HIGH_POWER_CATALYSTS.has(nl) || HIGH_POWER_CATALYSTS.has(fk)) catalystCount++;
+    if (COMMANDER_STAPLES.has(nl) || COMMANDER_STAPLES.has(fk)) stapleCount++;
   }
 
-  saltScore = Math.round(saltScore * 10) / 10;
-  const saltRating = classifySaltRating(saltScore);
-  const avgCmc = nonLandCount > 0 ? cmcSum / nonLandCount : 0;
+  const avgCmc = deckStats.avgCmc;
+  const estVal = deckStats.estimatedValue;
+  const saltScore = deckStats.saltScore;
+  const saltRating = deckStats.saltRating;
+  const exactGcCount = deckStats.bracket.gameChangers.length;
+  const exactTutorsCount = deckStats.bracket.tutorsCount;
+  const exactEtCount = deckStats.bracket.extraTurnsCount;
+  const exactMldCount = deckStats.bracket.mldCount;
+
   const roleCounts = {
     lands: landSlotsUsed,
     ramp: countChosenWithRole('ramp'),
@@ -1779,53 +1890,99 @@ export function buildSynergisticWhatIfDeck(
     synergyPieces,
   };
 
-  // Overall Deck Synergy Score (0..100)
-  const synergyFraction = nonLandCount > 0 ? Math.min(1, synergyPieces / Math.min(36, nonLandCount)) : 0;
-  const avgSynQuality = synergyPieces > 0 ? Math.min(1, totalSynPts / (synergyPieces * 24)) : 0;
+  const completenessMult = Math.min(1, totalCards / 100);
+
+  // Calibrated Deck Synergy Score (0..100) with smooth non-saturating headroom:
+  // - 30-50: loose goodstuff / partial support
+  // - 52-72: solid themed Commander deck
+  // - 74-88: highly cohesive dedicated theme/tribal engine
+  // - 89-96: near-total 50+ payoff synergy lock
+  const synergyRatio = nonLandCount > 0 ? Math.min(1, synergyPieces / 56) : 0;
+  const payoffRatio = nonLandCount > 0 ? Math.min(1, strongPayoffPieces / 34) : 0;
+  const avgSynQuality = synergyPieces > 0 ? Math.min(1, totalSynPts / (synergyPieces * 36)) : 0;
   const roleBalance =
-    (Math.min(1, roleCounts.ramp / 8) +
-      Math.min(1, roleCounts.draw / 8) +
-      Math.min(1, roleCounts.removal / 6) +
-      Math.min(1, roleCounts.lands / 34)) /
+    (Math.min(1, roleCounts.ramp / 10) +
+      Math.min(1, roleCounts.draw / 10) +
+      Math.min(1, (roleCounts.removal + roleCounts.protection) / 11) +
+      Math.min(1, roleCounts.lands / 35)) /
     4;
-  const curveScore = avgCmc <= 3.1 ? 1 : avgCmc <= 3.55 ? 0.85 : avgCmc <= 4.0 ? 0.7 : 0.55;
+  const curveFit = avgCmc <= 2.9 ? 1 : avgCmc <= 3.35 ? 0.85 : avgCmc <= 3.85 ? 0.65 : 0.45;
   const overallSynergy = Math.max(
-    15,
+    10,
     Math.min(
-      99,
-      Math.round(synergyFraction * 45 + avgSynQuality * 20 + roleBalance * 25 + curveScore * 10)
+      96,
+      Math.round(
+        (synergyRatio * 46 +
+          payoffRatio * 24 +
+          avgSynQuality * 14 +
+          roleBalance * 10 +
+          curveFit * 6) *
+          completenessMult
+      )
     )
   );
 
-  // Overall Deck Power Score (0..100)
-  const avgCardPower = nonLandCount > 0 ? totalPowerPts / Math.max(1, nonLandCount) : 0;
-  const cardQualityRatio = Math.min(1, avgCardPower / 46);
-  const manaQualityRatio =
-    landSlotsUsed > 0
-      ? Math.min(1, (chosenNonBasicCands.length - tappedLandsUsed * 0.45) / 14)
-      : 0;
-  const stapleImpactRatio = Math.min(1, (gcCount * 3.5 + tutorCount * 2.5 + etCount * 2) / 16);
-  const speedRatio = avgCmc <= 2.7 ? 1 : avgCmc <= 3.2 ? 0.86 : avgCmc <= 3.65 ? 0.72 : 0.52;
-  const completenessMult = Math.min(1, totalCards / 100);
+  // Calibrated Deck Power Score (0..100) anchored to real Commander Brackets 1–5:
+  // - B1 Exhibition: ~30–48 | B2 Core/Precon: ~45–58 | B3 Upgraded: ~58–71
+  // - B4 Optimized: ~72–85  | B5 cEDH: ~86–98
+  const gcPts = Math.min(18, exactGcCount * 3.5);
+  const tutorPts = Math.min(12, exactTutorsCount * 2.5);
+  const catalystPts = Math.min(10, catalystCount * 1.4 + stapleCount * 0.45);
+  const highPowerPts = gcPts + tutorPts + catalystPts; // 0..40
+
+  const interactionPts = Math.min(
+    10,
+    (roleCounts.removal +
+      roleCounts.wipes * 1.5 +
+      deckStats.roles.counterspells * 1.3 +
+      roleCounts.protection * 0.8) *
+      0.55
+  ); // 0..10
+
+  const speedPts =
+    avgCmc <= 2.15
+      ? 16
+      : avgCmc <= 2.45
+        ? 13
+        : avgCmc <= 2.75
+          ? 10.5
+          : avgCmc <= 3.05
+            ? 8.5
+            : avgCmc <= 3.4
+              ? 6
+              : avgCmc <= 3.8
+                ? 4
+                : 2; // 2..16
+
+  const untappedNonBasics = Math.max(0, chosenNonBasicCands.length - tappedLandsUsed);
+  const manaQualityPts =
+    colorId.length <= 1
+      ? Math.max(3, Math.min(12, 8.5 + Math.min(3.5, untappedNonBasics * 0.7) - tappedLandsUsed * 0.8))
+      : Math.max(
+          2,
+          Math.min(
+            12,
+            4 + Math.min(8, untappedNonBasics * 0.65) - tappedLandsUsed * 0.75
+          )
+        ); // 2..12
+
+  const coreSkeletonBalance =
+    (Math.min(1, roleCounts.ramp / 10) +
+      Math.min(1, roleCounts.draw / 10) +
+      Math.min(1, roleCounts.lands / 35)) /
+    3;
+  const fundamentalsPts = coreSkeletonBalance * 12; // 0..12
+  const synergyContribPts = (overallSynergy / 100) * 10; // 0..10
 
   const rawPower =
-    (cardQualityRatio * 42 +
-      roleBalance * 20 +
-      speedRatio * 14 +
-      (overallSynergy / 100) * 12 +
-      stapleImpactRatio * 8 +
-      Math.max(0, manaQualityRatio) * 4) *
+    (highPowerPts +
+      interactionPts +
+      speedPts +
+      manaQualityPts +
+      fundamentalsPts +
+      synergyContribPts) *
     completenessMult;
-  const powerScore = Math.max(10, Math.min(99, Math.round(rawPower)));
-
-  const bracketEst = estimateBuiltDeckBracket({
-    gameChangersCount: gcCount,
-    extraTurnsCount: etCount,
-    mldCount,
-    tutorsCount: tutorCount,
-    avgCmc,
-    powerScore,
-  });
+  const powerScore = Math.max(10, Math.min(98, Math.round(rawPower)));
 
   const detectedThemes = [
     ...profile.explicitTribes.map((tr) => `${tr[0].toUpperCase()}${tr.slice(1)} Tribal`),
@@ -1849,12 +2006,14 @@ export function buildSynergisticWhatIfDeck(
     powerScore,
     saltScore,
     saltRating,
-    estimatedBracket: bracketEst.bracket,
-    estimatedBracketName: bracketEst.name,
-    gameChangersCount: gcCount,
-    tutorsCount: tutorCount,
-    extraTurnsCount: etCount,
-    mldCount,
+    estimatedBracket: deckStats.bracket.level,
+    estimatedBracketName: deckStats.bracket.name,
+    bracketReasons: deckStats.bracket.reasons,
+    bracketExplanation: deckStats.bracket.summaryExplanation,
+    gameChangersCount: exactGcCount,
+    tutorsCount: exactTutorsCount,
+    extraTurnsCount: exactEtCount,
+    mldCount: exactMldCount,
     avgCmc,
     estimatedValue: estVal,
     roleCounts,
@@ -1871,7 +2030,7 @@ export interface StrongestContenderSummary {
   saltScore: number;
   saltRating: 'Mild' | 'Spicy' | 'Salty' | 'Extra Salty';
   estimatedBracket: 1 | 2 | 3 | 4 | 5;
-  estimatedBracketName: 'Exhibition' | 'Core' | 'Upgraded' | 'Optimized' | 'cEDH';
+  estimatedBracketName: string;
   avgCmc: number;
   estimatedValue: number;
   totalCards: number;

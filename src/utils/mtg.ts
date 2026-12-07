@@ -427,8 +427,8 @@ export function estimateCardSalt(
   cardMeta?: Record<string, ArchidektCardMeta>
 ): number {
   const live = cardMeta?.[card.id];
-  if (live && typeof live.salt === 'number' && Number.isFinite(live.salt)) {
-    return Math.max(0, Math.round(live.salt * 100) / 100);
+  if (live !== undefined) {
+    return Math.max(0, Math.round((Number(live.salt) || 0) * 100) / 100);
   }
   const frontName = (card.name || '').split(' // ')[0].trim().toLowerCase();
   const fullName = (card.name || '').trim().toLowerCase();

@@ -31,6 +31,7 @@ import type {
 } from '../../types';
 import { ColorIdentityPips, ManaCost } from '../common/ManaCost';
 import { formatUsd, getDeckKind } from '../../utils/mtg';
+import { api } from '../../api';
 import {
   buildOwnedCardPool,
   buildSynergisticWhatIfDeck,
@@ -165,6 +166,49 @@ export const CollectionDeckBuilderModal: React.FC<CollectionDeckBuilderModalProp
   const [strongestResult, setStrongestResult] = useState<StrongestDeckSearchResult | null>(null);
   const [searchingStrongest, setSearchingStrongest] = useState(false);
 
+  // Live EDHREC/Archidekt salt + bracket metadata fetched for loose collection cards not yet in decks
+  const [fetchedCollectionMeta, setFetchedCollectionMeta] = useState<Record<string, ArchidektCardMeta>>({});
+  const [syncingMeta, setSyncingMeta] = useState(false);
+
+  const effectiveCardMeta = useMemo(
+    () => ({ ...(cardMeta || {}), ...fetchedCollectionMeta }),
+    [cardMeta, fetchedCollectionMeta]
+  );
+
+  // Fetch exact EDHREC/Archidekt salt + bracket metadata for owned collection cards on open (server-cached)
+  useEffect(() => {
+    if (!open) return;
+    const missingUids: string[] = [];
+    for (const entry of Object.values(collection)) {
+      const qty = (entry.quantity || 0) + (entry.foilQuantity || 0);
+      const uid = entry.card?.id;
+      if (qty > 0 && uid && !cardMeta?.[uid] && !fetchedCollectionMeta[uid]) {
+        missingUids.push(uid);
+      }
+    }
+    if (missingUids.length === 0) return;
+
+    let cancelled = false;
+    setSyncingMeta(true);
+    api
+      .getArchidektCardMeta(missingUids)
+      .then((res) => {
+        if (!cancelled && res.meta && Object.keys(res.meta).length > 0) {
+          setFetchedCollectionMeta((prev) => ({ ...prev, ...res.meta }));
+        }
+      })
+      .catch(() => {
+        // Offline fallback gracefully uses local estimates
+      })
+      .finally(() => {
+        if (!cancelled) setSyncingMeta(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, collection, cardMeta]);
+
   // Track all Physical Decks so user can choose which ones to subtract in "Collection − Physical Decks"
   const physicalDecks = useMemo(
     () => decks.filter((d) => getDeckKind(d) === 'collection'),
@@ -270,9 +314,9 @@ export const CollectionDeckBuilderModal: React.FC<CollectionDeckBuilderModalProp
       saltPreference,
       powerFocus,
       offLimitNames,
-      cardMeta,
+      cardMeta: effectiveCardMeta,
     }),
-    [colorConstraint, requiredColors, bracketTarget, saltPreference, powerFocus, offLimitNames, cardMeta]
+    [colorConstraint, requiredColors, bracketTarget, saltPreference, powerFocus, offLimitNames, effectiveCardMeta]
   );
 
   const hasNonDefaultOpt =
@@ -1260,7 +1304,7 @@ export const CollectionDeckBuilderModal: React.FC<CollectionDeckBuilderModalProp
                     </div>
                     <div
                       className="rounded-[3px] bg-[#f4ebd4] border border-[#8a6518] px-1.5 py-1"
-                      title={`Game Changers: ${builtDeck.gameChangersCount} • Tutors: ${builtDeck.tutorsCount} • Extra Turns: ${builtDeck.extraTurnsCount} • MLD: ${builtDeck.mldCount}`}
+                      title={`${builtDeck.bracketExplanation} (Same bracket rules as Decks tab; 2-card combos are checked after saving)`}
                     >
                       <div className="text-[9px] font-arena uppercase text-[#5a3b08]">Est. Bracket</div>
                       <div className="text-xs sm:text-sm font-black text-[#4a2c0c] truncate">
@@ -1269,15 +1313,17 @@ export const CollectionDeckBuilderModal: React.FC<CollectionDeckBuilderModalProp
                     </div>
                     <div
                       className={`rounded-[3px] border px-1.5 py-1 ${
-                        builtDeck.saltScore >= 35
+                        builtDeck.saltScore >= 30
                           ? 'bg-[#fae3dc] border-[#b53726]'
                           : 'bg-[#f0e4c6] border-[#a9874f]'
                       }`}
-                      title={`Total estimated salt: ${builtDeck.saltScore.toFixed(1)} (${builtDeck.saltRating})`}
+                      title={`EDHREC/Archidekt Salt Sum: ${builtDeck.saltScore.toFixed(2)} (${builtDeck.saltRating})${syncingMeta ? ' — syncing live collection metadata...' : ''}`}
                     >
-                      <div className="text-[9px] font-arena uppercase text-[#6e2418]">Salt</div>
+                      <div className="text-[9px] font-arena uppercase text-[#6e2418]">
+                        Salt {syncingMeta ? '⟳' : `(${builtDeck.saltRating})`}
+                      </div>
                       <div className="text-xs sm:text-sm font-black text-[#8f2920] truncate">
-                        {builtDeck.saltScore.toFixed(1)}
+                        {builtDeck.saltScore.toFixed(2)}
                       </div>
                     </div>
                     <div className="rounded-[3px] bg-[#f0e4c6] border border-[#a9874f] px-1.5 py-1">
@@ -1458,7 +1504,7 @@ export const CollectionDeckBuilderModal: React.FC<CollectionDeckBuilderModalProp
                                           className={`px-1.5 py-0.2 rounded-[2px] text-[9px] font-semibold ${
                                             item.isPaddedBasic
                                               ? 'bg-[#f8e6c8] text-[#7a4508]'
-                                              : item.synergyScore >= 14
+                                              : item.synergyScore >= 16
                                                 ? 'bg-[#dff2e1] text-[#1d4a25]'
                                                 : 'bg-[#e6d5ad] text-[#4a2c0c]'
                                           }`}
