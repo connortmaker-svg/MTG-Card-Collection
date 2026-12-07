@@ -399,7 +399,18 @@ const KNOWN_SALT_SCORES: Record<string, number> = {
   'tekuthal, inquiry dominus': 0.5,
 };
 
-function isMassLandDenial(textLower: string): boolean {
+export function isGameChangerCard(
+  card: Pick<CardData, 'id' | 'name'>,
+  cardMeta?: Record<string, ArchidektCardMeta>
+): boolean {
+  const live = cardMeta?.[card.id];
+  if (live !== undefined) return Boolean(live.gameChanger);
+  const fullName = (card.name || '').trim().toLowerCase();
+  const frontName = fullName.split(' // ')[0].trim();
+  return GAME_CHANGERS.has(fullName) || GAME_CHANGERS.has(frontName);
+}
+
+export function isMassLandDenial(textLower: string): boolean {
   return (
     /destroy all lands|exile all lands|each player sacrifices all lands|lands don't untap during their controllers' untap steps|nonbasic lands are mountains/.test(
       textLower
@@ -407,11 +418,18 @@ function isMassLandDenial(textLower: string): boolean {
   );
 }
 
-function isExtraTurnCard(textLower: string): boolean {
+export function isExtraTurnCard(textLower: string): boolean {
   return /take an extra turn after this one|takes an extra turn after this one/.test(textLower);
 }
 
-function estimateCardSalt(card: CardData): number {
+export function estimateCardSalt(
+  card: CardData,
+  cardMeta?: Record<string, ArchidektCardMeta>
+): number {
+  const live = cardMeta?.[card.id];
+  if (live && typeof live.salt === 'number' && Number.isFinite(live.salt)) {
+    return Math.max(0, Math.round(live.salt * 100) / 100);
+  }
   const frontName = (card.name || '').split(' // ')[0].trim().toLowerCase();
   const fullName = (card.name || '').trim().toLowerCase();
   if (KNOWN_SALT_SCORES[fullName] !== undefined) return KNOWN_SALT_SCORES[fullName];

@@ -1111,6 +1111,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
               open={synergyBuilderOpen}
               collection={collection}
               decks={decks}
+              cardMeta={cardMeta}
               onClose={() => setSynergyBuilderOpen(false)}
               onInspectCard={(card) => onInspectCard(card, 'details')}
               onSaveWhatIfDeck={async (payload) => {

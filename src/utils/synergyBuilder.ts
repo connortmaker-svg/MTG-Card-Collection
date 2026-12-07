@@ -1,15 +1,103 @@
-import type { CardData, CollectionEntry, CommanderDeck, DeckCardEntry } from '../types';
+import type {
+  ArchidektCardMeta,
+  CardData,
+  CollectionEntry,
+  CommanderDeck,
+  DeckCardEntry,
+} from '../types';
 import {
   allowsMultipleCopies,
   canBeCommander,
   computeUsedInRealDecks,
+  estimateCardSalt,
   getDeckKind,
   getPrimaryCardType,
   isBasicLand,
   isCardWithinColorIdentity,
+  isExtraTurnCard,
+  isGameChangerCard,
+  isMassLandDenial,
 } from './mtg';
 
 export type BuilderCardPoolMode = 'all-owned' | 'unused-only' | 'physical-decks';
+
+export type ColorConstraintMode =
+  | 'any'
+  | 'mono'
+  | 'two-color'
+  | 'three-color'
+  | 'four-plus'
+  | 'colorless';
+
+export type SaltPreference = 'any' | 'low' | 'medium' | 'high';
+export type BracketTarget = 'any' | 1 | 2 | 3 | 4 | 5;
+export type PowerFocus =
+  | 'strongest'
+  | 'synergy'
+  | 'fast-curve'
+  | 'battlecruiser'
+  | 'budget'
+  | 'high-value';
+
+export interface BuilderOptimizationConfig {
+  colorConstraint?: ColorConstraintMode;
+  requiredColors?: ('W' | 'U' | 'B' | 'R' | 'G')[];
+  bracketTarget?: BracketTarget;
+  saltPreference?: SaltPreference;
+  powerFocus?: PowerFocus;
+  offLimitNames?: Set<string>;
+  cardMeta?: Record<string, ArchidektCardMeta>;
+}
+
+export function normalizeCardNameKey(name: string): string {
+  return (name || '')
+    .split(' // ')[0]
+    .trim()
+    .toLowerCase();
+}
+
+export function matchesColorConstraint(
+  colorIdentity: string[],
+  mode: ColorConstraintMode = 'any',
+  requiredColors: ('W' | 'U' | 'B' | 'R' | 'G')[] = []
+): boolean {
+  const norm = colorIdentity.map((c) => c.toUpperCase()).filter((c) => ['W', 'U', 'B', 'R', 'G'].includes(c));
+  const count = norm.length;
+
+  switch (mode) {
+    case 'colorless':
+      if (count !== 0) return false;
+      break;
+    case 'mono':
+      if (count !== 1) return false;
+      break;
+    case 'two-color':
+      if (count !== 2) return false;
+      break;
+    case 'three-color':
+      if (count !== 3) return false;
+      break;
+    case 'four-plus':
+      if (count < 4) return false;
+      break;
+    case 'any':
+    default:
+      break;
+  }
+
+  if (requiredColors.length > 0 && mode !== 'colorless') {
+    const idSet = new Set(norm);
+    // In mono-color mode, if user selected multiple color pips (e.g. W or B), match ANY selected mono color;
+    // otherwise require commander to include all selected colors
+    if (mode === 'mono' && requiredColors.length > 1) {
+      if (!requiredColors.some((rc) => idSet.has(rc))) return false;
+    } else {
+      if (!requiredColors.every((rc) => idSet.has(rc))) return false;
+    }
+  }
+
+  return true;
+}
 
 export type CardRole =
   | 'land'
@@ -375,17 +463,33 @@ export interface OwnedPoolItem {
   ownedQty: number;
 }
 
+export interface BuildPoolOptions {
+  /** Card names (normalized lowercase) completely off-limits — excluded from both commanders and the 99. */
+  offLimitNames?: Set<string>;
+  /** When poolMode === 'unused-only', optionally restrict subtraction to specific Physical Deck IDs (default: ALL physical decks). */
+  excludedPhysicalDeckIds?: Set<string> | null;
+}
+
 /**
  * Extract the physical card pool according to the chosen pool mode:
  * - 'all-owned': Every owned physical card in your collection
- * - 'unused-only': Owned physical cards NOT currently slotted into any Physical Commander deck
+ * - 'unused-only': Owned physical cards minus copies used in Physical Commander decks
  * - 'physical-decks': All physical cards currently placed in your Physical Commander decks
  */
 export function buildOwnedCardPool(
   collection: Record<string, CollectionEntry>,
   decks: CommanderDeck[],
-  poolMode: BuilderCardPoolMode
+  poolMode: BuilderCardPoolMode,
+  options: BuildPoolOptions = {}
 ): OwnedPoolItem[] {
+  const offLimits = options.offLimitNames;
+  const isOffLimit = (card: CardData) => {
+    if (!offLimits || offLimits.size === 0) return false;
+    const full = (card.name || '').trim().toLowerCase();
+    const front = normalizeCardNameKey(card.name || '');
+    return offLimits.has(full) || offLimits.has(front);
+  };
+
   const byPrintingId = new Map<string, OwnedPoolItem>();
 
   if (poolMode === 'physical-decks') {
@@ -393,6 +497,7 @@ export function buildOwnedCardPool(
     for (const deck of physicalDecks) {
       for (const entry of deck.cards) {
         if (entry.isMaybeboard || !entry.card?.id) continue;
+        if (isOffLimit(entry.card)) continue;
         const prev = byPrintingId.get(entry.card.id);
         const colEntry = collection[entry.card.id];
         const colQty = colEntry ? (colEntry.quantity || 0) + (colEntry.foilQuantity || 0) : entry.quantity;
@@ -411,18 +516,66 @@ export function buildOwnedCardPool(
     return [...byPrintingId.values()];
   }
 
-  const used = poolMode === 'unused-only' ? computeUsedInRealDecks(decks) : null;
+  let used: ReturnType<typeof computeUsedInRealDecks> | null = null;
+  if (poolMode === 'unused-only') {
+    const targetDecks =
+      options.excludedPhysicalDeckIds != null
+        ? decks.filter((d) => options.excludedPhysicalDeckIds!.has(d.id))
+        : decks;
+    used = computeUsedInRealDecks(targetDecks);
+  }
+
+  // First pass: collect eligible owned entries and subtract exact printing matches first
+  const pending: { entry: CollectionEntry; owned: number; remaining: number; oracleKey: string }[] = [];
+  const exactSubtractedByKey = new Map<string, number>();
 
   for (const entry of Object.values(collection)) {
     const owned = (entry.quantity || 0) + (entry.foilQuantity || 0);
     if (owned <= 0 || !entry.card?.id) continue;
-    const usedQty = used ? used.byPrintingId.get(entry.card.id) || 0 : 0;
-    const available = Math.max(0, owned - usedQty);
+    if (isOffLimit(entry.card)) continue;
+    const oracleKey = entry.card.oracleId || normalizeCardNameKey(entry.card.name);
+    const exactUsed = used ? used.byPrintingId.get(entry.card.id) || 0 : 0;
+    const deductedExact = Math.min(owned, exactUsed);
+    if (deductedExact > 0) {
+      exactSubtractedByKey.set(oracleKey, (exactSubtractedByKey.get(oracleKey) || 0) + deductedExact);
+    }
+    pending.push({
+      entry,
+      owned,
+      remaining: owned - deductedExact,
+      oracleKey,
+    });
+  }
+
+  // Second pass: subtract any remaining oracle/name-level usage (e.g., deck uses a different printing)
+  const remainingOracleDebt = new Map<string, number>();
+  if (used) {
+    for (const item of pending) {
+      if (remainingOracleDebt.has(item.oracleKey)) continue;
+      const totalOracleUsed =
+        (item.entry.card.oracleId ? used.byOracleId.get(item.entry.card.oracleId) : undefined) ??
+        used.byNameLower.get((item.entry.card.name || '').toLowerCase()) ??
+        0;
+      const alreadyDeducted = exactSubtractedByKey.get(item.oracleKey) || 0;
+      remainingOracleDebt.set(item.oracleKey, Math.max(0, totalOracleUsed - alreadyDeducted));
+    }
+  }
+
+  for (const item of pending) {
+    let available = item.remaining;
+    if (available > 0 && used) {
+      const debt = remainingOracleDebt.get(item.oracleKey) || 0;
+      if (debt > 0) {
+        const take = Math.min(available, debt);
+        available -= take;
+        remainingOracleDebt.set(item.oracleKey, debt - take);
+      }
+    }
     if (available <= 0) continue;
-    byPrintingId.set(entry.card.id, {
-      card: entry.card,
+    byPrintingId.set(item.entry.card.id, {
+      card: item.entry.card,
       availableQty: available,
-      ownedQty: owned,
+      ownedQty: item.owned,
     });
   }
 
@@ -493,6 +646,11 @@ export interface ScoredCandidate {
   roles: Set<CardRole>;
   score: number;
   synergyScore: number;
+  powerPoints: number;
+  salt: number;
+  isGameChanger: boolean;
+  isExtraTurn: boolean;
+  isMld: boolean;
   reasons: string[];
   matchedThemeIds: string[];
 }
@@ -502,7 +660,8 @@ function scoreCardForCommander(
   profile: CommanderProfile,
   activeThemes: SynergyThemeDef[],
   poolSecondaryThemeIds: Set<string>,
-  focusThemeId?: string | null
+  focusThemeId?: string | null,
+  opt?: BuilderOptimizationConfig
 ): ScoredCandidate {
   const card = item.card;
   const roles = classifyBuilderCardRoles(card);
@@ -511,25 +670,41 @@ function scoreCardForCommander(
   const oracleLow = (card.oracleText || '').toLowerCase();
   const fullText = `${card.name}\n${card.typeLine}\n${card.oracleText || ''}`;
 
+  const cardMeta = opt?.cardMeta;
+  const bracketTarget = opt?.bracketTarget ?? 'any';
+  const saltPref = opt?.saltPreference ?? 'any';
+  const powerFocus = opt?.powerFocus ?? 'strongest';
+
+  const liveMeta = cardMeta?.[card.id];
+  const isGC = isGameChangerCard(card, cardMeta);
+  const isET = liveMeta?.extraTurns !== undefined ? Boolean(liveMeta.extraTurns) : isExtraTurnCard(oracleLow);
+  const isMld = liveMeta?.massLandDenial !== undefined ? Boolean(liveMeta.massLandDenial) : isMassLandDenial(oracleLow);
+  const salt = estimateCardSalt(card, cardMeta);
+
   let score = 10; // baseline playable score
   let synergyScore = 0;
+  let powerPoints = 10;
   const reasons: string[] = [];
   const matchedThemeIds: string[] = [];
+
+  const synBoost = powerFocus === 'synergy' ? 1.35 : 1.0;
 
   // 1. Direct Commander Theme / Archetype Synergy
   for (const theme of activeThemes) {
     const isFocus = focusThemeId && theme.id === focusThemeId;
-    const mult = isFocus ? 1.45 : 1.0;
+    const mult = (isFocus ? 1.45 : 1.0) * synBoost;
     if (theme.payoffRe && theme.payoffRe.test(fullText)) {
       const pts = Math.round(28 * mult);
       score += pts;
       synergyScore += pts;
+      powerPoints += 14;
       matchedThemeIds.push(theme.id);
       reasons.push(theme.label);
     } else if (theme.cardRe.test(fullText)) {
       const pts = Math.round(17 * mult);
       score += pts;
       synergyScore += pts;
+      powerPoints += 8;
       matchedThemeIds.push(theme.id);
       reasons.push(theme.label);
     }
@@ -545,9 +720,10 @@ function scoreCardForCommander(
     );
     if (hitTribe) {
       const isTribalPayoff = new RegExp(`\\b${pluralizeTribe(hitTribe)}\\b`, 'i').test(oracleLow);
-      const pts = isTribalPayoff ? 34 : 24;
+      const pts = Math.round((isTribalPayoff ? 34 : 24) * synBoost);
       score += pts;
       synergyScore += pts;
+      powerPoints += isTribalPayoff ? 15 : 9;
       reasons.push(`${hitTribe[0].toUpperCase()}${hitTribe.slice(1)} Tribal`);
     }
   } else if (profile.ownTribes.length > 0) {
@@ -556,8 +732,10 @@ function scoreCardForCommander(
       new RegExp(`(?:other )?${pluralizeTribe(tr)} (?:creatures )?you control`, 'i').test(oracleLow)
     );
     if (lordTribe) {
-      score += 20;
-      synergyScore += 20;
+      const pts = Math.round(20 * synBoost);
+      score += pts;
+      synergyScore += pts;
+      powerPoints += 9;
       reasons.push(`${lordTribe[0].toUpperCase()}${lordTribe.slice(1)} Synergy`);
     }
   }
@@ -570,6 +748,7 @@ function scoreCardForCommander(
       if (kwHits <= 2) {
         score += 7;
         synergyScore += 7;
+        powerPoints += 3;
       }
     }
   }
@@ -585,43 +764,157 @@ function scoreCardForCommander(
       const pts = secTheme.payoffRe && secTheme.payoffRe.test(fullText) ? 14 : 8;
       score += pts;
       synergyScore += pts;
+      powerPoints += 5;
       matchedThemeIds.push(secTheme.id);
       if (reasons.length < 2) reasons.push(secTheme.label);
     }
   }
 
-  // 5. Proven Commander Staples & Multi-Role Efficiency
+  // 5. Proven Commander Staples, Game Changers & Multi-Role Efficiency
+  const isPowerMode = powerFocus === 'strongest' || bracketTarget === 4 || bracketTarget === 5;
   if (COMMANDER_STAPLES.has(nameLow)) {
-    score += 16;
+    score += isPowerMode ? 24 : 16;
+    powerPoints += 22;
     if (reasons.length < 2) reasons.push('Commander Staple');
   }
+  if (isGC) {
+    powerPoints += 26;
+    if (bracketTarget === 4 || bracketTarget === 5 || (bracketTarget === 'any' && powerFocus === 'strongest')) {
+      score += 24;
+      if (reasons.length < 3) reasons.push('Game Changer');
+    } else if (bracketTarget === 3) {
+      score += 12;
+      if (reasons.length < 3) reasons.push('Game Changer');
+    }
+  }
 
-  if (roles.has('ramp')) score += 7;
-  if (roles.has('draw')) score += 7;
-  if (roles.has('removal')) score += 6;
-  if (roles.has('wipe')) score += 7;
-  if (roles.has('protection')) score += 5;
-  if (roles.has('tutor')) score += 11;
+  if (roles.has('ramp')) {
+    score += isPowerMode ? 11 : 7;
+    powerPoints += 9;
+  }
+  if (roles.has('draw')) {
+    score += isPowerMode ? 11 : 7;
+    powerPoints += 9;
+  }
+  if (roles.has('removal')) {
+    score += isPowerMode ? 9 : 6;
+    powerPoints += 8;
+  }
+  if (roles.has('wipe')) {
+    score += 7;
+    powerPoints += 7;
+  }
+  if (roles.has('protection')) {
+    score += isPowerMode ? 8 : 5;
+    powerPoints += 7;
+  }
+  if (roles.has('tutor')) {
+    powerPoints += 18;
+    if (bracketTarget === 1) score -= 25;
+    else if (bracketTarget === 2) score -= 4;
+    else if (bracketTarget === 4 || bracketTarget === 5 || powerFocus === 'strongest') {
+      score += 20;
+      if (reasons.length < 3) reasons.push('Tutor');
+    } else {
+      score += 11;
+    }
+  }
 
-  // 6. Mana Curve & Card Quality Heuristics
+  // 6. Salt Preference Weighting
+  if (saltPref === 'high') {
+    if (salt > 0) {
+      score += salt * 20;
+      if (salt >= 1.2 && reasons.length < 3) reasons.push(`High Salt (${salt.toFixed(1)})`);
+    }
+    if (isMld && (bracketTarget === 'any' || bracketTarget === 4 || bracketTarget === 5)) {
+      score += 22;
+    }
+    if (/opponents can't|each opponent discards|gain control of target|counter target/i.test(oracleLow)) {
+      score += 10;
+    }
+  } else if (saltPref === 'low') {
+    if (salt >= 2.0) score -= 45;
+    else if (salt >= 1.2) score -= 24;
+    else if (salt >= 0.6) score -= 10;
+  } else if (saltPref === 'medium') {
+    if (salt >= 2.5) score -= 18;
+    else if (salt >= 0.4 && salt <= 1.8) score += 5;
+  }
+
+  // 7. Mana Curve, Power Focus & Card Quality Heuristics
   const mv = card.cmc || 0;
+  const price = card.priceUsd ?? card.priceUsdFoil ?? 0;
+
   if (!roles.has('land')) {
-    if (mv >= 1 && mv <= 3) score += 6;
-    else if (mv === 4) score += 3;
-    else if (mv >= 7) score -= 5;
+    if (powerFocus === 'fast-curve' || bracketTarget === 5) {
+      if (mv <= 2) {
+        score += 14;
+        powerPoints += 10;
+      } else if (mv === 3) {
+        score += 7;
+        powerPoints += 4;
+      } else if (mv >= 5) {
+        score -= 12;
+      }
+    } else if (powerFocus === 'battlecruiser') {
+      if (mv >= 5 && mv <= 8) {
+        score += 12;
+        if (reasons.length < 3) reasons.push('Big Threat');
+      } else if (roles.has('ramp')) {
+        score += 8;
+      }
+    } else {
+      if (mv >= 1 && mv <= 3) {
+        score += isPowerMode ? 9 : 6;
+        powerPoints += 6;
+      } else if (mv === 4) {
+        score += 3;
+        powerPoints += 2;
+      } else if (mv >= 7) {
+        score -= 5;
+      }
+    }
 
-    // Subtle quality tie-breaker (prefers impactful Rares/Mythics over bulk vanilla draft chaff)
-    if (card.rarity === 'mythic') score += 5;
-    else if (card.rarity === 'rare') score += 3.5;
-    else if (card.rarity === 'uncommon') score += 1;
+    // Quality / Budget / High-Value preference
+    if (powerFocus === 'budget') {
+      if (price > 0 && price <= 1.5) score += 12;
+      else if (price <= 4) score += 5;
+      else if (price >= 20) score -= 22;
+      else if (price >= 10) score -= 12;
+    } else if (powerFocus === 'high-value') {
+      if (price >= 25) score += 22;
+      else if (price >= 10) score += 14;
+      else if (price >= 4) score += 7;
+      if (card.rarity === 'mythic') score += 8;
+      else if (card.rarity === 'rare') score += 5;
+    } else {
+      if (card.rarity === 'mythic') {
+        score += 5;
+        powerPoints += 6;
+      } else if (card.rarity === 'rare') {
+        score += 3.5;
+        powerPoints += 4;
+      } else if (card.rarity === 'uncommon') {
+        score += 1;
+        powerPoints += 1.5;
+      }
 
-    if ((card.priceUsd || 0) >= 10) score += 5;
-    else if ((card.priceUsd || 0) >= 3) score += 3;
-    else if ((card.priceUsd || 0) >= 1) score += 1.5;
+      if (price >= 15) {
+        score += isPowerMode ? 11 : 6;
+        powerPoints += 12;
+      } else if (price >= 5) {
+        score += isPowerMode ? 7 : 4;
+        powerPoints += 7;
+      } else if (price >= 1.5) {
+        score += 2;
+        powerPoints += 3;
+      }
+    }
 
     // Penalize pure vanilla creatures with no oracle text & no tribal match
     if (typeLow.includes('creature') && oracleLow.trim().length === 0 && synergyScore === 0) {
       score -= 14;
+      powerPoints -= 8;
     }
   } else {
     // Non-basic land scoring: love multi-color fixing & utility lands!
@@ -630,14 +923,18 @@ function scoreCardForCommander(
       (oracleLow.match(/\{[wubrg]\}/g) || []).length >= 2 ||
       /search your library for a .* (?:plains|island|swamp|mountain|forest|basic land)/i.test(oracleLow);
 
-    if (nameLow === 'command tower' || nameLow === 'exotic orchard') {
-      score += 36;
-      reasons.unshift('Premium Fixing');
+    if (nameLow === 'command tower' || nameLow === 'exotic orchard' || nameLow === 'ancient tomb' || nameLow === 'gaea\'s cradle') {
+      score += 38;
+      powerPoints += 18;
+      reasons.unshift('Premium Land');
     } else if (producesMulti) {
-      score += isSlowTappedLand(card) ? 14 : 28;
-      reasons.unshift(isSlowTappedLand(card) ? 'Color Fixing (Tapped)' : 'Untapped Fixing');
+      const slow = isSlowTappedLand(card);
+      score += slow ? 14 : 28;
+      powerPoints += slow ? 4 : 12;
+      reasons.unshift(slow ? 'Color Fixing (Tapped)' : 'Untapped Fixing');
     } else if (synergyScore > 0) {
       score += 18;
+      powerPoints += 8;
     } else {
       score += isSlowTappedLand(card) ? 2 : 10;
       if (reasons.length === 0) reasons.push('Utility Land');
@@ -650,6 +947,11 @@ function scoreCardForCommander(
     roles,
     score: Math.round(score * 10) / 10,
     synergyScore: Math.round(synergyScore * 10) / 10,
+    powerPoints: Math.max(0, Math.round(powerPoints * 10) / 10),
+    salt,
+    isGameChanger: isGC,
+    isExtraTurn: isET,
+    isMld,
     reasons: reasons.slice(0, 3),
     matchedThemeIds,
   };
@@ -664,24 +966,118 @@ export interface CommanderRecommendation {
   eligibleLandCount: number;
   synergyCardCount: number;
   recommendationScore: number; // 0..100 display rating
+  powerEstimate: number; // 0..100 estimated power ceiling
+  saltEstimate: number; // estimated total salt across top spells
   canFill100: boolean;
+}
+
+interface BracketLimits {
+  maxGameChangers: number;
+  maxExtraTurns: number;
+  maxMld: number;
+  maxTutors: number;
+}
+
+function getBracketLimits(bracketTarget: BracketTarget = 'any'): BracketLimits {
+  switch (bracketTarget) {
+    case 1:
+      return { maxGameChangers: 0, maxExtraTurns: 0, maxMld: 0, maxTutors: 0 };
+    case 2:
+      return { maxGameChangers: 0, maxExtraTurns: 0, maxMld: 0, maxTutors: 2 };
+    case 3:
+      return { maxGameChangers: 3, maxExtraTurns: 1, maxMld: 0, maxTutors: 999 };
+    case 4:
+    case 5:
+    case 'any':
+    default:
+      return { maxGameChangers: 999, maxExtraTurns: 999, maxMld: 999, maxTutors: 999 };
+  }
+}
+
+export function classifySaltRating(saltScore: number): 'Mild' | 'Spicy' | 'Salty' | 'Extra Salty' {
+  if (saltScore >= 60) return 'Extra Salty';
+  if (saltScore >= 35) return 'Salty';
+  if (saltScore >= 15) return 'Spicy';
+  return 'Mild';
+}
+
+function estimateBuiltDeckBracket(params: {
+  gameChangersCount: number;
+  extraTurnsCount: number;
+  mldCount: number;
+  tutorsCount: number;
+  avgCmc: number;
+  powerScore: number;
+}): { bracket: 1 | 2 | 3 | 4 | 5; name: 'Exhibition' | 'Core' | 'Upgraded' | 'Optimized' | 'cEDH' } {
+  const { gameChangersCount, extraTurnsCount, mldCount, tutorsCount, avgCmc, powerScore } = params;
+
+  if (
+    gameChangersCount >= 5 &&
+    tutorsCount >= 4 &&
+    avgCmc <= 2.65 &&
+    powerScore >= 84
+  ) {
+    return { bracket: 5, name: 'cEDH' };
+  }
+  if (
+    gameChangersCount >= 4 ||
+    mldCount > 0 ||
+    extraTurnsCount >= 2 ||
+    (gameChangersCount >= 3 && tutorsCount >= 4 && avgCmc <= 2.95)
+  ) {
+    return { bracket: 4, name: 'Optimized' };
+  }
+  if (
+    gameChangersCount >= 1 ||
+    extraTurnsCount >= 1 ||
+    tutorsCount >= 3 ||
+    powerScore >= 72
+  ) {
+    return { bracket: 3, name: 'Upgraded' };
+  }
+  if (tutorsCount >= 1 || powerScore >= 52) {
+    return { bracket: 2, name: 'Core' };
+  }
+  return { bracket: 1, name: 'Exhibition' };
 }
 
 /**
  * Scan the user's owned card pool, find all legal Commanders they own, and rank them
- * by how strongly the rest of their owned physical cards synergize with each Commander!
+ * by how strongly the rest of their owned physical cards match the Commander and
+ * active optimization constraints (color identity, bracket, salt, power focus).
  */
 export function rankOwnedCommanders(
-  pool: OwnedPoolItem[]
+  pool: OwnedPoolItem[],
+  opt?: BuilderOptimizationConfig
 ): CommanderRecommendation[] {
   const { uniqueNonBasics, basicLandsByColor } = deduplicateOwnedPool(pool);
+  const colorConstraint = opt?.colorConstraint ?? 'any';
+  const requiredColors = opt?.requiredColors ?? [];
+  const bracketTarget = opt?.bracketTarget ?? 'any';
+  const saltPref = opt?.saltPreference ?? 'any';
+  const powerFocus = opt?.powerFocus ?? 'strongest';
+  const offLimitNames = opt?.offLimitNames;
+  const cardMeta = opt?.cardMeta;
+  const limits = getBracketLimits(bracketTarget);
 
   const commanderCandidates = uniqueNonBasics.filter((item) => {
     const c = item.card;
     const t = (c.typeLine || '').toLowerCase();
     // Exclude solo Backgrounds (they require a "Choose a Background" commander)
     if (t.includes('background') && !t.includes('creature')) return false;
-    return canBeCommander(c);
+    if (!canBeCommander(c)) return false;
+    if (offLimitNames && offLimitNames.size > 0 && offLimitNames.has(normalizeCardNameKey(c.name))) {
+      return false;
+    }
+    const id = (c.colorIdentity || []).map((ch) => ch.toUpperCase());
+    if (!matchesColorConstraint(id, colorConstraint, requiredColors)) return false;
+
+    // Respect hard bracket caps on the commander itself
+    if (limits.maxGameChangers === 0 && isGameChangerCard(c, cardMeta)) return false;
+    const oracleLow = (c.oracleText || '').toLowerCase();
+    if (limits.maxMld === 0 && isMassLandDenial(oracleLow)) return false;
+    if (limits.maxExtraTurns === 0 && isExtraTurnCard(oracleLow)) return false;
+    return true;
   });
 
   const recs: CommanderRecommendation[] = [];
@@ -697,6 +1093,9 @@ export function rankOwnedCommanders(
 
     for (const item of uniqueNonBasics) {
       if (item.card.id === cmd.id || item.card.name.toLowerCase() === cmdNameLow) continue;
+      if (offLimitNames && offLimitNames.size > 0 && offLimitNames.has(normalizeCardNameKey(item.card.name))) {
+        continue;
+      }
       if (!isCardWithinColorIdentity(item.card, id)) continue;
       if (getPrimaryCardType(item.card.typeLine) === 'Lands') {
         legalNonBasicLands++;
@@ -716,20 +1115,35 @@ export function rankOwnedCommanders(
 
     const activeThemes = profile.themes.length > 0 ? profile.themes : [];
     const emptySec = new Set<string>();
+    const scoredAll: ScoredCandidate[] = [];
     let synergyHits = 0;
     let totalSynergyPts = 0;
-    let roleCoverage = 0;
     const seenRoles = new Set<CardRole>();
 
     for (const item of legalNonLands) {
-      const sc = scoreCardForCommander(item, profile, activeThemes, emptySec);
+      const sc = scoreCardForCommander(item, profile, activeThemes, emptySec, null, opt);
+      scoredAll.push(sc);
       if (sc.synergyScore >= 14) {
         synergyHits++;
         totalSynergyPts += Math.min(35, sc.synergyScore);
       }
       for (const r of sc.roles) seenRoles.add(r);
     }
-    roleCoverage = seenRoles.size;
+    const roleCoverage = seenRoles.size;
+
+    // Inspect top 63 scored non-lands for power & salt ceiling estimation
+    scoredAll.sort((a, b) => b.score - a.score);
+    const top63 = scoredAll.slice(0, 63);
+    const avgTopPower =
+      top63.length > 0
+        ? top63.reduce((s, c) => s + c.powerPoints, 0) / Math.max(1, top63.length)
+        : 0;
+    const topSaltSum =
+      estimateCardSalt(cmd, cardMeta) + top63.reduce((s, c) => s + c.salt, 0);
+    const topGcCount =
+      (isGameChangerCard(cmd, cardMeta) ? 1 : 0) +
+      top63.filter((c) => c.isGameChanger).length;
+    const topTutorCount = top63.filter((c) => c.roles.has('tutor')).length;
 
     // Pool depth: can we fill 63 non-land slots?
     const depthRatio = Math.min(1, legalNonLands.length / 63);
@@ -737,11 +1151,48 @@ export function rankOwnedCommanders(
     const avgSynergyQuality = synergyHits > 0 ? Math.min(1, totalSynergyPts / (synergyHits * 26)) : 0;
     const roleRatio = Math.min(1, roleCoverage / 5);
 
-    const rawScore =
-      depthRatio * 42 +
-      synergyDensity * 36 +
-      avgSynergyQuality * 14 +
-      roleRatio * 8;
+    const cmdBasePower =
+      (isGameChangerCard(cmd, cardMeta) ? 10 : 0) +
+      (COMMANDER_STAPLES.has(cmdNameLow) ? 6 : 0) +
+      ((cmd.cmc || 0) <= 3 ? 6 : (cmd.cmc || 0) <= 4 ? 3 : 0) +
+      Math.min(10, id.length * 2.5);
+
+    const powerEstimate = Math.max(
+      10,
+      Math.min(
+        99,
+        Math.round(
+          depthRatio * 26 +
+            Math.min(1, avgTopPower / 44) * 42 +
+            Math.min(1, (topGcCount * 3 + topTutorCount * 2) / 14) * 14 +
+            synergyDensity * 10 +
+            Math.min(8, cmdBasePower * 0.4)
+        )
+      )
+    );
+
+    let rawScore: number;
+    if (powerFocus === 'strongest' || bracketTarget === 4 || bracketTarget === 5) {
+      rawScore =
+        depthRatio * 34 +
+        (powerEstimate / 100) * 34 +
+        synergyDensity * 18 +
+        avgSynergyQuality * 8 +
+        roleRatio * 6;
+    } else {
+      rawScore =
+        depthRatio * 40 +
+        synergyDensity * 36 +
+        avgSynergyQuality * 14 +
+        roleRatio * 10;
+    }
+
+    // Salt preference nudge on commander rankings
+    if (saltPref === 'high') {
+      rawScore += Math.min(14, topSaltSum * 0.22);
+    } else if (saltPref === 'low') {
+      rawScore -= Math.min(16, Math.max(0, topSaltSum - 10) * 0.35);
+    }
 
     const detectedThemes = [
       ...profile.explicitTribes.map((tr) => `${tr[0].toUpperCase()}${tr.slice(1)} Tribal`),
@@ -757,6 +1208,8 @@ export function rankOwnedCommanders(
       eligibleLandCount: legalNonBasicLands + ownedBasicCount,
       synergyCardCount: synergyHits,
       recommendationScore: Math.max(1, Math.min(99, Math.round(rawScore))),
+      powerEstimate,
+      saltEstimate: Math.round(topSaltSum * 10) / 10,
       canFill100: legalNonLands.length >= 60,
     });
   }
@@ -764,6 +1217,7 @@ export function rankOwnedCommanders(
   return recs.sort(
     (a, b) =>
       b.recommendationScore - a.recommendationScore ||
+      b.powerEstimate - a.powerEstimate ||
       b.synergyCardCount - a.synergyCardCount ||
       b.eligibleNonLandCount - a.eligibleNonLandCount
   );
@@ -782,6 +1236,8 @@ export interface BuiltDeckCard {
   synergyScore: number;
   reasons: string[];
   isPaddedBasic?: boolean;
+  salt?: number;
+  isGameChanger?: boolean;
 }
 
 export interface BuiltWhatIfDeckResult {
@@ -795,6 +1251,15 @@ export interface BuiltWhatIfDeckResult {
   nonLandCount: number;
   landCount: number;
   synergyScore: number; // 0..100 overall deck cohesion score
+  powerScore: number; // 0..100 overall deck power score
+  saltScore: number;
+  saltRating: 'Mild' | 'Spicy' | 'Salty' | 'Extra Salty';
+  estimatedBracket: 1 | 2 | 3 | 4 | 5;
+  estimatedBracketName: 'Exhibition' | 'Core' | 'Upgraded' | 'Optimized' | 'cEDH';
+  gameChangersCount: number;
+  tutorsCount: number;
+  extraTurnsCount: number;
+  mldCount: number;
   avgCmc: number;
   estimatedValue: number;
   roleCounts: {
@@ -815,18 +1280,33 @@ export interface BuildWhatIfOptions {
   focusThemeId?: string | null;
   padBasicLands?: boolean; // default true (pads using owned basic printings if short on basic copies)
   excludedCardIds?: Set<string>;
+  opt?: BuilderOptimizationConfig;
 }
 
 /**
  * Construct a complete, balanced, synergistic 100-card What-If Commander deck
- * directly from the user's owned physical card pool!
+ * directly from the user's owned physical card pool, honoring Bracket, Salt,
+ * Power Focus, and Off-Limits constraints!
  */
 export function buildSynergisticWhatIfDeck(
   commander: CardData,
   pool: OwnedPoolItem[],
   options: BuildWhatIfOptions = {}
 ): BuiltWhatIfDeckResult {
-  const targetLands = Math.max(30, Math.min(42, options.targetLands ?? 36));
+  const opt = options.opt;
+  const bracketTarget = opt?.bracketTarget ?? 'any';
+  const powerFocus = opt?.powerFocus ?? 'strongest';
+  const cardMeta = opt?.cardMeta;
+  const offLimitNames = opt?.offLimitNames;
+  const limits = getBracketLimits(bracketTarget);
+
+  const defaultLands =
+    powerFocus === 'fast-curve' || bracketTarget === 5
+      ? 33
+      : powerFocus === 'battlecruiser'
+        ? 38
+        : 36;
+  const targetLands = Math.max(28, Math.min(42, options.targetLands ?? defaultLands));
   const targetNonLands = 99 - targetLands;
   const padBasicLands = options.padBasicLands ?? true;
   const excludedIds = options.excludedCardIds ?? new Set<string>();
@@ -853,6 +1333,9 @@ export function buildSynergisticWhatIfDeck(
     const c = item.card;
     if (c.id === commander.id || c.name.toLowerCase() === cmdNameLow) continue;
     if (excludedIds.has(c.id)) continue;
+    if (offLimitNames && offLimitNames.size > 0 && offLimitNames.has(normalizeCardNameKey(c.name))) {
+      continue;
+    }
     if (!isCardWithinColorIdentity(c, colorId)) continue;
     if (getPrimaryCardType(c.typeLine) === 'Lands') {
       legalNonBasicLandItems.push(item);
@@ -862,7 +1345,6 @@ export function buildSynergisticWhatIfDeck(
   }
 
   // Pass 1: Detect the densest secondary synergy clusters in the user's ACTUAL owned pool!
-  // (Crucial when a commander is a flexible value engine or multi-color goodstuff commander)
   const themeDensity = new Map<string, number>();
   for (const item of legalNonLandItems) {
     const txt = `${item.card.name}\n${item.card.typeLine}\n${item.card.oracleText || ''}`;
@@ -882,20 +1364,43 @@ export function buildSynergisticWhatIfDeck(
     .map(([id]) => id);
   const secondarySet = new Set(topSecondaryIds);
 
-  // Pass 2: Score every legal owned non-land & non-basic land!
+  // Pass 2: Score every legal owned non-land & non-basic land using full optimization config!
   const scoredNonLands = legalNonLandItems
     .map((item) =>
-      scoreCardForCommander(item, profile, activeThemes, secondarySet, options.focusThemeId)
+      scoreCardForCommander(item, profile, activeThemes, secondarySet, options.focusThemeId, opt)
     )
     .sort((a, b) => b.score - a.score || (a.card.cmc || 0) - (b.card.cmc || 0));
 
   const scoredNonBasicLands = legalNonBasicLandItems
     .map((item) =>
-      scoreCardForCommander(item, profile, activeThemes, secondarySet, options.focusThemeId)
+      scoreCardForCommander(item, profile, activeThemes, secondarySet, options.focusThemeId, opt)
     )
     .sort((a, b) => b.score - a.score);
 
-  // Step A: Fill Commander Role Skeleton (Ramp, Draw, Removal, Wipes, Protection) using highest-synergy cards!
+  // Track hard Bracket limits (initialized with Commander's own flags)
+  const cmdOracleLow = (commander.oracleText || '').toLowerCase();
+  const cmdRoles = classifyBuilderCardRoles(commander);
+  let gcCount = isGameChangerCard(commander, cardMeta) ? 1 : 0;
+  let etCount = isExtraTurnCard(cmdOracleLow) ? 1 : 0;
+  let mldCount = isMassLandDenial(cmdOracleLow) ? 1 : 0;
+  let tutorCount = cmdRoles.has('tutor') ? 1 : 0;
+
+  const canPickUnderBracket = (cand: ScoredCandidate): boolean => {
+    if (cand.isGameChanger && gcCount + 1 > limits.maxGameChangers) return false;
+    if (cand.isExtraTurn && etCount + 1 > limits.maxExtraTurns) return false;
+    if (cand.isMld && mldCount + 1 > limits.maxMld) return false;
+    if (cand.roles.has('tutor') && tutorCount + 1 > limits.maxTutors) return false;
+    return true;
+  };
+
+  const recordBracketFlags = (cand: ScoredCandidate) => {
+    if (cand.isGameChanger) gcCount++;
+    if (cand.isExtraTurn) etCount++;
+    if (cand.isMld) mldCount++;
+    if (cand.roles.has('tutor')) tutorCount++;
+  };
+
+  // Step A: Fill Commander Role Skeleton adapted to powerFocus & bracketTarget
   const chosenIds = new Set<string>();
   const chosenNonLands: { cand: ScoredCandidate; group: BuiltDeckCard['group'] }[] = [];
 
@@ -904,13 +1409,38 @@ export function buildSynergisticWhatIfDeck(
     target: number;
     group: BuiltDeckCard['group'];
     maxMv?: number;
-  }[] = [
-    { role: 'ramp', target: 10, group: 'Ramp', maxMv: 4 },
-    { role: 'draw', target: 10, group: 'Card Draw', maxMv: 5 },
-    { role: 'wipe', target: 3, group: 'Removal & Wipes' },
-    { role: 'removal', target: 8, group: 'Removal & Wipes', maxMv: 5 },
-    { role: 'protection', target: 4, group: 'Protection', maxMv: 4 },
-  ];
+  }[] =
+    powerFocus === 'fast-curve' || bracketTarget === 5
+      ? [
+          { role: 'ramp', target: 11, group: 'Ramp', maxMv: 3 },
+          { role: 'draw', target: 10, group: 'Card Draw', maxMv: 4 },
+          { role: 'wipe', target: 2, group: 'Removal & Wipes', maxMv: 5 },
+          { role: 'removal', target: 9, group: 'Removal & Wipes', maxMv: 3 },
+          { role: 'protection', target: 5, group: 'Protection', maxMv: 3 },
+        ]
+      : powerFocus === 'battlecruiser'
+        ? [
+            { role: 'ramp', target: 12, group: 'Ramp', maxMv: 4 },
+            { role: 'draw', target: 10, group: 'Card Draw', maxMv: 6 },
+            { role: 'wipe', target: 4, group: 'Removal & Wipes' },
+            { role: 'removal', target: 7, group: 'Removal & Wipes', maxMv: 6 },
+            { role: 'protection', target: 4, group: 'Protection', maxMv: 4 },
+          ]
+        : powerFocus === 'strongest' || bracketTarget === 4
+          ? [
+              { role: 'ramp', target: 11, group: 'Ramp', maxMv: 4 },
+              { role: 'draw', target: 11, group: 'Card Draw', maxMv: 5 },
+              { role: 'wipe', target: 3, group: 'Removal & Wipes' },
+              { role: 'removal', target: 9, group: 'Removal & Wipes', maxMv: 4 },
+              { role: 'protection', target: 5, group: 'Protection', maxMv: 4 },
+            ]
+          : [
+              { role: 'ramp', target: 10, group: 'Ramp', maxMv: 4 },
+              { role: 'draw', target: 10, group: 'Card Draw', maxMv: 5 },
+              { role: 'wipe', target: 3, group: 'Removal & Wipes' },
+              { role: 'removal', target: 8, group: 'Removal & Wipes', maxMv: 5 },
+              { role: 'protection', target: 4, group: 'Protection', maxMv: 4 },
+            ];
 
   const countChosenWithRole = (role: CardRole) =>
     chosenNonLands.filter((x) => x.cand.roles.has(role)).length;
@@ -925,23 +1455,34 @@ export function buildSynergisticWhatIfDeck(
     for (const cand of candidates) {
       if (chosenNonLands.length >= targetNonLands) break;
       if (countChosenWithRole(q.role) >= q.target) break;
+      if (!canPickUnderBracket(cand)) continue;
       chosenIds.add(cand.card.id);
+      recordBracketFlags(cand);
       chosenNonLands.push({ cand, group: q.group });
     }
   }
 
-  // Step B: Fill remaining non-land slots with top Synergy Engine & Curve-Balanced cards!
+  // Step B: Fill remaining non-land slots with top Synergy/Power Engine & Curve-Balanced cards!
   let highMvCount = chosenNonLands.filter((x) => (x.cand.card.cmc || 0) >= 5).length;
-  const MAX_HIGH_MV = 12;
+  const MAX_HIGH_MV =
+    powerFocus === 'fast-curve' || bracketTarget === 5
+      ? 6
+      : powerFocus === 'battlecruiser'
+        ? 20
+        : powerFocus === 'strongest' || bracketTarget === 4
+          ? 9
+          : 12;
 
   const pickRemaining = (enforceCurveCap: boolean) => {
     for (const cand of scoredNonLands) {
       if (chosenNonLands.length >= targetNonLands) break;
       if (chosenIds.has(cand.card.id)) continue;
+      if (!canPickUnderBracket(cand)) continue;
       const mv = cand.card.cmc || 0;
       if (enforceCurveCap && mv >= 5 && highMvCount >= MAX_HIGH_MV) continue;
 
       chosenIds.add(cand.card.id);
+      recordBracketFlags(cand);
       if (mv >= 5) highMvCount++;
 
       let group: BuiltDeckCard['group'] = 'Core Synergy';
@@ -956,25 +1497,28 @@ export function buildSynergisticWhatIfDeck(
   };
 
   pickRemaining(true);
-  // If curve cap left open slots and we have more owned cards, fill the rest cleanly
   if (chosenNonLands.length < targetNonLands) {
     pickRemaining(false);
   }
 
   // Step C: Build Color-Proportional Mana Base (Owned Non-Basics + Owned Basic Lands!)
   const chosenLandDetails: BuiltDeckCard[] = [];
+  const chosenNonBasicCands: ScoredCandidate[] = [];
   let landSlotsUsed = 0;
 
-  // Cap slow enters-tapped lands at 10 so the mana base stays snappy and responsive
-  const maxNonBasics = Math.min(Math.round(targetLands * 0.58), 22);
+  const maxNonBasics = Math.min(Math.round(targetLands * 0.62), 24);
+  const maxSlowTapped = powerFocus === 'strongest' || powerFocus === 'fast-curve' || bracketTarget === 5 ? 6 : 10;
   let tappedLandsUsed = 0;
 
   for (const landCand of scoredNonBasicLands) {
     if (landSlotsUsed >= targetLands || chosenLandDetails.length >= maxNonBasics) break;
+    if (!canPickUnderBracket(landCand)) continue;
     const slowTapped = isSlowTappedLand(landCand.card);
-    if (slowTapped && tappedLandsUsed >= 10) continue;
+    if (slowTapped && tappedLandsUsed >= maxSlowTapped) continue;
     if (slowTapped) tappedLandsUsed++;
 
+    recordBracketFlags(landCand);
+    chosenNonBasicCands.push(landCand);
     chosenLandDetails.push({
       entry: {
         card: landCand.card,
@@ -986,6 +1530,8 @@ export function buildSynergisticWhatIfDeck(
       group: 'Lands',
       synergyScore: landCand.synergyScore,
       reasons: landCand.reasons.length > 0 ? landCand.reasons : ['Owned Non-Basic Land'],
+      salt: landCand.salt,
+      isGameChanger: landCand.isGameChanger,
     });
     landSlotsUsed++;
   }
@@ -1022,7 +1568,6 @@ export function buildSynergisticWhatIfDeck(
         allocated += floor;
         return { color: c, count: floor, frac: exact - floor };
       });
-      // Adjust rounding drift
       while (allocated < remainingLandSlots) {
         raw.sort((a, b) => b.frac - a.frac);
         raw[0].count++;
@@ -1054,7 +1599,6 @@ export function buildSynergisticWhatIfDeck(
     let needed = target.count;
     const ownedPrintings = basicLandsByColor[target.color] || [];
 
-    // 1. Use actual owned copies across your basic land printings first!
     for (const p of ownedPrintings) {
       if (needed <= 0) break;
       const take = Math.min(needed, p.availableQty);
@@ -1075,7 +1619,6 @@ export function buildSynergisticWhatIfDeck(
       landSlotsUsed += take;
     }
 
-    // 2. If short on scanned basic copies and padBasicLands is ON, top up using an owned printing (if any)
     if (needed > 0 && padBasicLands && ownedPrintings.length > 0) {
       const firstEntry = chosenLandDetails.find(
         (d) => d.entry.card.id === ownedPrintings[0].card.id
@@ -1113,13 +1656,16 @@ export function buildSynergisticWhatIfDeck(
     }
   }
 
-  // If we still had remaining land slots AND leftover unused non-basic lands, use them as fallback
+  // Fallback unused non-basic lands if still short on lands
   if (landSlotsUsed < targetLands) {
     const usedLandIds = new Set(chosenLandDetails.map((d) => d.entry.card.id));
     for (const landCand of scoredNonBasicLands) {
       if (landSlotsUsed >= targetLands) break;
       if (usedLandIds.has(landCand.card.id)) continue;
+      if (!canPickUnderBracket(landCand)) continue;
       usedLandIds.add(landCand.card.id);
+      recordBracketFlags(landCand);
+      chosenNonBasicCands.push(landCand);
       chosenLandDetails.push({
         entry: {
           card: landCand.card,
@@ -1131,6 +1677,8 @@ export function buildSynergisticWhatIfDeck(
         group: 'Lands',
         synergyScore: landCand.synergyScore,
         reasons: ['Additional Owned Land'],
+        salt: landCand.salt,
+        isGameChanger: landCand.isGameChanger,
       });
       landSlotsUsed++;
     }
@@ -1138,7 +1686,7 @@ export function buildSynergisticWhatIfDeck(
 
   if (chosenNonLands.length < targetNonLands) {
     warnings.push(
-      `Your selected pool has ${chosenNonLands.length} eligible non-land cards in these colors (target ${targetNonLands}). You can top off the remaining ${targetNonLands - chosenNonLands.length} slots inside the What-If deck!`
+      `Your selected pool & constraints yielded ${chosenNonLands.length} eligible non-land cards (target ${targetNonLands}). Relax a constraint or top off the remaining ${targetNonLands - chosenNonLands.length} slots inside the What-If deck.`
     );
   }
   if (paddedBasicCount > 0) {
@@ -1156,6 +1704,7 @@ export function buildSynergisticWhatIfDeck(
     isMaybeboard: false,
   };
 
+  const cmdSalt = estimateCardSalt(commander, cardMeta);
   const detailedCards: BuiltDeckCard[] = [
     {
       entry: commanderEntry,
@@ -1167,6 +1716,8 @@ export function buildSynergisticWhatIfDeck(
           : profile.explicitTribes.length > 0
             ? profile.explicitTribes.map((tr) => `${tr[0].toUpperCase()}${tr.slice(1)} Tribal`)
             : ['Commander'],
+      salt: cmdSalt,
+      isGameChanger: isGameChangerCard(commander, cardMeta),
     },
     ...chosenNonLands.map(({ cand, group }) => ({
       entry: {
@@ -1179,6 +1730,8 @@ export function buildSynergisticWhatIfDeck(
       group,
       synergyScore: cand.synergyScore,
       reasons: cand.reasons.length > 0 ? cand.reasons : [group],
+      salt: cand.salt,
+      isGameChanger: cand.isGameChanger,
     })),
     ...chosenLandDetails,
   ];
@@ -1189,12 +1742,17 @@ export function buildSynergisticWhatIfDeck(
 
   // Compute summary metrics
   let cmcSum = 0;
-  let estVal = (commander.priceUsd ?? commander.priceUsdFoil ?? 0);
+  let estVal = commander.priceUsd ?? commander.priceUsdFoil ?? 0;
   let synergyPieces = 0;
   let totalSynPts = 0;
+  let totalPowerPts = 0;
+  let saltScore = cmdSalt;
+
   for (const { cand } of chosenNonLands) {
     cmcSum += cand.card.cmc || 0;
     estVal += cand.card.priceUsd ?? cand.card.priceUsdFoil ?? 0;
+    totalPowerPts += cand.powerPoints;
+    saltScore += cand.salt;
     if (cand.synergyScore >= 14) {
       synergyPieces++;
       totalSynPts += Math.min(35, cand.synergyScore);
@@ -1202,8 +1760,14 @@ export function buildSynergisticWhatIfDeck(
   }
   for (const l of chosenLandDetails) {
     estVal += (l.entry.card.priceUsd ?? l.entry.card.priceUsdFoil ?? 0) * l.entry.quantity;
+    if (l.salt) saltScore += l.salt;
+  }
+  for (const lc of chosenNonBasicCands) {
+    totalPowerPts += lc.powerPoints * 0.6;
   }
 
+  saltScore = Math.round(saltScore * 10) / 10;
+  const saltRating = classifySaltRating(saltScore);
   const avgCmc = nonLandCount > 0 ? cmcSum / nonLandCount : 0;
   const roleCounts = {
     lands: landSlotsUsed,
@@ -1224,7 +1788,7 @@ export function buildSynergisticWhatIfDeck(
       Math.min(1, roleCounts.removal / 6) +
       Math.min(1, roleCounts.lands / 34)) /
     4;
-  const curveScore = avgCmc <= 3.35 ? 1 : avgCmc <= 3.85 ? 0.8 : 0.6;
+  const curveScore = avgCmc <= 3.1 ? 1 : avgCmc <= 3.55 ? 0.85 : avgCmc <= 4.0 ? 0.7 : 0.55;
   const overallSynergy = Math.max(
     15,
     Math.min(
@@ -1232,6 +1796,36 @@ export function buildSynergisticWhatIfDeck(
       Math.round(synergyFraction * 45 + avgSynQuality * 20 + roleBalance * 25 + curveScore * 10)
     )
   );
+
+  // Overall Deck Power Score (0..100)
+  const avgCardPower = nonLandCount > 0 ? totalPowerPts / Math.max(1, nonLandCount) : 0;
+  const cardQualityRatio = Math.min(1, avgCardPower / 46);
+  const manaQualityRatio =
+    landSlotsUsed > 0
+      ? Math.min(1, (chosenNonBasicCands.length - tappedLandsUsed * 0.45) / 14)
+      : 0;
+  const stapleImpactRatio = Math.min(1, (gcCount * 3.5 + tutorCount * 2.5 + etCount * 2) / 16);
+  const speedRatio = avgCmc <= 2.7 ? 1 : avgCmc <= 3.2 ? 0.86 : avgCmc <= 3.65 ? 0.72 : 0.52;
+  const completenessMult = Math.min(1, totalCards / 100);
+
+  const rawPower =
+    (cardQualityRatio * 42 +
+      roleBalance * 20 +
+      speedRatio * 14 +
+      (overallSynergy / 100) * 12 +
+      stapleImpactRatio * 8 +
+      Math.max(0, manaQualityRatio) * 4) *
+    completenessMult;
+  const powerScore = Math.max(10, Math.min(99, Math.round(rawPower)));
+
+  const bracketEst = estimateBuiltDeckBracket({
+    gameChangersCount: gcCount,
+    extraTurnsCount: etCount,
+    mldCount,
+    tutorsCount: tutorCount,
+    avgCmc,
+    powerScore,
+  });
 
   const detectedThemes = [
     ...profile.explicitTribes.map((tr) => `${tr[0].toUpperCase()}${tr.slice(1)} Tribal`),
@@ -1252,11 +1846,176 @@ export function buildSynergisticWhatIfDeck(
     nonLandCount,
     landCount: landSlotsUsed,
     synergyScore: overallSynergy,
+    powerScore,
+    saltScore,
+    saltRating,
+    estimatedBracket: bracketEst.bracket,
+    estimatedBracketName: bracketEst.name,
+    gameChangersCount: gcCount,
+    tutorsCount: tutorCount,
+    extraTurnsCount: etCount,
+    mldCount,
     avgCmc,
     estimatedValue: estVal,
     roleCounts,
     paddedBasicCount,
     warnings,
+  };
+}
+
+export interface StrongestContenderSummary {
+  commander: CardData;
+  colorIdentity: string[];
+  powerScore: number;
+  synergyScore: number;
+  saltScore: number;
+  saltRating: 'Mild' | 'Spicy' | 'Salty' | 'Extra Salty';
+  estimatedBracket: 1 | 2 | 3 | 4 | 5;
+  estimatedBracketName: 'Exhibition' | 'Core' | 'Upgraded' | 'Optimized' | 'cEDH';
+  avgCmc: number;
+  estimatedValue: number;
+  totalCards: number;
+  objectiveScore: number;
+}
+
+export interface StrongestDeckSearchResult {
+  best: BuiltWhatIfDeckResult;
+  contenders: StrongestContenderSummary[];
+  evaluatedCount: number;
+}
+
+function computeDeckObjectiveScore(
+  deck: BuiltWhatIfDeckResult,
+  opt?: BuilderOptimizationConfig
+): number {
+  const powerFocus = opt?.powerFocus ?? 'strongest';
+  const saltPref = opt?.saltPreference ?? 'any';
+  const bracketTarget = opt?.bracketTarget ?? 'any';
+
+  let score: number;
+  switch (powerFocus) {
+    case 'synergy':
+      score = deck.synergyScore * 0.65 + deck.powerScore * 0.35;
+      break;
+    case 'fast-curve':
+      score =
+        deck.powerScore * 0.45 +
+        Math.max(0, 100 - deck.avgCmc * 22) * 0.35 +
+        deck.synergyScore * 0.2;
+      break;
+    case 'battlecruiser':
+      score =
+        deck.synergyScore * 0.45 +
+        deck.powerScore * 0.35 +
+        Math.min(20, deck.avgCmc * 4.5);
+      break;
+    case 'budget':
+      score =
+        deck.powerScore * 0.42 +
+        deck.synergyScore * 0.38 +
+        Math.max(0, 20 - deck.estimatedValue / 25);
+      break;
+    case 'high-value':
+      score =
+        deck.powerScore * 0.48 +
+        deck.synergyScore * 0.27 +
+        Math.min(25, Math.log10(Math.max(10, deck.estimatedValue)) * 7.5);
+      break;
+    case 'strongest':
+    default:
+      score =
+        deck.powerScore * 0.62 +
+        deck.synergyScore * 0.28 +
+        Math.max(0, 100 - deck.avgCmc * 18) * 0.1;
+      break;
+  }
+
+  if (saltPref === 'high') {
+    score += Math.min(24, deck.saltScore * 0.42);
+  } else if (saltPref === 'low') {
+    score -= Math.min(28, deck.saltScore * 0.75);
+  } else if (saltPref === 'medium') {
+    score -= Math.abs(deck.saltScore - 26) * 0.35;
+  }
+
+  if (bracketTarget !== 'any') {
+    const diff = deck.estimatedBracket - bracketTarget;
+    if (diff > 0) {
+      score -= diff * 22;
+    } else if (diff < 0) {
+      score -= Math.abs(diff) * 7;
+    }
+  }
+
+  // Strongly prefer complete 100-card decks over partial decks
+  if (deck.totalCards < 100) {
+    const frac = deck.totalCards / 100;
+    score *= frac * frac;
+  }
+
+  return Math.round(score * 10) / 10;
+}
+
+/**
+ * Evaluate the top owned Commanders matching all active constraints (pool mode,
+ * off-limits cards, color constraint, bracket, salt, power focus) by actually building
+ * full 100-card candidate decks and returning the strongest overall deck + top contenders!
+ */
+export function findStrongestPossibleDeck(
+  pool: OwnedPoolItem[],
+  options: BuildWhatIfOptions = {},
+  maxCandidates = 18
+): StrongestDeckSearchResult | null {
+  const ranked = rankOwnedCommanders(pool, options.opt);
+  if (ranked.length === 0) return null;
+
+  const fullPoolRecs = ranked.filter((r) => r.canFill100);
+  const sourceRecs = fullPoolRecs.length > 0 ? fullPoolRecs : ranked;
+
+  // Combine top overall ranked + top raw powerEstimate commanders so goodstuff powerhouses aren't missed
+  const byPower = [...sourceRecs].sort((a, b) => b.powerEstimate - a.powerEstimate);
+  const candidateMap = new Map<string, CommanderRecommendation>();
+  for (const r of sourceRecs.slice(0, Math.ceil(maxCandidates * 0.72))) {
+    candidateMap.set(r.card.id, r);
+  }
+  for (const r of byPower) {
+    if (candidateMap.size >= maxCandidates) break;
+    if (!candidateMap.has(r.card.id)) candidateMap.set(r.card.id, r);
+  }
+
+  const evaluated: { deck: BuiltWhatIfDeckResult; objectiveScore: number }[] = [];
+  for (const rec of candidateMap.values()) {
+    const deck = buildSynergisticWhatIfDeck(rec.card, pool, options);
+    const objectiveScore = computeDeckObjectiveScore(deck, options.opt);
+    evaluated.push({ deck, objectiveScore });
+  }
+
+  if (evaluated.length === 0) return null;
+
+  evaluated.sort(
+    (a, b) =>
+      b.objectiveScore - a.objectiveScore ||
+      b.deck.powerScore - a.deck.powerScore ||
+      b.deck.synergyScore - a.deck.synergyScore
+  );
+
+  return {
+    best: evaluated[0].deck,
+    contenders: evaluated.slice(0, 6).map(({ deck, objectiveScore }) => ({
+      commander: deck.commander,
+      colorIdentity: deck.colorIdentity,
+      powerScore: deck.powerScore,
+      synergyScore: deck.synergyScore,
+      saltScore: deck.saltScore,
+      saltRating: deck.saltRating,
+      estimatedBracket: deck.estimatedBracket,
+      estimatedBracketName: deck.estimatedBracketName,
+      avgCmc: deck.avgCmc,
+      estimatedValue: deck.estimatedValue,
+      totalCards: deck.totalCards,
+      objectiveScore,
+    })),
+    evaluatedCount: evaluated.length,
   };
 }
 
