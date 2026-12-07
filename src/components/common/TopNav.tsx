@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Layers,
   Swords,
+  Flame,
   Search,
   Heart,
   Home,
@@ -33,6 +34,7 @@ export const TopNav: React.FC<TopNavProps> = ({
     { id: 'home', label: 'Home', shortLabel: 'Home', icon: <Home className="w-4 h-4" /> },
     { id: 'collection', label: 'Collection', shortLabel: 'Cards', icon: <Layers className="w-4 h-4" />, badge: collectionCount },
     { id: 'decks', label: 'Commander Decks', shortLabel: 'Decks', icon: <Swords className="w-4 h-4" />, badge: decksCount },
+    { id: 'arena', label: 'Battle Arena', shortLabel: 'Arena', icon: <Flame className="w-4 h-4" /> },
     { id: 'explorer', label: 'Commander Search', shortLabel: 'Search', icon: <Search className="w-4 h-4" /> },
     { id: 'wantlist', label: 'Want List', shortLabel: 'Want', icon: <Heart className="w-4 h-4" />, badge: wantListCount },
   ];
@@ -92,7 +94,7 @@ export const TopNav: React.FC<TopNavProps> = ({
 
       {/* Mobile Bottom Tab Navigation Bar */}
       <nav className="md:hidden fixed bottom-0 inset-x-0 z-40 border-t-2 border-[#6e5018] bg-gradient-to-b from-[#3b2413] to-[#1f130a] pb-safe">
-        <div className="grid grid-cols-5 h-14">
+        <div className="grid grid-cols-6 h-14">
           {navItems.map((item) => {
             const active = activeTab === item.id;
             return (

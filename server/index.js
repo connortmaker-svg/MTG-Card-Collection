@@ -2919,8 +2919,13 @@ app.post('/api/arena/start', async (req, res) => {
   }
 });
 
-// Redirect /arena -> /arena/ so relative assets (style.css, app.js, api/...) always resolve under /arena/
-app.get('/arena', (_req, res) => res.redirect(302, '/arena/'));
+// Redirect ONLY exact /arena (no trailing slash) -> /arena/ so relative assets resolve cleanly without looping!
+app.use((req, res, next) => {
+  if (req.originalUrl === '/arena') {
+    return res.redirect(302, '/arena/');
+  }
+  return next();
+});
 
 // Reverse-proxy /arena/* -> local Forge Arena sidecar (protects Arena behind VAULT_PASSWORD too!)
 app.use('/arena', (req, res) => {

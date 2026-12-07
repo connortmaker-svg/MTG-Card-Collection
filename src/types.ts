@@ -123,7 +123,7 @@ export interface VaultData {
   wantList: WantListItem[];
 }
 
-export type ActiveTab = 'home' | 'collection' | 'decks' | 'explorer' | 'wantlist';
+export type ActiveTab = 'home' | 'collection' | 'decks' | 'arena' | 'explorer' | 'wantlist';
 
 export interface ArchidektCardMeta {
   salt: number;

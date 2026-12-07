@@ -28,6 +28,9 @@ const CollectionView = lazy(() =>
 const DecksView = lazy(() =>
   import('./views/DecksView').then((m) => ({ default: m.DecksView }))
 );
+const ArenaView = lazy(() =>
+  import('./views/ArenaView').then((m) => ({ default: m.ArenaView }))
+);
 const ExplorerView = lazy(() =>
   import('./views/ExplorerView').then((m) => ({ default: m.ExplorerView }))
 );
@@ -126,6 +129,7 @@ export function App() {
   const [scannerOpen, setScannerOpen] = useState(false);
   const [validateDeckTarget, setValidateDeckTarget] = useState<CommanderDeck | null>(null);
   const [validateCollectionMode, setValidateCollectionMode] = useState(false);
+  const [arenaInitialDeck, setArenaInitialDeck] = useState<CommanderDeck | null>(null);
   const [cardMeta, setCardMeta] = useState<Record<string, ArchidektCardMeta>>({});
 
   // Global Card Inspector / Printings Modal State
@@ -766,6 +770,16 @@ export function App() {
                   setValidateDeckTarget(deck);
                   setScannerOpen(true);
                 }}
+                onOpenBattleArena={(deck) => {
+                  setArenaInitialDeck(deck || null);
+                  setActiveTab('arena');
+                }}
+              />
+            ) : activeTab === 'arena' ? (
+              <ArenaView
+                decks={vault.decks}
+                initialDeck={arenaInitialDeck}
+                onClearInitialDeck={() => setArenaInitialDeck(null)}
               />
             ) : activeTab === 'explorer' ? (
               <ExplorerView
