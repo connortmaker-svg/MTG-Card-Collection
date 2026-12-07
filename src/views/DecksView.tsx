@@ -98,6 +98,7 @@ interface DecksViewProps {
   onSendMissingToWantList: (deck: CommanderDeck, missing: { entry: DeckCardEntry; needed: number }[]) => Promise<number>;
   onAddDeckToCollection: (deck: CommanderDeck) => Promise<number>;
   onOpenDeckValidator?: (deck: CommanderDeck) => void;
+  onOpenScanPhysicalDeck?: (targetDeck?: CommanderDeck | null) => void;
   onOpenBattleArena?: (deck?: CommanderDeck | null) => void;
 }
 
@@ -417,6 +418,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
   onSendMissingToWantList,
   onAddDeckToCollection,
   onOpenDeckValidator,
+  onOpenScanPhysicalDeck,
   onOpenBattleArena,
 }) => {
   const [galleryTab, setGalleryTab] = useState<DeckKind>('collection');
@@ -1103,6 +1105,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
           onDeleteDeck={onDeleteDeck}
           onOpenArchidektImport={onOpenArchidektImport}
           onOpenSynergyBuilder={() => setSynergyBuilderOpen(true)}
+          onOpenScanPhysicalDeck={() => onOpenScanPhysicalDeck?.(null)}
           onOpenBattleArena={() => onOpenBattleArena?.(null)}
         />
         {synergyBuilderOpen && (
@@ -1253,6 +1256,17 @@ export const DecksView: React.FC<DecksViewProps> = ({
               >
                 <GitBranch className="w-3.5 h-3.5" />
                 APPLY TO PHYSICAL
+              </button>
+            )}
+
+            {!isSandbox && onOpenScanPhysicalDeck && (
+              <button
+                onClick={() => onOpenScanPhysicalDeck(activeDeck)}
+                title="Scan physical paper cards straight into this deck with your camera"
+                className="arena-btn-secondary px-3 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <Camera className="w-3.5 h-3.5 text-[#f3dc8f]" />
+                Scan Cards In
               </button>
             )}
 

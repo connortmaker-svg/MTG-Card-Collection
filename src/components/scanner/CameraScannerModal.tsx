@@ -32,11 +32,19 @@ import {
   Volume2,
   VolumeX,
   Zap,
+  Crown,
 } from 'lucide-react';
 import { createWorker, type Worker as TesseractWorker } from 'tesseract.js';
 import { api } from '../../api';
-import type { CardData, CollectionEntry, CommanderDeck } from '../../types';
-import { formatUsd, getOwnershipSummary, isBasicLand } from '../../utils/mtg';
+import type { CardData, CollectionEntry, CommanderDeck, DeckCardEntry } from '../../types';
+import {
+  allowsMultipleCopies,
+  canBeCommander,
+  formatUsd,
+  getOwnershipSummary,
+  getPrimaryCardType,
+  isBasicLand,
+} from '../../utils/mtg';
 import {
   analyzeCameraFrame,
   captureCardCropBase64,
@@ -91,6 +99,19 @@ interface CameraScannerModalProps {
   validateDeck?: CommanderDeck | null;
   /** Optional: open scanner in Collection Validation mode to verify your entire collection */
   validateCollection?: boolean;
+  /** Optional: open scanner in Physical Deck Builder mode to scan a brand-new physical deck */
+  buildPhysicalDeckMode?: boolean;
+  /** Optional: scan cards directly into an existing physical deck */
+  buildPhysicalDeckTarget?: CommanderDeck | null;
+  /** Save handler invoked when committing a scanned Physical Deck */
+  onSaveScannedPhysicalDeck?: (payload: {
+    targetDeckId?: string | null;
+    name: string;
+    coverArt: string;
+    cards: DeckCardEntry[];
+    collectionSync: 'ensure' | 'add-all' | 'none';
+    totalPaidUsd?: number | null;
+  }) => Promise<void>;
 }
 
 interface CandidateMatch {
@@ -105,6 +126,7 @@ interface BulkQueueItem {
   card: CardData;
   isFoil: boolean;
   quantity: number;
+  isCommander?: boolean;
 }
 
 export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
@@ -116,8 +138,12 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   onInspectCard,
   validateDeck = null,
   validateCollection = false,
+  buildPhysicalDeckMode = false,
+  buildPhysicalDeckTarget = null,
+  onSaveScannedPhysicalDeck,
 }) => {
   const isDeckValidateMode = Boolean(validateDeck || validateCollection);
+  const isDeckBuildMode = !isDeckValidateMode && Boolean(buildPhysicalDeckMode || buildPhysicalDeckTarget);
   const auditLabel = validateDeck ? validateDeck.name : 'Collection';
   const [mode, setMode] = useState<'camera' | 'upload'>('camera');
   const [scanWorkflow, setScanWorkflow] = useState<'single' | 'bulk'>('bulk');
@@ -350,6 +376,57 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const [bulkError, setBulkError] = useState<string | null>(null);
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
   const [bulkSuccessBanner, setBulkSuccessBanner] = useState<string | null>(null);
+
+  // Build Physical Deck Scanner state (when scanning cards directly into a new or existing Physical Deck)
+  const [deckBuildName, setDeckBuildName] = useState('');
+  const [deckBuildNameEdited, setDeckBuildNameEdited] = useState(false);
+  const [deckBuildSync, setDeckBuildSync] = useState<'ensure' | 'add-all' | 'none'>('ensure');
+  const [deckBuildDuplicateNotice, setDeckBuildDuplicateNotice] = useState<{
+    card: CardData;
+    isFoil: boolean;
+    source: 'queue' | 'deck';
+  } | null>(null);
+
+  const existingTargetDeckCount = useMemo(
+    () =>
+      buildPhysicalDeckTarget
+        ? buildPhysicalDeckTarget.cards.reduce(
+            (sum, e) => (e.isMaybeboard ? sum : sum + e.quantity),
+            0
+          )
+        : 0,
+    [buildPhysicalDeckTarget]
+  );
+
+  const existingTargetDeckHasCommander = useMemo(
+    () =>
+      Boolean(
+        buildPhysicalDeckTarget?.cards.some((e) => !e.isMaybeboard && e.isCommander)
+      ),
+    [buildPhysicalDeckTarget]
+  );
+
+  const existingTargetSingletonKeys = useMemo(() => {
+    const keys = new Set<string>();
+    if (!buildPhysicalDeckTarget) return keys;
+    for (const e of buildPhysicalDeckTarget.cards) {
+      if (e.isMaybeboard) continue;
+      if (e.card.oracleId) keys.add(`o:${e.card.oracleId}`);
+      keys.add(`n:${(e.card.name || '').trim().toLowerCase()}`);
+    }
+    return keys;
+  }, [buildPhysicalDeckTarget]);
+
+  // Keep scanWorkflow locked to 'bulk' and reset deck build form state when opening in Build Physical Deck mode
+  useEffect(() => {
+    if (!open || !isDeckBuildMode) return;
+    setScanWorkflow('bulk');
+    setDeckBuildName(buildPhysicalDeckTarget?.name || '');
+    setDeckBuildNameEdited(Boolean(buildPhysicalDeckTarget));
+    setDeckBuildDuplicateNotice(null);
+    setBulkError(null);
+    setBulkSuccessBanner(null);
+  }, [open, isDeckBuildMode, buildPhysicalDeckTarget?.id]);
 
   const parsedBulkQty = useMemo(() => {
     const n = Math.floor(Number(bulkQtyInput));
@@ -1434,25 +1511,108 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     }
   }, [calibration, preferredSet, refreshMossStats, runSequentialOcrWithCalib, selectedDeviceId, torchOn, verifyTarget]);
 
+  const bulkQueueRef = useRef<BulkQueueItem[]>([]);
+  bulkQueueRef.current = bulkQueue;
+
   // Bulk queue helper (placed above scanSourceElement so Quick Sling can auto-queue verified hits)
-  const queueBulkCard = useCallback((card: CardData, isFoil: boolean, count = 1) => {
-    const addCount = Math.max(1, Math.min(999, Math.floor(count) || 1));
-    const key = `${card.id}:${isFoil ? 'f' : 'n'}`;
-    setBulkQueue((prev) => {
-      const idx = prev.findIndex((item) => item.key === key);
-      if (idx !== -1) {
-        const next = [...prev];
-        next[idx] = { ...next[idx], quantity: next[idx].quantity + addCount };
-        return next;
+  const queueBulkCard = useCallback(
+    (card: CardData, isFoil: boolean, count = 1, forceAllowDuplicate = false): 'added' | 'duplicate' => {
+      const addCount = Math.max(1, Math.min(999, Math.floor(count) || 1));
+      const key = `${card.id}:${isFoil ? 'f' : 'n'}`;
+      const nameLow = (card.name || '').trim().toLowerCase();
+
+      // In Build Physical Deck mode, guard against accidental double-scanning of Commander singletons!
+      if (isDeckBuildMode && !forceAllowDuplicate && !allowsMultipleCopies(card)) {
+        const inQueue = bulkQueueRef.current.some(
+          (it) =>
+            it.card.id === card.id ||
+            (card.oracleId && it.card.oracleId === card.oracleId) ||
+            it.card.name.trim().toLowerCase() === nameLow
+        );
+        const inTargetDeck =
+          (card.oracleId ? existingTargetSingletonKeys.has(`o:${card.oracleId}`) : false) ||
+          existingTargetSingletonKeys.has(`n:${nameLow}`);
+        if (inQueue || inTargetDeck) {
+          setDeckBuildDuplicateNotice({
+            card,
+            isFoil,
+            source: inQueue ? 'queue' : 'deck',
+          });
+          return 'duplicate';
+        }
       }
-      return [{ key, card, isFoil, quantity: addCount }, ...prev];
-    });
-    if (card.setCode) setLastDetectedSet(card.setCode);
-    setBulkError(null);
-    setBulkSuccessBanner(null);
-    setJustAddedId(`${card.id}-${isFoil ? 'f' : 'n'}`);
-    window.setTimeout(() => setJustAddedId(null), 900);
-  }, []);
+
+      setDeckBuildDuplicateNotice(null);
+
+      let autoAssignedCommander = false;
+      setBulkQueue((prev) => {
+        const idx = prev.findIndex((item) => item.key === key);
+        if (idx !== -1) {
+          const next = [...prev];
+          next[idx] = { ...next[idx], quantity: next[idx].quantity + addCount };
+          return next;
+        }
+        const alreadyHasCmdr =
+          existingTargetDeckHasCommander || prev.some((it) => Boolean(it.isCommander));
+        const shouldMarkCmdr = isDeckBuildMode && !alreadyHasCmdr && canBeCommander(card);
+        if (shouldMarkCmdr) autoAssignedCommander = true;
+        return [
+          {
+            key,
+            card,
+            isFoil,
+            quantity: shouldMarkCmdr ? 1 : addCount,
+            isCommander: shouldMarkCmdr,
+          },
+          ...prev,
+        ];
+      });
+
+      if (autoAssignedCommander && !buildPhysicalDeckTarget && !deckBuildNameEdited) {
+        setDeckBuildName(card.name.split(',')[0].trim());
+      }
+
+      if (card.setCode) setLastDetectedSet(card.setCode);
+      setBulkError(null);
+      setBulkSuccessBanner(null);
+      setJustAddedId(`${card.id}-${isFoil ? 'f' : 'n'}`);
+      window.setTimeout(() => setJustAddedId(null), 900);
+      return 'added';
+    },
+    [
+      isDeckBuildMode,
+      existingTargetSingletonKeys,
+      existingTargetDeckHasCommander,
+      buildPhysicalDeckTarget,
+      deckBuildNameEdited,
+    ]
+  );
+
+  const toggleBulkItemCommander = useCallback(
+    (key: string) => {
+      setBulkQueue((prev) => {
+        const target = prev.find((it) => it.key === key);
+        if (!target) return prev;
+        const turningOn = !target.isCommander;
+        const currentCmdrCount = prev.filter((it) => it.isCommander).length;
+        return prev.map((it) => {
+          if (it.key === key) {
+            return {
+              ...it,
+              isCommander: turningOn,
+              quantity: turningOn ? 1 : it.quantity,
+            };
+          }
+          // Allow up to 2 commanders (Partner / Background); if already 2, demote oldest when turning on a new one
+          if (turningOn && currentCmdrCount >= 2 && it.isCommander) {
+            return { ...it, isCommander: false };
+          }
+          return it;
+        });
+      });
+    },
+    []
+  );
 
   // Core Exact-Printing Recognition Protocol:
   //   Stage 0a: Closed-Set Audit Local Visual Match (~15ms, zero OCR, zero network!)
@@ -1541,8 +1701,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           if (isDeckValidateMode) {
             recordDeckScanMatch(card, fromAuto);
           } else if (fromAuto && scanWorkflow === 'bulk' && quickSling) {
-            queueBulkCard(card, false, 1);
-            playAuditPing('exact');
+            const res = queueBulkCard(card, false, 1);
+            playAuditPing(res === 'duplicate' ? 'already-checked' : 'exact');
           }
 
           // Remember manual scan thumb so toggling Slinger ON won't immediately duplicate-scan the same card
@@ -2074,6 +2234,54 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     return parsedBulkTotalPrice / bulkTotalCards;
   }, [parsedBulkTotalPrice, bulkTotalCards]);
 
+  const handleFinishDeckBuildCommit = async () => {
+    if (!onSaveScannedPhysicalDeck || bulkQueue.length === 0 || bulkTotalCards === 0) return;
+    const trimmedName = deckBuildName.trim();
+    const cmdrItem = bulkQueue.find((it) => it.isCommander);
+    const finalName =
+      buildPhysicalDeckTarget?.name ||
+      trimmedName ||
+      (cmdrItem ? cmdrItem.card.name.split(',')[0].trim() : 'Scanned Physical Deck');
+
+    setBulkSubmitting(true);
+    setBulkError(null);
+    try {
+      const deckEntries: DeckCardEntry[] = bulkQueue.map((item) => ({
+        card: item.card,
+        quantity: item.isCommander ? 1 : item.quantity,
+        isFoil: item.isFoil,
+        category: item.isCommander ? 'Commander' : getPrimaryCardType(item.card.typeLine),
+        isCommander: Boolean(item.isCommander),
+        isMaybeboard: false,
+      }));
+
+      const coverArt =
+        cmdrItem?.card.artCrop ||
+        cmdrItem?.card.imageNormal ||
+        bulkQueue[0]?.card.artCrop ||
+        bulkQueue[0]?.card.imageNormal ||
+        '';
+
+      await onSaveScannedPhysicalDeck({
+        targetDeckId: buildPhysicalDeckTarget?.id || null,
+        name: finalName,
+        coverArt,
+        cards: deckEntries,
+        collectionSync: deckBuildSync,
+        totalPaidUsd: deckBuildSync !== 'none' ? parsedBulkTotalPrice : null,
+      });
+
+      setBulkQueue([]);
+      setBulkTotalPriceInput('');
+      setDeckBuildDuplicateNotice(null);
+      onClose();
+    } catch (err) {
+      setBulkError(err instanceof Error ? err.message : 'Failed to save scanned physical deck');
+    } finally {
+      setBulkSubmitting(false);
+    }
+  };
+
   const handleFinishBulkCommit = async () => {
     if (bulkQueue.length === 0 || bulkTotalCards === 0) return;
     if (parsedBulkTotalPrice === null) {
@@ -2355,6 +2563,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             <div className="flex items-center gap-2 min-w-0">
               {isDeckValidateMode ? (
                 <ClipboardCheck className="w-5 h-5 text-[#f3dc8f] shrink-0" />
+              ) : isDeckBuildMode ? (
+                <Layers className="w-5 h-5 text-[#f3dc8f] shrink-0" />
               ) : (
                 <Camera className="w-5 h-5 text-[#f3dc8f] shrink-0" />
               )}
@@ -2363,11 +2573,25 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                   ? validateDeck
                     ? `VERIFY DECK: ${validateDeck.name.toUpperCase()}`
                     : 'VERIFY COLLECTION'
-                  : 'CARD SCANNER'}
+                  : isDeckBuildMode
+                    ? buildPhysicalDeckTarget
+                      ? `SCAN INTO DECK: ${buildPhysicalDeckTarget.name.toUpperCase()}`
+                      : 'SCAN PHYSICAL DECK'
+                    : 'CARD SCANNER'}
               </h2>
               {isDeckValidateMode ? (
                 <span className="px-2 py-0.5 rounded-[2px] text-[10px] font-mono-num font-bold border bg-[#2f6e3a] text-white border-[#9fe0a8] shrink-0">
                   {deckTotalVerified}/{deckTotalExpected}
+                </span>
+              ) : isDeckBuildMode ? (
+                <span
+                  className={`px-2 py-0.5 rounded-[2px] text-[10px] font-mono-num font-bold border shrink-0 ${
+                    existingTargetDeckCount + bulkTotalCards === 100
+                      ? 'bg-[#2f6e3a] text-white border-[#9fe0a8]'
+                      : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
+                  }`}
+                >
+                  {existingTargetDeckCount + bulkTotalCards}/100
                 </span>
               ) : (
                 <span
@@ -2421,35 +2645,37 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               </button>
             </div>
 
-            {/* Bulk Stack vs Single Card Workflow Toggle */}
-            <div className="grid grid-cols-2 md:flex rounded-[3px] bg-[#1f130a] border border-[#6e5018] p-0.5">
-              <button
-                type="button"
-                onClick={() => setScanWorkflow('bulk')}
-                className={`px-2 sm:px-2.5 py-1.5 md:py-1 text-[11px] font-arena font-bold tracking-wider rounded-[2px] flex items-center justify-center gap-1 cursor-pointer ${
-                  scanWorkflow === 'bulk'
-                    ? 'bg-gradient-to-b from-[#fff0b8] to-[#c9a24a] text-[#2a1c0d]'
-                    : 'text-[#f0e4c6] hover:text-[#f3dc8f]'
-                }`}
-                title="Scan a stack of cards, then enter one total bulk price to divide evenly across all of them"
-              >
-                <Layers className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">Bulk{bulkTotalCards > 0 ? ` (${bulkTotalCards})` : ''}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setScanWorkflow('single')}
-                className={`px-2 sm:px-2.5 py-1.5 md:py-1 text-[11px] font-arena font-bold tracking-wider rounded-[2px] flex items-center justify-center gap-1 cursor-pointer ${
-                  scanWorkflow === 'single'
-                    ? 'bg-gradient-to-b from-[#fff0b8] to-[#c9a24a] text-[#2a1c0d]'
-                    : 'text-[#f0e4c6] hover:text-[#f3dc8f]'
-                }`}
-                title="Add cards one by one with an individual paid price per card"
-              >
-                <DollarSign className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">Single</span>
-              </button>
-            </div>
+            {/* Bulk Stack vs Single Card Workflow Toggle (hidden in Deck Build / Verify modes) */}
+            {!isDeckBuildMode && !isDeckValidateMode && (
+              <div className="grid grid-cols-2 md:flex rounded-[3px] bg-[#1f130a] border border-[#6e5018] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setScanWorkflow('bulk')}
+                  className={`px-2 sm:px-2.5 py-1.5 md:py-1 text-[11px] font-arena font-bold tracking-wider rounded-[2px] flex items-center justify-center gap-1 cursor-pointer ${
+                    scanWorkflow === 'bulk'
+                      ? 'bg-gradient-to-b from-[#fff0b8] to-[#c9a24a] text-[#2a1c0d]'
+                      : 'text-[#f0e4c6] hover:text-[#f3dc8f]'
+                  }`}
+                  title="Scan a stack of cards, then enter one total bulk price to divide evenly across all of them"
+                >
+                  <Layers className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Bulk{bulkTotalCards > 0 ? ` (${bulkTotalCards})` : ''}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScanWorkflow('single')}
+                  className={`px-2 sm:px-2.5 py-1.5 md:py-1 text-[11px] font-arena font-bold tracking-wider rounded-[2px] flex items-center justify-center gap-1 cursor-pointer ${
+                    scanWorkflow === 'single'
+                      ? 'bg-gradient-to-b from-[#fff0b8] to-[#c9a24a] text-[#2a1c0d]'
+                      : 'text-[#f0e4c6] hover:text-[#f3dc8f]'
+                  }`}
+                  title="Add cards one by one with an individual paid price per card"
+                >
+                  <DollarSign className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Single</span>
+                </button>
+              </div>
+            )}
 
             <button
               type="button"
@@ -2465,7 +2691,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         {confirmCloseOpen && (
           <div className="px-4 py-2.5 bg-[#752718] border-b border-[#c9a24a] flex flex-wrap items-center justify-between gap-2 text-xs text-[#fff4d6]">
             <span className="font-semibold">
-              You still have <strong>{bulkTotalCards} card{bulkTotalCards === 1 ? '' : 's'}</strong> in your Bulk Lot Queue. Close scanner and discard the queue?
+              You still have <strong>{bulkTotalCards} card{bulkTotalCards === 1 ? '' : 's'}</strong> in your{' '}
+              {isDeckBuildMode ? 'Physical Deck Scan Queue' : 'Bulk Lot Queue'}. Close scanner and discard the queue?
             </span>
             <div className="flex items-center gap-2">
               <button
@@ -4190,7 +4417,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                           ) : (
                             <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                           )}
-                          {scanWorkflow === 'bulk' ? `ADD TO STACK (+${parsedBulkQty})` : 'ADD TO COLLECTION'}
+                          {isDeckBuildMode
+                            ? `ADD TO DECK (+${parsedBulkQty})`
+                            : scanWorkflow === 'bulk'
+                              ? `ADD TO STACK (+${parsedBulkQty})`
+                              : 'ADD TO COLLECTION'}
                         </button>
                         <button
                           type="button"
@@ -4378,8 +4609,328 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               ) : null}
             </div>
 
-            {/* BULK LOT QUEUE & EVEN PRICE SPLITTER (in Bulk Mode) OR SESSION HISTORY (in Single Mode) */}
-            {scanWorkflow === 'bulk' ? (
+            {/* PHYSICAL DECK BUILD QUEUE (in Deck Build Mode) OR BULK LOT QUEUE (in Bulk Mode) OR SESSION HISTORY (in Single Mode) */}
+            {isDeckBuildMode ? (
+              <div className="parch-inset p-3.5 space-y-2.5 flex-1 flex flex-col">
+                <div className="flex items-center justify-between gap-2 border-b border-[#a9874f]/60 pb-1.5">
+                  <span className="text-[11px] font-arena font-bold uppercase tracking-wider text-[#4a2c0c] flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 text-[#7a5428]" />
+                    {buildPhysicalDeckTarget ? 'SCANNED CARDS TO ADD' : 'PHYSICAL DECK BUILD QUEUE'}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`text-xs font-mono-num font-black ${
+                        existingTargetDeckCount + bulkTotalCards === 100
+                          ? 'text-[#2f6e3a]'
+                          : existingTargetDeckCount + bulkTotalCards > 100
+                            ? 'text-[#9e2a1e]'
+                            : 'text-[#2b5276]'
+                      }`}
+                    >
+                      {existingTargetDeckCount + bulkTotalCards} / 100
+                    </span>
+                    {bulkQueue.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBulkQueue([]);
+                          setDeckBuildDuplicateNotice(null);
+                        }}
+                        className="text-[10px] font-bold text-[#9e2a1e] hover:underline cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Progress Bar + Deck Name */}
+                <div className="space-y-2">
+                  <div className="h-2 rounded-full bg-[#e6d5ad] border border-[#a9874f] overflow-hidden">
+                    <div
+                      className={`h-full transition-all ${
+                        existingTargetDeckCount + bulkTotalCards === 100
+                          ? 'bg-[#2f6e3a]'
+                          : existingTargetDeckCount + bulkTotalCards > 100
+                            ? 'bg-[#9e2a1e]'
+                            : 'bg-[#2b5276]'
+                      }`}
+                      style={{
+                        width: `${Math.min(100, existingTargetDeckCount + bulkTotalCards)}%`,
+                      }}
+                    />
+                  </div>
+
+                  {buildPhysicalDeckTarget ? (
+                    <div className="rounded-[2px] bg-[#f3e5c0] border border-[#a9874f] px-2.5 py-1.5 text-xs text-[#2a1c0d] flex items-center justify-between gap-2">
+                      <span className="font-bold truncate">
+                        Adding to: {buildPhysicalDeckTarget.name}
+                      </span>
+                      <span className="font-mono-num text-[11px] text-[#5a4325] shrink-0">
+                        {existingTargetDeckCount} + {bulkTotalCards} new
+                      </span>
+                    </div>
+                  ) : (
+                    <div>
+                      <label className="block text-[10px] font-arena font-bold uppercase tracking-wider text-[#4a2c0c] mb-0.5">
+                        PHYSICAL DECK NAME
+                      </label>
+                      <input
+                        type="text"
+                        value={deckBuildName}
+                        onChange={(e) => {
+                          setDeckBuildName(e.target.value);
+                          setDeckBuildNameEdited(true);
+                        }}
+                        placeholder="Auto-filled when you scan a Commander..."
+                        className="parch-input w-full px-2.5 py-1 text-xs font-bold"
+                      />
+                    </div>
+                  )}
+
+                  {/* Active Commander Indicator */}
+                  {(() => {
+                    const queuedCmdrs = bulkQueue.filter((it) => it.isCommander);
+                    const existingCmdrs = (buildPhysicalDeckTarget?.cards || []).filter(
+                      (c) => !c.isMaybeboard && c.isCommander
+                    );
+                    const allCmdrNames = [
+                      ...existingCmdrs.map((c) => c.card.name),
+                      ...queuedCmdrs.map((c) => c.card.name),
+                    ];
+                    return (
+                      <div className="flex items-center justify-between gap-2 text-[11px] px-2 py-1 rounded-[2px] bg-[#efe2be] border border-[#c9a24a]/80">
+                        <span className="flex items-center gap-1 font-bold text-[#4a2c0c] truncate">
+                          <Crown className="w-3.5 h-3.5 text-[#8a6518] shrink-0" />
+                          {allCmdrNames.length > 0 ? (
+                            <span className="truncate">{allCmdrNames.join(' + ')}</span>
+                          ) : (
+                            <span className="italic font-normal text-[#6e5018]">
+                              Scan a Legendary Creature (auto-sets Commander) or click ★ below
+                            </span>
+                          )}
+                        </span>
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                {/* Singleton Duplicate Guard Warning */}
+                {deckBuildDuplicateNotice && (
+                  <div className="rounded-[2px] bg-[#f8e6c8] border border-[#b07d2b] px-2.5 py-1.5 text-[11px] text-[#5a3208] flex items-center justify-between gap-2">
+                    <span className="font-semibold">
+                      <strong>{deckBuildDuplicateNotice.card.name}</strong> is already in{' '}
+                      {deckBuildDuplicateNotice.source === 'queue' ? 'this scan queue' : 'this deck'} (Commander singleton).
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          queueBulkCard(
+                            deckBuildDuplicateNotice.card,
+                            deckBuildDuplicateNotice.isFoil,
+                            1,
+                            true
+                          );
+                        }}
+                        className="px-1.5 py-0.5 rounded-[2px] bg-[#b07d2b] hover:bg-[#8a5e18] text-white font-arena text-[10px] font-bold cursor-pointer"
+                      >
+                        Add Anyway
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeckBuildDuplicateNotice(null)}
+                        className="p-0.5 text-[#5a3208] hover:text-black cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {bulkQueue.length === 0 ? (
+                  <div className="py-5 text-center text-xs italic text-[#5a4325] space-y-1">
+                    <div>Scan each card of your physical deck — Quick Sling auto-queues cards as you drop them!</div>
+                    <div>
+                      Basic lands stack automatically; singleton duplicates are caught so you never double-scan.
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-1 max-h-48 overflow-y-auto pr-1">
+                    {bulkQueue.map((item) => {
+                      const eligibleCmdr = canBeCommander(item.card);
+                      return (
+                        <div
+                          key={item.key}
+                          className={`flex items-center justify-between gap-2 border rounded-[2px] px-2 py-1 text-xs ${
+                            item.isCommander
+                              ? 'bg-[#2a1c0d] border-[#f3dc8f] text-[#f0e4c6]'
+                              : 'bg-[#fbf3dc] border-[#a9874f] text-[#2a1c0d]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <img
+                              src={item.card.imageSmall || item.card.imageNormal}
+                              alt={item.card.name}
+                              className="w-5 h-7 rounded object-cover shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <div className="font-semibold truncate flex items-center gap-1">
+                                {item.isCommander && (
+                                  <Crown className="w-3 h-3 text-[#f3dc8f] shrink-0" />
+                                )}
+                                <span className="truncate">{item.card.name}</span>
+                                {item.isFoil && <span className="text-[#c9a24a]">★</span>}
+                              </div>
+                              <div
+                                className={`text-[10px] font-mono-num ${
+                                  item.isCommander ? 'text-[#e6d5ad]' : 'text-[#5a4325]'
+                                }`}
+                              >
+                                {item.card.setCode} #{item.card.collectorNumber}
+                                {item.isCommander ? ' • Commander' : ''}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            {eligibleCmdr && (
+                              <button
+                                type="button"
+                                onClick={() => toggleBulkItemCommander(item.key)}
+                                title={
+                                  item.isCommander
+                                    ? 'Unmark as Commander'
+                                    : 'Set as Commander'
+                                }
+                                className={`p-1 rounded-[2px] border cursor-pointer ${
+                                  item.isCommander
+                                    ? 'bg-[#c9a24a] border-[#fff0b8] text-[#2a1c0d]'
+                                    : 'bg-[#ead9b1] hover:bg-[#dec792] border-[#a9874f] text-[#5a4325]'
+                                }`}
+                              >
+                                <Crown className="w-3 h-3" />
+                              </button>
+                            )}
+                            {!item.isCommander && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => adjustBulkItemQty(item.key, -1)}
+                                  className="w-5 h-5 rounded-[2px] bg-[#ead9b1] hover:bg-[#dec792] border border-[#a9874f] text-[#2a1c0d] flex items-center justify-center cursor-pointer"
+                                >
+                                  <Minus className="w-3 h-3" />
+                                </button>
+                                <input
+                                  type="number"
+                                  min="1"
+                                  max="99"
+                                  value={item.quantity}
+                                  onChange={(e) => {
+                                    const n = parseInt(e.target.value, 10);
+                                    if (Number.isFinite(n) && n >= 1) {
+                                      setBulkItemExactQty(item.key, n);
+                                    }
+                                  }}
+                                  className="parch-input w-10 px-1 py-0.5 text-center font-mono-num font-bold text-xs text-[#2a1c0d]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => adjustBulkItemQty(item.key, 1)}
+                                  className="w-5 h-5 rounded-[2px] bg-[#2f6e3a] hover:bg-[#3f8b4c] text-white flex items-center justify-center cursor-pointer"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                </button>
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => adjustBulkItemQty(item.key, -item.quantity)}
+                              className={`p-1 cursor-pointer ${
+                                item.isCommander
+                                  ? 'text-[#f0e4c6] hover:text-[#ff9c92]'
+                                  : 'text-[#7c623d] hover:text-[#9e2a1e]'
+                              }`}
+                              title="Remove from deck queue"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Collection Sync + Optional Cost + Save Physical Deck */}
+                <div className="mt-auto pt-2 border-t border-[#a9874f]/60 space-y-2">
+                  <div className="space-y-1">
+                    <label className="block text-[10px] font-arena font-bold uppercase tracking-wider text-[#4a2c0c]">
+                      COLLECTION SYNC
+                    </label>
+                    <select
+                      value={deckBuildSync}
+                      onChange={(e) =>
+                        setDeckBuildSync(e.target.value as 'ensure' | 'add-all' | 'none')
+                      }
+                      className="parch-input w-full px-2 py-1 text-xs font-semibold"
+                    >
+                      <option value="ensure">
+                        Sync missing copies to Collection (Recommended — avoids double-counting)
+                      </option>
+                      <option value="add-all">
+                        Add all scanned cards as new copies to Collection (+{bulkTotalCards})
+                      </option>
+                      <option value="none">
+                        Deck only (all cards are already in my Collection)
+                      </option>
+                    </select>
+                  </div>
+
+                  {deckBuildSync !== 'none' && (
+                    <div className="flex items-center gap-1.5">
+                      <div className="relative flex-1">
+                        <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs font-mono-num font-bold text-[#5a4325]">
+                          $
+                        </span>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={bulkTotalPriceInput}
+                          onChange={(e) => {
+                            setBulkTotalPriceInput(e.target.value);
+                            setBulkError(null);
+                          }}
+                          placeholder="Optional total paid for deck (leave blank to skip)"
+                          className="parch-input w-full pl-6 pr-2 py-1 text-xs font-mono-num font-bold"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {bulkError && (
+                    <div className="text-[11px] font-semibold text-[#9e2a1e]">{bulkError}</div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleFinishDeckBuildCommit}
+                    disabled={bulkTotalCards === 0 || bulkSubmitting}
+                    className="w-full arena-btn-primary py-2 text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
+                  >
+                    {bulkSubmitting ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Check className="w-3.5 h-3.5" />
+                    )}
+                    {buildPhysicalDeckTarget
+                      ? `ADD ${bulkTotalCards} SCANNED CARD${bulkTotalCards === 1 ? '' : 'S'} TO DECK (${existingTargetDeckCount + bulkTotalCards}/100)`
+                      : `SAVE PHYSICAL DECK (${bulkTotalCards} CARD${bulkTotalCards === 1 ? '' : 'S'})`}
+                  </button>
+                </div>
+              </div>
+            ) : scanWorkflow === 'bulk' ? (
               <div className="parch-inset p-3.5 space-y-2.5 flex-1 flex flex-col">
                 <div className="flex items-center justify-between gap-2 border-b border-[#a9874f]/60 pb-1.5">
                   <span className="text-[11px] font-arena font-bold uppercase tracking-wider text-[#4a2c0c] flex items-center gap-1.5">

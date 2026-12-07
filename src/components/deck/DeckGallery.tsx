@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Swords, Plus, Link2, Trash2, Crown, X, FlaskConical, GitBranch, Wand2 } from 'lucide-react';
+import { Swords, Plus, Link2, Trash2, Crown, X, FlaskConical, GitBranch, Wand2, Camera } from 'lucide-react';
 import type { ArchidektCardMeta, CollectionEntry, CommanderDeck, DeckKind } from '../../types';
 import { ColorIdentityPips } from '../common/ManaCost';
 import { buildDeckOwnershipPools, computeDeckStats, formatUsd, getDeckKind } from '../../utils/mtg';
@@ -16,6 +16,7 @@ interface DeckGalleryProps {
   onDeleteDeck: (deckId: string) => Promise<void>;
   onOpenArchidektImport: () => void;
   onOpenSynergyBuilder: () => void;
+  onOpenScanPhysicalDeck: () => void;
   onOpenBattleArena: () => void;
 }
 
@@ -41,6 +42,7 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
   onDeleteDeck,
   onOpenArchidektImport,
   onOpenSynergyBuilder,
+  onOpenScanPhysicalDeck,
   onOpenBattleArena,
 }) => {
   const [newDeckModal, setNewDeckModal] = useState(false);
@@ -112,11 +114,19 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
             AUTO-BUILD WHAT-IF
           </button>
           <button
-            onClick={onOpenArchidektImport}
+            onClick={onOpenScanPhysicalDeck}
+            title="Build a brand-new Physical Commander Deck by scanning each card with your camera"
             className="arena-btn-cyan px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
           >
-            <Link2 className="w-4 h-4" />
-            IMPORT COMMANDER DECK
+            <Camera className="w-4 h-4" />
+            SCAN PHYSICAL DECK
+          </button>
+          <button
+            onClick={onOpenArchidektImport}
+            className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+          >
+            <Link2 className="w-4 h-4 text-[#f3dc8f]" />
+            IMPORT DECK
           </button>
           <button
             onClick={() => {
@@ -207,6 +217,15 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
             </p>
           </div>
           <div className="flex flex-wrap justify-center gap-3 pt-2">
+            {galleryTab === 'collection' && (
+              <button
+                onClick={onOpenScanPhysicalDeck}
+                className="arena-btn-cyan px-5 py-2.5 text-xs flex items-center gap-2 cursor-pointer"
+              >
+                <Camera className="w-4 h-4" />
+                SCAN PHYSICAL DECK WITH CAMERA
+              </button>
+            )}
             {galleryTab === 'sandbox' && (
               <button
                 onClick={onOpenSynergyBuilder}

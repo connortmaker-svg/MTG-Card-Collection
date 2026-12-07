@@ -129,6 +129,8 @@ export function App() {
   const [scannerOpen, setScannerOpen] = useState(false);
   const [validateDeckTarget, setValidateDeckTarget] = useState<CommanderDeck | null>(null);
   const [validateCollectionMode, setValidateCollectionMode] = useState(false);
+  const [buildPhysicalDeckMode, setBuildPhysicalDeckMode] = useState(false);
+  const [buildPhysicalDeckTarget, setBuildPhysicalDeckTarget] = useState<CommanderDeck | null>(null);
   const [arenaInitialDeck, setArenaInitialDeck] = useState<CommanderDeck | null>(null);
   const [cardMeta, setCardMeta] = useState<Record<string, ArchidektCardMeta>>({});
 
@@ -344,6 +346,117 @@ export function App() {
     setActiveTab('decks');
     flashToast(`Created synergistic What-If deck "${res.deck.name}"!`);
     return res.deck;
+  };
+
+  const handleSaveScannedPhysicalDeck = async (payload: {
+    targetDeckId?: string | null;
+    name: string;
+    coverArt: string;
+    cards: DeckCardEntry[];
+    collectionSync: 'ensure' | 'add-all' | 'none';
+    totalPaidUsd?: number | null;
+  }) => {
+    const existingDeck = payload.targetDeckId
+      ? vault.decks.find((d) => d.id === payload.targetDeckId) || null
+      : null;
+
+    // 1. Merge scanned cards with existing deck cards (if appending) or start fresh
+    const mergedCards: DeckCardEntry[] = existingDeck
+      ? existingDeck.cards.map((e) => ({ ...e }))
+      : [];
+
+    for (const incoming of payload.cards) {
+      const idx = mergedCards.findIndex(
+        (e) =>
+          !e.isMaybeboard &&
+          e.card.id === incoming.card.id &&
+          Boolean(e.isFoil) === Boolean(incoming.isFoil)
+      );
+      if (idx !== -1) {
+        const prev = mergedCards[idx];
+        const nextIsCmdr = prev.isCommander || incoming.isCommander;
+        mergedCards[idx] = {
+          ...prev,
+          quantity: nextIsCmdr ? 1 : prev.quantity + incoming.quantity,
+          isCommander: nextIsCmdr,
+          category: nextIsCmdr ? 'Commander' : prev.category,
+        };
+      } else {
+        mergedCards.push({ ...incoming });
+      }
+    }
+
+    // 2. Sync scanned cards into the user's Collection according to chosen sync mode
+    let syncedAddedCount = 0;
+    if (payload.collectionSync === 'add-all') {
+      const byId = new Map<string, { card: CardData; quantity: number; foilQuantity: number }>();
+      for (const entry of payload.cards) {
+        const cur = byId.get(entry.card.id) || { card: entry.card, quantity: 0, foilQuantity: 0 };
+        if (entry.isFoil) cur.foilQuantity += entry.quantity;
+        else cur.quantity += entry.quantity;
+        byId.set(entry.card.id, cur);
+      }
+      const items = [...byId.values()].filter((i) => i.quantity + i.foilQuantity > 0);
+      if (items.length > 0) {
+        const colRes = await api.bulkAddCollectionItems(items, payload.totalPaidUsd ?? null);
+        setVault((prev) => ({ ...prev, collection: colRes.collection }));
+        syncedAddedCount = colRes.addedCount;
+      }
+    } else if (payload.collectionSync === 'ensure') {
+      // Ensure Collection owns at least the printing quantities needed by this physical deck (no double-counting!)
+      const neededById = new Map<string, { card: CardData; normal: number; foil: number }>();
+      for (const entry of mergedCards) {
+        if (entry.isMaybeboard) continue;
+        const cur = neededById.get(entry.card.id) || { card: entry.card, normal: 0, foil: 0 };
+        if (entry.isFoil) cur.foil += entry.quantity;
+        else cur.normal += entry.quantity;
+        neededById.set(entry.card.id, cur);
+      }
+      const deltaItems: { card: CardData; quantity: number; foilQuantity: number }[] = [];
+      for (const [cardId, need] of neededById.entries()) {
+        const owned = vault.collection[cardId];
+        const addNormal = Math.max(0, need.normal - (owned?.quantity || 0));
+        const addFoil = Math.max(0, need.foil - (owned?.foilQuantity || 0));
+        if (addNormal > 0 || addFoil > 0) {
+          deltaItems.push({ card: need.card, quantity: addNormal, foilQuantity: addFoil });
+        }
+      }
+      if (deltaItems.length > 0) {
+        const colRes = await api.bulkAddCollectionItems(deltaItems, payload.totalPaidUsd ?? null);
+        setVault((prev) => ({ ...prev, collection: colRes.collection }));
+        syncedAddedCount = colRes.addedCount;
+      }
+    }
+
+    // 3. Create or update the Physical Deck
+    const scannedTotal = payload.cards.reduce((s, e) => s + e.quantity, 0);
+    if (existingDeck) {
+      const patch: Partial<CommanderDeck> = { cards: mergedCards };
+      if (!existingDeck.coverArt && payload.coverArt) {
+        patch.coverArt = payload.coverArt;
+      }
+      const res = await api.updateDeck(existingDeck.id, patch);
+      setVault((prev) => ({ ...prev, decks: res.decks }));
+      setSelectedDeckId(existingDeck.id);
+      setActiveTab('decks');
+      const syncSuffix =
+        syncedAddedCount > 0 ? ` (+${syncedAddedCount} synced to Collection)` : '';
+      flashToast(`Added ${scannedTotal} scanned cards to "${existingDeck.name}"${syncSuffix}!`);
+    } else {
+      const res = await api.createDeck({
+        name: payload.name,
+        kind: 'collection',
+        description: `Built by scanning ${scannedTotal} physical cards with the Camera Scanner.`,
+        coverArt: payload.coverArt,
+        cards: mergedCards,
+      });
+      setVault((prev) => ({ ...prev, decks: res.decks }));
+      setSelectedDeckId(res.deck.id);
+      setActiveTab('decks');
+      const syncSuffix =
+        syncedAddedCount > 0 ? ` & synced ${syncedAddedCount} new cards to Collection` : '';
+      flashToast(`Created Physical Deck "${res.deck.name}" (${scannedTotal} cards)${syncSuffix}!`);
+    }
   };
 
   const handleUpdateDeck = async (deckId: string, patch: Partial<CommanderDeck>) => {
@@ -744,11 +857,15 @@ export function App() {
                 onOpenCameraScanner={() => {
                   setValidateDeckTarget(null);
                   setValidateCollectionMode(false);
+                  setBuildPhysicalDeckMode(false);
+                  setBuildPhysicalDeckTarget(null);
                   setScannerOpen(true);
                 }}
                 onOpenCollectionValidator={() => {
                   setValidateDeckTarget(null);
                   setValidateCollectionMode(true);
+                  setBuildPhysicalDeckMode(false);
+                  setBuildPhysicalDeckTarget(null);
                   setScannerOpen(true);
                 }}
                 onOpenArchidektImport={() => setArchidektOpen(true)}
@@ -776,7 +893,16 @@ export function App() {
                 onAddDeckToCollection={handleAddDeckToCollection}
                 onOpenDeckValidator={(deck) => {
                   setValidateCollectionMode(false);
+                  setBuildPhysicalDeckMode(false);
+                  setBuildPhysicalDeckTarget(null);
                   setValidateDeckTarget(deck);
+                  setScannerOpen(true);
+                }}
+                onOpenScanPhysicalDeck={(targetDeck) => {
+                  setValidateDeckTarget(null);
+                  setValidateCollectionMode(false);
+                  setBuildPhysicalDeckMode(true);
+                  setBuildPhysicalDeckTarget(targetDeck || null);
                   setScannerOpen(true);
                 }}
                 onOpenBattleArena={(deck) => {
@@ -864,13 +990,18 @@ export function App() {
             collection={vault.collection}
             validateDeck={validateDeckTarget}
             validateCollection={validateCollectionMode}
+            buildPhysicalDeckMode={buildPhysicalDeckMode}
+            buildPhysicalDeckTarget={buildPhysicalDeckTarget}
             onClose={() => {
               setScannerOpen(false);
               setValidateDeckTarget(null);
               setValidateCollectionMode(false);
+              setBuildPhysicalDeckMode(false);
+              setBuildPhysicalDeckTarget(null);
             }}
             onAddCollection={handleQuickAddCollection}
             onBulkAddCollection={handleBulkAddScannedItems}
+            onSaveScannedPhysicalDeck={handleSaveScannedPhysicalDeck}
             onInspectCard={(card, tab = 'printings') => setInspected({ card, tab })}
           />
         )}
