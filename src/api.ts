@@ -314,38 +314,13 @@ export const api = {
       body: JSON.stringify({ items, totalCost }),
     }),
 
-  // Battle Arena (Forge AI + Human tabletop sidecar)
+  // Battle Arena (Browser-native Ironsmith WebAssembly engine)
   getArenaStatus: () =>
-    apiJson<{ ok: boolean; online: boolean; games: number; arenaUrl: string }>('/api/arena/status'),
-
-  getArenaPrecons: () =>
     apiJson<{
       ok: boolean;
-      decks: { id: string; name: string; group: string }[];
-    }>('/api/arena/precons'),
-
-  startArenaMatch: (payload: {
-    seats: {
-      source: 'vault' | 'precon' | 'random';
-      deckId?: string;
-      preconId?: string;
-      controller: 'human' | 'forge_ai';
-      name?: string;
-    }[];
-    format?: 'auto' | 'commander' | 'constructed';
-    startingLife?: number;
-    forgeAiDelayMs?: number;
-  }) =>
-    apiJson<{
-      ok: boolean;
-      gameId: string;
-      hostKey: string;
-      format: string;
-      viewerPath: string;
-      seats: { seat: number; name: string; controller: string; deck?: { name: string; missing_cards?: string[] } }[];
-      missingCardsBySeat: { seat: number; deckName: string; missing: string[] }[];
-    }>('/api/arena/start', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+      ready: boolean;
+      engine: string;
+      version: string;
+      arenaUrl: string;
+    }>('/api/arena/status'),
 };

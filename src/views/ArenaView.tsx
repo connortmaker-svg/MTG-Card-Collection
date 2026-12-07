@@ -1,17 +1,20 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Flame,
+  Swords,
+  Play,
   Plus,
   Trash2,
-  Loader2,
-  AlertTriangle,
-  ExternalLink,
   RefreshCw,
-  User,
-  Bot,
-  ArrowLeft,
+  AlertTriangle,
   CheckCircle2,
-  Play,
+  Bot,
+  User,
+  Maximize2,
+  Minimize2,
+  Loader2,
+  Terminal,
+  ArrowLeft,
+  Cpu,
 } from 'lucide-react';
 import { api } from '../api';
 import type { CommanderDeck } from '../types';
@@ -23,580 +26,762 @@ interface ArenaViewProps {
   onClearInitialDeck?: () => void;
 }
 
-interface SeatDraft {
-  uid: string;
-  source: 'vault' | 'precon' | 'random';
+type SeatSource = 'vault' | 'archidekt' | 'list';
+
+interface SeatConfig {
+  id: string;
+  source: SeatSource;
   deckId: string;
-  preconId: string;
-  controller: 'human' | 'forge_ai';
+  archidektUrl: string;
+  deckListText: string;
+  controller: 'human' | 'builtin_ai';
   name: string;
+}
+
+interface MissingCardsWarning {
+  seat: number;
+  deckName: string;
+  missing: string[];
 }
 
 interface ActiveMatch {
   gameId: string;
   viewerPath: string;
-  missingCardsBySeat: { seat: number; deckName: string; missing: string[] }[];
+  format: string;
+  missingCardsBySeat: MissingCardsWarning[];
+}
+
+function buildDirectDeckPayload(deck: CommanderDeck) {
+  const commanders = [];
+  const main = [];
+  for (const entry of deck.cards || []) {
+    if (entry.isMaybeboard || !entry.card?.name) continue;
+    const c = entry.card;
+    const item = {
+      name: c.name,
+      quantity: Math.max(1, Number(entry.quantity) || 1),
+      manaCost: c.manaCost || '',
+      cmc: c.cmc ?? 0,
+      typeLine: c.typeLine || '',
+      oracleText: c.oracleText || '',
+      colors: c.colors || [],
+      colorIdentity: c.colorIdentity || [],
+      power: c.power,
+      toughness: c.toughness,
+      loyalty: c.loyalty,
+      setCode: c.setCode || '',
+      collectorNumber: c.collectorNumber || '',
+      layout: c.layout || 'normal',
+      imageNormal: c.imageNormal || '',
+      imageSmall: c.imageSmall || '',
+      rarity: c.rarity || 'common',
+      commanderLegal: c.commanderLegal || 'legal',
+      faces: c.faces,
+    };
+    if (entry.isCommander) commanders.push(item);
+    else main.push(item);
+  }
+  return { name: deck.name, commanders, main };
 }
 
 export const ArenaView: React.FC<ArenaViewProps> = ({
   decks,
-  initialDeck = null,
+  initialDeck,
   onClearInitialDeck,
 }) => {
-  const [statusLoading, setStatusLoading] = useState(false);
-  const [arenaOnline, setArenaOnline] = useState<boolean | null>(null);
-  const [activeGamesCount, setActiveGamesCount] = useState(0);
-  const [precons, setPrecons] = useState<{ id: string; name: string; group: string }[]>([]);
-  const [preconFilter, setPreconFilter] = useState('');
-
-  const [seats, setSeats] = useState<SeatDraft[]>([]);
+  const [statusLoading, setStatusLoading] = useState(true);
+  const [engineReady, setEngineReady] = useState(false);
+  const [engineVersion, setEngineVersion] = useState('1.0.4');
   const [format, setFormat] = useState<'auto' | 'commander' | 'constructed'>('auto');
   const [startingLife, setStartingLife] = useState<string>('');
-  const [forgeAiDelayMs, setForgeAiDelayMs] = useState<number>(1500);
+  const [aiDelayMs, setAiDelayMs] = useState<number>(1500);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeMatch, setActiveMatch] = useState<ActiveMatch | null>(null);
-  const [showMissingWarning, setShowMissingWarning] = useState(true);
+  const [showTabletop, setShowTabletop] = useState(false);
+  const [fullScreen, setFullScreen] = useState(false);
+
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const iframeReadyRef = useRef(false);
+  const pendingLaunchRef = useRef<{ requestId: string; payload: unknown } | null>(null);
 
   const playableDecks = useMemo(
     () => decks.filter((d) => (d.cards || []).some((c) => !c.isMaybeboard)),
     [decks]
   );
 
-  const physicalDecks = useMemo(
-    () => playableDecks.filter((d) => getDeckKind(d) === 'collection'),
-    [playableDecks]
-  );
+  const [seats, setSeats] = useState<SeatConfig[]>(() => {
+    const firstId = initialDeck?.id || playableDecks[0]?.id || '';
+    const secondId =
+      playableDecks.find((d) => d.id !== firstId)?.id || firstId || '';
+    return [
+      {
+        id: 'seat-0',
+        source: firstId ? 'vault' : 'list',
+        deckId: firstId,
+        archidektUrl: '',
+        deckListText: '',
+        controller: 'human',
+        name: 'You',
+      },
+      {
+        id: 'seat-1',
+        source: secondId ? 'vault' : 'list',
+        deckId: secondId,
+        archidektUrl: '',
+        deckListText: '',
+        controller: 'builtin_ai',
+        name: 'Built-in AI',
+      },
+    ];
+  });
 
-  const whatIfDecks = useMemo(
-    () => playableDecks.filter((d) => getDeckKind(d) === 'sandbox'),
-    [playableDecks]
-  );
+  // Sync seat 1 when user clicks "Battle" from a specific deck
+  useEffect(() => {
+    if (!initialDeck) return;
+    setSeats((prev) => {
+      if (prev.length === 0) return prev;
+      const next = [...prev];
+      next[0] = {
+        ...next[0],
+        source: 'vault',
+        deckId: initialDeck.id,
+      };
+      if (next.length >= 2 && next[1].source === 'vault' && !next[1].deckId) {
+        const alt = playableDecks.find((d) => d.id !== initialDeck.id) || initialDeck;
+        next[1] = { ...next[1], deckId: alt.id };
+      }
+      return next;
+    });
+    setShowTabletop(false);
+    setActiveMatch(null);
+    setFullScreen(false);
+    onClearInitialDeck?.();
+  }, [initialDeck, playableDecks, onClearInitialDeck]);
 
   const checkStatus = useCallback(async () => {
     setStatusLoading(true);
     try {
       const st = await api.getArenaStatus();
-      setArenaOnline(st.online);
-      setActiveGamesCount(st.games || 0);
-      if (st.online) {
-        api
-          .getArenaPrecons()
-          .then((res) => {
-            if (res.ok) setPrecons(res.decks || []);
-          })
-          .catch(() => {});
-      }
+      setEngineReady(Boolean(st.ready));
+      if (st.version) setEngineVersion(st.version);
     } catch {
-      setArenaOnline(false);
+      setEngineReady(false);
     } finally {
       setStatusLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void checkStatus();
+    checkStatus();
   }, [checkStatus]);
 
-  // Initialize default 2-seat matchup (and pre-fill Seat 1 whenever launched from a specific deck!)
+  const flushPendingLaunch = useCallback(() => {
+    const pending = pendingLaunchRef.current;
+    const win = iframeRef.current?.contentWindow;
+    if (!pending || !win || !iframeReadyRef.current) return;
+    win.postMessage(
+      {
+        type: 'mtg-collection:start-match',
+        requestId: pending.requestId,
+        payload: pending.payload,
+      },
+      window.location.origin
+    );
+  }, []);
+
+  // Listen for ready / match-started / match-error events from the embedded /arena/ iframe
   useEffect(() => {
-    const firstDeck =
-      (initialDeck && playableDecks.find((d) => d.id === initialDeck.id)) || playableDecks[0] || null;
-    const secondDeck =
-      playableDecks.find((d) => d.id !== firstDeck?.id) || firstDeck || null;
+    const onMessage = (ev: MessageEvent) => {
+      if (ev.origin !== window.location.origin) return;
+      const msg = ev.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'mtg-arena:ready') {
+        iframeReadyRef.current = true;
+        flushPendingLaunch();
+      } else if (msg.type === 'mtg-arena:match-started') {
+        if (pendingLaunchRef.current && msg.requestId !== pendingLaunchRef.current.requestId) {
+          return;
+        }
+        pendingLaunchRef.current = null;
+        setStarting(false);
+        setError(null);
+        setActiveMatch({
+          gameId: String(msg.gameId || ''),
+          viewerPath: String(msg.viewerPath || '/arena/'),
+          format: String(msg.format || 'commander'),
+          missingCardsBySeat: Array.isArray(msg.missingCardsBySeat) ? msg.missingCardsBySeat : [],
+        });
+      } else if (msg.type === 'mtg-arena:match-error') {
+        if (pendingLaunchRef.current && msg.requestId !== pendingLaunchRef.current.requestId) {
+          return;
+        }
+        pendingLaunchRef.current = null;
+        setStarting(false);
+        setShowTabletop(false);
+        setError(String(msg.error || 'Could not start Battle Arena match.'));
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [flushPendingLaunch]);
 
-    setSeats((prev) => {
-      // Preserve user's seats unless empty or an explicit initialDeck was passed in
-      if (prev.length >= 2 && !initialDeck) return prev;
-      return [
-        {
-          uid: 'seat-0',
-          source: firstDeck ? 'vault' : 'random',
-          deckId: firstDeck?.id || '',
-          preconId: '',
-          controller: 'human',
-          name: 'You',
-        },
-        {
-          uid: 'seat-1',
-          source: secondDeck ? 'vault' : 'random',
-          deckId: secondDeck?.id || '',
-          preconId: '',
-          controller: 'forge_ai',
-          name: 'Forge AI',
-        },
-      ];
-    });
+  // Allow Esc key to exit full-screen tabletop
+  useEffect(() => {
+    if (!fullScreen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFullScreen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [fullScreen]);
 
-    if (initialDeck) {
-      setActiveMatch(null);
-      setError(null);
-      onClearInitialDeck?.();
-    }
-  }, [initialDeck?.id, playableDecks.length]);
-
-  const filteredPrecons = useMemo(() => {
-    const q = preconFilter.trim().toLowerCase();
-    const list = precons.filter((p) => p.group === 'Commander precons' || p.id.startsWith('precon:'));
-    if (!q) return list.slice(0, 120);
-    return list.filter((p) => p.name.toLowerCase().includes(q)).slice(0, 120);
-  }, [precons, preconFilter]);
-
-  const updateSeat = (uid: string, patch: Partial<SeatDraft>) => {
-    setSeats((prev) => prev.map((s) => (s.uid === uid ? { ...s, ...patch } : s)));
+  const updateSeat = (idx: number, patch: Partial<SeatConfig>) => {
+    setSeats((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
   };
 
   const addSeat = () => {
     if (seats.length >= 4) return;
-    const fallbackDeck = playableDecks[seats.length % Math.max(1, playableDecks.length)];
+    const usedIds = new Set(seats.map((s) => s.deckId));
+    const nextDeck = playableDecks.find((d) => !usedIds.has(d.id)) || playableDecks[0];
     setSeats((prev) => [
       ...prev,
       {
-        uid: `seat-${Date.now()}-${prev.length}`,
-        source: fallbackDeck ? 'vault' : 'random',
-        deckId: fallbackDeck?.id || '',
-        preconId: filteredPrecons[0]?.id || '',
-        controller: 'forge_ai',
-        name: `Forge AI ${prev.length}`,
+        id: `seat-${Date.now()}`,
+        source: nextDeck ? 'vault' : 'list',
+        deckId: nextDeck?.id || '',
+        archidektUrl: '',
+        deckListText: '',
+        controller: 'builtin_ai',
+        name: `Built-in AI ${prev.length}`,
       },
     ]);
   };
 
-  const removeSeat = (uid: string) => {
+  const removeSeat = (idx: number) => {
     if (seats.length <= 2) return;
-    setSeats((prev) => prev.filter((s) => s.uid !== uid));
+    setSeats((prev) => prev.filter((_, i) => i !== idx));
   };
 
-  const handleStartMatch = async () => {
+  const handleStartMatch = () => {
     setError(null);
-    setStarting(true);
-    try {
-      const payloadSeats = seats.map((s) => ({
-        source: s.source,
-        ...(s.source === 'vault' ? { deckId: s.deckId } : {}),
-        ...(s.source === 'precon' ? { preconId: s.preconId } : {}),
+    const builtSeats: Record<string, unknown>[] = [];
+    for (let i = 0; i < seats.length; i++) {
+      const s = seats[i];
+      const base: Record<string, unknown> = {
         controller: s.controller,
         ...(s.name.trim() ? { name: s.name.trim() } : {}),
-      }));
-      const lifeNum = Number(startingLife);
-      const res = await api.startArenaMatch({
-        seats: payloadSeats,
-        format,
-        forgeAiDelayMs,
-        ...(Number.isFinite(lifeNum) && lifeNum > 0 ? { startingLife: Math.floor(lifeNum) } : {}),
-      });
-      setActiveMatch({
-        gameId: res.gameId,
-        viewerPath: res.viewerPath,
-        missingCardsBySeat: res.missingCardsBySeat || [],
-      });
-      setShowMissingWarning(true);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not start virtual battle.');
-    } finally {
-      setStarting(false);
+      };
+      if (s.source === 'vault') {
+        const deck = playableDecks.find((d) => d.id === s.deckId);
+        if (!deck) {
+          setError(`Seat ${i + 1}: pick one of your Vault decks (or switch to Paste List / Archidekt).`);
+          return;
+        }
+        const direct = buildDirectDeckPayload(deck);
+        if (direct.commanders.length === 0 && direct.main.length === 0) {
+          setError(`Seat ${i + 1}: "${deck.name}" has no cards.`);
+          return;
+        }
+        base.deck = direct;
+      } else if (s.source === 'archidekt') {
+        const url = s.archidektUrl.trim();
+        if (!url) {
+          setError(`Seat ${i + 1}: paste a public Archidekt deck URL.`);
+          return;
+        }
+        base.deck_url = url;
+      } else {
+        const list = s.deckListText.trim();
+        if (!list) {
+          setError(`Seat ${i + 1}: paste a deck list (e.g. "1 Sol Ring").`);
+          return;
+        }
+        base.deck_url = list.startsWith('list:') ? list : `list:${list}`;
+      }
+      builtSeats.push(base);
+    }
+
+    const lifeNum = startingLife.trim() ? parseInt(startingLife.trim(), 10) : undefined;
+    const payload = {
+      seats: builtSeats,
+      format,
+      decision_timeout_s: 0,
+      agents_choose_names: false,
+      ai_delay_ms: aiDelayMs,
+      ...(lifeNum && Number.isFinite(lifeNum) && lifeNum > 0 ? { starting_life: lifeNum } : {}),
+    };
+
+    const requestId = `match-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    pendingLaunchRef.current = { requestId, payload };
+    setStarting(true);
+    setActiveMatch(null);
+    setShowTabletop(true);
+
+    if (iframeReadyRef.current) {
+      flushPendingLaunch();
     }
   };
 
-  // LIVE TABLETOP FULL-TAB MODE
-  if (activeMatch) {
+  const handleOpenStandaloneLobby = () => {
+    setError(null);
+    setStarting(false);
+    setActiveMatch(null);
+    pendingLaunchRef.current = null;
+    setShowTabletop(true);
+  };
+
+  const handleBackToSetup = () => {
+    setFullScreen(false);
+    setShowTabletop(false);
+    setStarting(false);
+    setActiveMatch(null);
+    pendingLaunchRef.current = null;
+    iframeReadyRef.current = false;
+  };
+
+  // LIVE TABLETOP VIEW (runs Ironsmith WASM right inside the embedded /arena/ iframe)
+  if (showTabletop) {
     return (
-      <div className="arena-panel-gold rounded-lg overflow-hidden flex flex-col h-[calc(100dvh-132px)] md:h-[calc(100dvh-104px)] min-h-[540px]">
-        <div className="px-4 py-2.5 wood-bar flex flex-wrap items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <Flame className="w-5 h-5 text-[#f3dc8f] shrink-0" />
-            <h1 className="font-arena text-sm sm:text-base font-bold text-[#f3dc8f] tracking-wider truncate">
-              VIRTUAL BATTLE — {activeMatch.gameId.toUpperCase()}
-            </h1>
+      <div
+        className={
+          fullScreen
+            ? 'fixed inset-0 z-50 bg-[#120b05] p-2 sm:p-3 flex flex-col gap-2'
+            : 'space-y-3'
+        }
+      >
+        <div className="arena-panel-gold px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Swords className="w-5 h-5 text-[#7a5414] shrink-0" />
+            <div className="min-w-0">
+              <div className="font-arena text-sm font-black text-[#2a1606] tracking-wider flex items-center gap-2 flex-wrap">
+                <span>
+                  {activeMatch
+                    ? `LIVE BATTLE ARENA — ${activeMatch.format.toUpperCase()}`
+                    : starting
+                      ? 'COMPILING DECKS IN WEBASSEMBLY...'
+                      : 'BATTLE ARENA LOBBY'}
+                </span>
+                {activeMatch && (
+                  <span className="text-[11px] font-mono-num px-2 py-0.5 rounded bg-[#2f6e3a]/15 text-[#1f5228] border border-[#2f6e3a]/40">
+                    Game {activeMatch.gameId}
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-[#5a4325]">
+                Running 100% locally in your browser via Ironsmith WebAssembly — keep this tab open while playing.
+              </p>
+            </div>
           </div>
+
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setActiveMatch(null)}
-              className="arena-btn-secondary px-3 py-1 text-xs flex items-center gap-1.5 cursor-pointer"
+              onClick={handleBackToSetup}
+              className="arena-btn-secondary px-3 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
-              New Match Setup
+              NEW MATCH SETUP
             </button>
-            <a
-              href={activeMatch.viewerPath}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="arena-btn-cyan px-3 py-1 text-xs flex items-center gap-1.5"
-              title="Open tabletop in its own browser tab"
+            <button
+              type="button"
+              onClick={() => setFullScreen((v) => !v)}
+              className="arena-btn-primary px-3 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer"
             >
-              <ExternalLink className="w-3.5 h-3.5" />
-              Open Full Tab
-            </a>
+              {fullScreen ? (
+                <>
+                  <Minimize2 className="w-3.5 h-3.5" />
+                  EXIT FULL SCREEN
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  FULL SCREEN
+                </>
+              )}
+            </button>
           </div>
         </div>
 
-        {showMissingWarning && activeMatch.missingCardsBySeat.length > 0 && (
-          <div className="px-4 py-2 bg-[#752718] border-b border-[#c9a24a] text-xs text-[#fff4d6] flex items-center justify-between gap-2 shrink-0">
-            <div className="flex items-center gap-2 min-w-0">
-              <AlertTriangle className="w-4 h-4 text-[#f3dc8f] shrink-0" />
-              <span className="truncate">
-                Some newer cards aren&apos;t in pinned Forge 2.0.16 and were skipped:{' '}
-                {activeMatch.missingCardsBySeat
-                  .map(
-                    (m) =>
-                      `${m.deckName} (${m.missing.slice(0, 4).join(', ')}${m.missing.length > 4 ? '…' : ''})`
-                  )
-                  .join(' • ')}
-              </span>
+        {activeMatch && activeMatch.missingCardsBySeat.length > 0 && (
+          <div className="px-4 py-2 rounded-[3px] bg-[#fff3d1] border border-[#b8861d] text-xs text-[#5a3b08] flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#a16207]" />
+            <div>
+              <strong>Note:</strong> Some cards couldn&apos;t be loaded and were skipped:{' '}
+              {activeMatch.missingCardsBySeat
+                .map((m) => `${m.deckName} (${m.missing.slice(0, 4).join(', ')}${m.missing.length > 4 ? ` +${m.missing.length - 4} more` : ''})`)
+                .join(' • ')}
             </div>
-            <button
-              type="button"
-              onClick={() => setShowMissingWarning(false)}
-              className="text-[11px] font-bold text-[#f3dc8f] hover:underline shrink-0 cursor-pointer"
-            >
-              Dismiss
-            </button>
           </div>
         )}
 
-        <iframe
-          src={activeMatch.viewerPath}
-          title="MTG Virtual Battle Arena"
-          className="w-full flex-1 border-0 bg-[#140c06]"
-        />
+        <div
+          className={`relative rounded-[4px] overflow-hidden border-2 border-[#6e5018] shadow-[0_14px_38px_rgba(0,0,0,0.75)] bg-[#140c06] ${
+            fullScreen ? 'flex-1 min-h-0' : ''
+          }`}
+        >
+          {starting && (
+            <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#140c06]/88 backdrop-blur-[2px] p-6">
+              <div className="arena-panel-gold max-w-md w-full p-6 text-center space-y-3 shadow-2xl">
+                <Loader2 className="w-8 h-8 animate-spin text-[#7a5414] mx-auto" />
+                <h2 className="font-arena text-base font-black text-[#2a1606] tracking-wider">
+                  COMPILING DECKS IN WEBASSEMBLY
+                </h2>
+                <p className="text-xs text-[#5a4325] leading-relaxed">
+                  Ironsmith compiles each card&apos;s Oracle rules text inside a browser Web Worker when a match starts (~5–15 seconds for 100-card Commander decks).
+                </p>
+              </div>
+            </div>
+          )}
+
+          <iframe
+            ref={iframeRef}
+            title="MTG Battle Arena Tabletop"
+            src="/arena/"
+            onLoad={() => {
+              try {
+                iframeRef.current?.contentWindow?.postMessage(
+                  { type: 'mtg-collection:ping' },
+                  window.location.origin
+                );
+              } catch {
+                // ignore cross-frame init race
+              }
+            }}
+            className={
+              fullScreen
+                ? 'w-full h-full border-0 bg-[#140c06]'
+                : 'w-full h-[calc(100dvh-205px)] min-h-[580px] border-0 bg-[#140c06]'
+            }
+          />
+        </div>
       </div>
     );
   }
 
-  // MATCH SETUP PAGE
+  // MATCH SETUP LOBBY VIEW
   return (
-    <div className="space-y-5 max-w-5xl mx-auto">
+    <div className="space-y-5">
+      {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="font-arena text-2xl font-black text-[#f3dc8f] flex items-center gap-2.5 tracking-wider drop-shadow-[0_1px_0_#000]">
-            <Flame className="w-6 h-6 text-[#c9a24a]" />
-            BATTLE ARENA
+            <Swords className="w-6 h-6 text-[#c9a24a]" />
+            VIRTUAL BATTLE ARENA
           </h1>
           <p className="text-sm text-[#e0cba0] mt-1">
-            Pit your Physical Decks and What-If Decks against each other or Forge AI — play as Human or watch Forge AI battle.
+            Pit your Physical &amp; What-If decks against each other or Built-in AI — running 100% in your browser via WebAssembly (no Java or background service needed).
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          {arenaOnline !== null && (
-            <span
-              className={`px-2.5 py-1 rounded-[3px] text-[11px] font-arena font-bold uppercase border ${
-                arenaOnline
-                  ? 'bg-[#2f6e3a] text-white border-[#9fe0a8]'
-                  : 'bg-[#752718] text-[#fff2eb] border-[#d9957d]'
-              }`}
-            >
-              {arenaOnline
-                ? `Forge Online${activeGamesCount > 0 ? ` (${activeGamesCount} active)` : ''}`
-                : 'Forge Engine Offline'}
-            </span>
-          )}
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`px-3 py-1.5 rounded-[3px] text-xs font-arena font-bold flex items-center gap-1.5 border ${
+              engineReady
+                ? 'bg-[#1a3320] text-[#b4f2be] border-[#4f9a5d]'
+                : 'bg-[#3b1b15] text-[#f5b4a7] border-[#a94432]'
+            }`}
+          >
+            {statusLoading ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : engineReady ? (
+              <CheckCircle2 className="w-3.5 h-3.5" />
+            ) : (
+              <AlertTriangle className="w-3.5 h-3.5" />
+            )}
+            {statusLoading
+              ? 'Checking WASM Engine...'
+              : engineReady
+                ? `Ironsmith WASM v${engineVersion} Ready`
+                : 'WASM Engine Not Installed'}
+          </span>
+
           <button
             type="button"
-            onClick={() => void checkStatus()}
-            disabled={statusLoading}
+            onClick={checkStatus}
+            title="Refresh Engine Status"
             className="arena-btn-secondary px-3 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${statusLoading ? 'animate-spin' : ''}`} />
-            Refresh
+            REFRESH
           </button>
-          {arenaOnline && (
-            <a
-              href="/arena/"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="arena-btn-cyan px-3 py-1.5 text-xs flex items-center gap-1.5"
-              title="Open past matches & replay history in a new tab"
+
+          {engineReady && (
+            <button
+              type="button"
+              onClick={handleOpenStandaloneLobby}
+              className="arena-btn-cyan px-3.5 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer"
             >
-              <ExternalLink className="w-3.5 h-3.5" />
-              Past Games
-            </a>
+              <Cpu className="w-3.5 h-3.5" />
+              OPEN ARENA TABLETOP
+            </button>
           )}
         </div>
       </div>
 
-      {/* Offline instructions */}
-      {arenaOnline === false && (
-        <div className="arena-panel p-4 space-y-2.5 border-2 border-[#b07d2b] text-xs text-[#4a2c0c]">
-          <div className="font-arena text-sm font-bold uppercase text-[#7a1b12] flex items-center gap-1.5">
-            <AlertTriangle className="w-4 h-4" />
-            Forge Battle Engine Sidecar Is Not Running
+      {/* Setup Banner if WASM isn't downloaded yet */}
+      {!statusLoading && !engineReady ? (
+        <div className="arena-panel-gold p-6 space-y-4">
+          <div className="flex items-start gap-3">
+            <Terminal className="w-6 h-6 text-[#9e2a1e] shrink-0 mt-0.5" />
+            <div className="space-y-1.5">
+              <h2 className="font-arena text-base font-black text-[#2a1606]">
+                One-Time WebAssembly Engine Download Required
+              </h2>
+              <p className="text-sm text-[#5a4325]">
+                Run the one-time setup command on your machine/server to download the pinned <strong>Ironsmith WebAssembly</strong> rules engine (~25 MB, never auto-updates, zero Java or sidecar daemon needed):
+              </p>
+            </div>
           </div>
-          <p>
-            Start the local pinned Forge 2.0.16 sidecar (`mtg-arena`) so your Physical &amp; What-If decks can battle:
+          <div className="bg-[#1c1209] text-[#f3dc8f] font-mono text-xs p-3.5 rounded border border-[#6e5018] space-y-1.5 overflow-x-auto">
+            <div className="text-[#a9874f]"># Linux, macOS, or Windows (one-time download):</div>
+            <div>npm run arena:setup</div>
+          </div>
+          <p className="text-xs text-[#5a4325]">
+            Once setup completes, click <strong>REFRESH</strong> above — no server restart is even required.
           </p>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 font-mono-num text-[11px]">
-            <div className="bg-[#1f130a] text-[#f3dc8f] rounded-[3px] px-3 py-2 border border-[#6e5018]">
-              <div className="text-[9px] uppercase text-[#c9a24a] mb-0.5">Linux Server (systemd)</div>
-              <div>sudo systemctl start mtg-arena</div>
+        </div>
+      ) : (
+        <div className="arena-panel-gold p-5 sm:p-6 space-y-5">
+          {/* Status bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#a9874f]/60">
+            <div className="flex items-center gap-2 text-xs text-[#5a4325]">
+              <Cpu className="w-4 h-4 text-[#2f6e3a]" />
+              <span>
+                Browser WebAssembly rules engine ready — select 2 to 4 seats below (Human or Built-in AI) and launch a live match!
+              </span>
             </div>
-            <div className="bg-[#1f130a] text-[#f3dc8f] rounded-[3px] px-3 py-2 border border-[#6e5018]">
-              <div className="text-[9px] uppercase text-[#c9a24a] mb-0.5">Windows Local</div>
-              <div>npm run arena:start</div>
-            </div>
+            {seats.length < 4 && (
+              <button
+                type="button"
+                onClick={addSeat}
+                className="arena-btn-secondary px-3 py-1.5 text-xs flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                ADD PLAYER (UP TO 4)
+              </button>
+            )}
           </div>
-        </div>
-      )}
 
-      {arenaOnline === true && (
-        <div className="rounded-[4px] bg-[#dff2e1] border border-[#2f6e3a] px-3.5 py-2.5 text-xs text-[#1d4a25] font-semibold flex items-center gap-2">
-          <CheckCircle2 className="w-4 h-4 shrink-0" />
-          Forge Rules Engine Online — select 2 to 4 seats below (Human or Forge AI only) and launch a live match!
-        </div>
-      )}
-
-      {/* Main Setup Panel */}
-      <div className="arena-panel-gold p-4 sm:p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#a9874f]/70 pb-2.5">
-          <span className="font-arena text-sm font-bold uppercase tracking-wider text-[#2a1606]">
-            MATCH SEATS ({seats.length} / 4 PLAYERS)
-          </span>
-          {seats.length < 4 && (
-            <button
-              type="button"
-              onClick={addSeat}
-              className="arena-btn-secondary px-3 py-1.5 text-xs flex items-center gap-1 cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Add Seat (3–4 Player Pod)
-            </button>
-          )}
-        </div>
-
-        <div className="space-y-3">
-          {seats.map((seat, idx) => (
-            <div
-              key={seat.uid}
-              className="rounded-[4px] bg-[#fbf3dc] border border-[#a9874f] p-3.5 space-y-2.5"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <span className="px-2 py-0.5 rounded-[2px] bg-[#2a1c0d] text-[#f3dc8f] font-arena text-[10px] font-bold">
-                    SEAT {idx + 1}
-                  </span>
-                  <div className="inline-flex rounded-[3px] bg-[#e6d5ad] border border-[#8a682a] p-0.5">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateSeat(seat.uid, {
-                          controller: 'human',
-                          name: seat.name.startsWith('Forge AI') ? `Human ${idx + 1}` : seat.name,
-                        })
-                      }
-                      className={`px-2.5 py-1 rounded-[2px] text-[11px] font-arena font-bold flex items-center gap-1 cursor-pointer ${
-                        seat.controller === 'human'
-                          ? 'bg-[#2b5276] text-white'
-                          : 'text-[#4a2c0c] hover:text-[#2a1606]'
-                      }`}
-                    >
-                      <User className="w-3.5 h-3.5" />
-                      Human
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateSeat(seat.uid, {
-                          controller: 'forge_ai',
-                          name:
-                            seat.name === 'You' || seat.name.startsWith('Human')
-                              ? `Forge AI ${idx + 1}`
-                              : seat.name,
-                        })
-                      }
-                      className={`px-2.5 py-1 rounded-[2px] text-[11px] font-arena font-bold flex items-center gap-1 cursor-pointer ${
-                        seat.controller === 'forge_ai'
-                          ? 'bg-[#c9a24a] text-[#2a1c0d]'
-                          : 'text-[#4a2c0c] hover:text-[#2a1606]'
-                      }`}
-                    >
-                      <Bot className="w-3.5 h-3.5" />
-                      Forge AI
-                    </button>
+          {/* Seat Cards */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
+            {seats.map((seat, idx) => (
+              <div
+                key={seat.id}
+                className="parch-inset p-4 space-y-3 border border-[#a9874f]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="plaque-gilt px-2 py-0.5 text-[11px] font-arena font-bold">
+                      SEAT {idx + 1}
+                    </span>
+                    <input
+                      type="text"
+                      value={seat.name}
+                      onChange={(e) => updateSeat(idx, { name: e.target.value })}
+                      placeholder={`Player ${idx + 1}`}
+                      className="parch-input px-2 py-1 text-xs font-semibold w-40"
+                    />
                   </div>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={seat.name}
-                    onChange={(e) => updateSeat(seat.uid, { name: e.target.value })}
-                    placeholder={`Player ${idx + 1}`}
-                    className="parch-input w-36 px-2.5 py-1 text-xs font-semibold"
-                  />
                   {seats.length > 2 && (
                     <button
                       type="button"
-                      onClick={() => removeSeat(seat.uid)}
-                      title="Remove seat"
-                      className="p-1 text-[#9e2a1e] hover:bg-[#f8d7d0] rounded cursor-pointer"
+                      onClick={() => removeSeat(idx)}
+                      title="Remove Seat"
+                      className="p-1 text-[#752718] hover:bg-[#f8d7d0] rounded cursor-pointer"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
                   )}
                 </div>
-              </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                <select
-                  value={seat.source}
-                  onChange={(e) => {
-                    const nextSrc = e.target.value as SeatDraft['source'];
-                    updateSeat(seat.uid, {
-                      source: nextSrc,
-                      deckId: nextSrc === 'vault' ? seat.deckId || playableDecks[0]?.id || '' : seat.deckId,
-                      preconId:
-                        nextSrc === 'precon'
-                          ? seat.preconId || filteredPrecons[0]?.id || ''
-                          : seat.preconId,
-                    });
-                  }}
-                  className="parch-input sm:col-span-4 px-2.5 py-1.5 text-xs font-bold"
-                >
-                  <option value="vault" disabled={playableDecks.length === 0}>
-                    My Decks (Physical &amp; What-If)
-                  </option>
-                  <option value="precon" disabled={precons.length === 0}>
-                    Forge Precon ({precons.length})
-                  </option>
-                  <option value="random">Random Forge Deck</option>
-                </select>
-
-                {seat.source === 'vault' ? (
-                  <select
-                    value={seat.deckId}
-                    onChange={(e) => updateSeat(seat.uid, { deckId: e.target.value })}
-                    className="parch-input sm:col-span-8 px-2.5 py-1.5 text-xs font-semibold"
+                {/* Controller: Human vs Built-in AI */}
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateSeat(idx, {
+                        controller: 'human',
+                        name: seat.name.startsWith('Built-in AI') ? `Human ${idx + 1}` : seat.name,
+                      })
+                    }
+                    className={`px-3 py-2 rounded-[3px] text-xs font-arena font-bold flex items-center justify-center gap-1.5 border cursor-pointer transition-colors ${
+                      seat.controller === 'human'
+                        ? 'bg-[#2f6e3a] text-white border-[#9fe0a8] shadow'
+                        : 'bg-[#f6ebd0] text-[#5a4325] border-[#a9874f] hover:bg-[#efe0bb]'
+                    }`}
                   >
-                    {physicalDecks.length > 0 && (
-                      <optgroup label="Physical Commander Decks">
-                        {physicalDecks.map((d) => {
-                          const cnt = d.cards
-                            .filter((c) => !c.isMaybeboard)
-                            .reduce((s, c) => s + c.quantity, 0);
-                          return (
-                            <option key={d.id} value={d.id}>
-                              [Physical] {d.name} ({cnt} cards)
-                            </option>
-                          );
-                        })}
-                      </optgroup>
-                    )}
-                    {whatIfDecks.length > 0 && (
-                      <optgroup label="What-If Decks">
-                        {whatIfDecks.map((d) => {
-                          const cnt = d.cards
-                            .filter((c) => !c.isMaybeboard)
-                            .reduce((s, c) => s + c.quantity, 0);
-                          return (
-                            <option key={d.id} value={d.id}>
-                              [What-If] {d.name} ({cnt} cards)
-                            </option>
-                          );
-                        })}
-                      </optgroup>
-                    )}
+                    <User className="w-3.5 h-3.5" />
+                    Human
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateSeat(idx, {
+                        controller: 'builtin_ai',
+                        name:
+                          seat.name === 'You' || seat.name.startsWith('Human')
+                            ? `Built-in AI ${idx + 1}`
+                            : seat.name,
+                      })
+                    }
+                    className={`px-3 py-2 rounded-[3px] text-xs font-arena font-bold flex items-center justify-center gap-1.5 border cursor-pointer transition-colors ${
+                      seat.controller === 'builtin_ai'
+                        ? 'bg-[#2b5276] text-white border-[#9cc7ea] shadow'
+                        : 'bg-[#f6ebd0] text-[#5a4325] border-[#a9874f] hover:bg-[#efe0bb]'
+                    }`}
+                  >
+                    <Bot className="w-3.5 h-3.5" />
+                    Built-in AI
+                  </button>
+                </div>
+
+                {/* Deck Source Picker */}
+                <div className="space-y-2">
+                  <select
+                    value={seat.source}
+                    onChange={(e) => {
+                      const nextSource = e.target.value as SeatSource;
+                      updateSeat(idx, {
+                        source: nextSource,
+                        deckId:
+                          nextSource === 'vault' && !seat.deckId
+                            ? playableDecks[0]?.id || ''
+                            : seat.deckId,
+                      });
+                    }}
+                    className="parch-input w-full px-2.5 py-1.5 text-xs font-semibold"
+                  >
+                    <option value="vault" disabled={playableDecks.length === 0}>
+                      My Vault Deck ({playableDecks.length} available)
+                    </option>
+                    <option value="archidekt">Archidekt Public Deck Link</option>
+                    <option value="list">Paste Deck List</option>
                   </select>
-                ) : seat.source === 'precon' ? (
-                  <div className="sm:col-span-8 flex gap-1.5">
-                    <input
-                      type="text"
-                      value={preconFilter}
-                      onChange={(e) => setPreconFilter(e.target.value)}
-                      placeholder="Filter precons..."
-                      className="parch-input w-36 px-2.5 py-1.5 text-xs"
-                    />
+
+                  {seat.source === 'vault' && (
                     <select
-                      value={seat.preconId}
-                      onChange={(e) => updateSeat(seat.uid, { preconId: e.target.value })}
-                      className="parch-input flex-1 px-2.5 py-1.5 text-xs font-semibold min-w-0"
+                      value={seat.deckId}
+                      onChange={(e) => updateSeat(idx, { deckId: e.target.value })}
+                      className="parch-input w-full px-2.5 py-2 text-xs"
                     >
-                      {filteredPrecons.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
+                      {playableDecks.length === 0 && (
+                        <option value="">No decks in vault yet</option>
+                      )}
+                      {playableDecks.map((d) => {
+                        const kind = getDeckKind(d);
+                        const cardCount = d.cards
+                          .filter((c) => !c.isMaybeboard)
+                          .reduce((s, c) => s + (c.quantity || 1), 0);
+                        return (
+                          <option key={d.id} value={d.id}>
+                            [{kind === 'sandbox' ? 'What-If' : 'Physical'}] {d.name} ({cardCount} cards)
+                          </option>
+                        );
+                      })}
                     </select>
-                  </div>
-                ) : (
-                  <div className="sm:col-span-8 flex items-center text-xs italic text-[#5a4325] px-2">
-                    Forge generates a balanced random Commander deck (or 60-card deck in Constructed).
-                  </div>
-                )}
+                  )}
+
+                  {seat.source === 'archidekt' && (
+                    <input
+                      type="url"
+                      value={seat.archidektUrl}
+                      onChange={(e) => updateSeat(idx, { archidektUrl: e.target.value })}
+                      placeholder="https://archidekt.com/decks/..."
+                      className="parch-input w-full px-2.5 py-2 text-xs"
+                    />
+                  )}
+
+                  {seat.source === 'list' && (
+                    <textarea
+                      rows={4}
+                      value={seat.deckListText}
+                      onChange={(e) => updateSeat(idx, { deckListText: e.target.value })}
+                      placeholder={'Commander\n1 Atraxa, Praetors\' Voice\n\nDeck\n1 Sol Ring\n...'}
+                      className="parch-input w-full px-2.5 py-2 text-xs font-mono"
+                    />
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
-        </div>
-
-        {/* Game Rules & Forge AI Speed */}
-        <div className="parch-inset p-3.5 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-          <label className="space-y-1">
-            <span className="block font-arena text-[10px] font-bold uppercase tracking-wider text-[#4a2c0c]">
-              FORMAT
-            </span>
-            <select
-              value={format}
-              onChange={(e) => setFormat(e.target.value as 'auto' | 'commander' | 'constructed')}
-              className="parch-input w-full px-2.5 py-1.5 text-xs font-semibold"
-            >
-              <option value="auto">Auto (Commander if all have commander)</option>
-              <option value="commander">Commander (40 life)</option>
-              <option value="constructed">Constructed (20 life)</option>
-            </select>
-          </label>
-
-          <label className="space-y-1">
-            <span className="block font-arena text-[10px] font-bold uppercase tracking-wider text-[#4a2c0c]">
-              FORGE AI SPEED
-            </span>
-            <select
-              value={forgeAiDelayMs}
-              onChange={(e) => setForgeAiDelayMs(Number(e.target.value))}
-              className="parch-input w-full px-2.5 py-1.5 text-xs font-semibold"
-            >
-              <option value={0}>Full Speed (instant AI turns)</option>
-              <option value={700}>Fast (0.7s / move)</option>
-              <option value={1500}>Normal (1.5s / move)</option>
-              <option value={3000}>Slow (3.0s / move)</option>
-            </select>
-          </label>
-
-          <label className="space-y-1">
-            <span className="block font-arena text-[10px] font-bold uppercase tracking-wider text-[#4a2c0c]">
-              STARTING LIFE (OPTIONAL)
-            </span>
-            <input
-              type="number"
-              min="1"
-              value={startingLife}
-              onChange={(e) => setStartingLife(e.target.value)}
-              placeholder="Default (40 EDH / 20)"
-              className="parch-input w-full px-2.5 py-1.5 text-xs font-mono-num font-bold"
-            />
-          </label>
-        </div>
-
-        {error && (
-          <div className="rounded-[3px] bg-[#f8d7d0] border border-[#9e2a1e] px-3 py-2 text-xs font-semibold text-[#7a1b12]">
-            {error}
+            ))}
           </div>
-        )}
 
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <span className="text-xs text-[#5a4325]">
-            Tip: Set both seats to <strong>Forge AI</strong> to watch two of your decks battle automatically, or pick <strong>Human</strong> to pilot your deck yourself.
-          </span>
-          <button
-            type="button"
-            disabled={starting || arenaOnline === false}
-            onClick={handleStartMatch}
-            className="arena-btn-primary px-5 py-2.5 text-xs flex items-center gap-2 cursor-pointer disabled:opacity-45"
-          >
-            {starting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
-            {starting ? 'STARTING FORGE MATCH...' : 'START VIRTUAL BATTLE'}
-          </button>
+          {/* Game Rules & Built-in AI Speed */}
+          <div className="parch-inset p-3.5 border border-[#a9874f] grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325] mb-1">
+                FORMAT
+              </label>
+              <select
+                value={format}
+                onChange={(e) => setFormat(e.target.value as 'auto' | 'commander' | 'constructed')}
+                className="parch-input w-full px-2.5 py-1.5 text-xs"
+              >
+                <option value="auto">Auto (Commander if decks have commanders)</option>
+                <option value="commander">Commander (40 life)</option>
+                <option value="constructed">Constructed (20 life)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325] mb-1">
+                BUILT-IN AI SPEED
+              </label>
+              <select
+                value={aiDelayMs}
+                onChange={(e) => setAiDelayMs(Number(e.target.value))}
+                className="parch-input w-full px-2.5 py-1.5 text-xs"
+              >
+                <option value={0}>Instant (Full Speed)</option>
+                <option value={700}>Fast (0.7s / move)</option>
+                <option value={1500}>Normal (1.5s / move)</option>
+                <option value={3000}>Relaxed (3s / move)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325] mb-1">
+                STARTING LIFE (OPTIONAL)
+              </label>
+              <input
+                type="number"
+                min={1}
+                placeholder="Default (40 EDH / 20 1v1)"
+                value={startingLife}
+                onChange={(e) => setStartingLife(e.target.value)}
+                className="parch-input w-full px-2.5 py-1.5 text-xs"
+              />
+            </div>
+          </div>
+
+          {error && (
+            <div className="p-3 rounded-[3px] bg-[#f8d7d0] border border-[#9e2a1e] text-xs text-[#7a1d14] flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          {/* Launch Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <p className="text-xs text-[#5a4325]">
+              Tip: Set both seats to <strong>Built-in AI</strong> to watch your decks duel automatically, or pick <strong>Human</strong> to pilot your deck yourself.
+            </p>
+            <button
+              type="button"
+              onClick={handleStartMatch}
+              disabled={!engineReady || starting}
+              className="arena-btn-primary px-6 py-2.5 text-xs flex items-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              {starting ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Play className="w-4 h-4 fill-current" />
+              )}
+              {starting ? 'STARTING MATCH...' : 'START VIRTUAL BATTLE'}
+            </button>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 };

@@ -97,7 +97,7 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={onOpenBattleArena}
-            title="Fight your Physical & What-If decks virtually against Forge AI or Human"
+            title="Fight your Physical & What-If decks virtually in the browser against Built-in AI or Human"
             className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
           >
             <Swords className="w-4 h-4 text-[#f3dc8f]" />

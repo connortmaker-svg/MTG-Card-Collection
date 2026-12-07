@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MTG Agent Arena</title>
+<title>MTG Battle Arena</title>
 <link rel="icon" type="image/x-icon" href="favicon.ico">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -12,7 +12,7 @@
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="#"><span class="brand-gem"></span>MTG Agent Arena</a>
+  <a class="brand" href="#"><span class="brand-gem"></span>MTG Battle Arena</a>
   <div id="gamebar" class="gamebar hidden">
     <span id="gb-id" class="plaque"></span>
     <span id="gb-status" class="plaque"></span>
@@ -20,7 +20,7 @@
     <label class="ctl" id="persp-ctl"><span class="lbl">Seen by</span>
       <select id="perspective" title="Whose eyes to watch through. 'Everything' shows every hand."></select>
     </label>
-    <label class="ctl hidden" id="forge-ctl" title="How long the game pauses after each of the Forge AI's moves (a new turn, a land, a spell or ability, attacks, blocks), so you can follow it"><span class="lbl">Forge AI speed</span>
+    <label class="ctl hidden" id="forge-ctl" title="How long the game pauses after each of the built-in AI's moves (a new turn, a land, a spell or ability, attacks, blocks), so you can follow it"><span class="lbl">Built-in AI speed</span>
       <select id="forge-speed">
         <option value="0">Full speed</option>
         <option value="700">Fast (0.7 s a move)</option>
@@ -60,6 +60,7 @@
           </select>
         </label>
         <label><input type="checkbox" id="opt-images" checked> Show card art</label>
+        <a id="dl-record" class="report-issue hidden" href="#" title="Saves this game's history (seats, decks, settings, result, every decision with the options offered and every answer, the final board) as a JSON file. Your browser keeps it for every game you host.">Download this game's history ↓</a>
         <a class="report-issue" href="https://github.com/connortmaker-svg/MTG-Card-Collection/issues" target="_blank" rel="noopener noreferrer" title="Opens this project's issues page on GitHub in a new tab">Report an issue ↗</a>
       </div>
     </div>
@@ -70,16 +71,16 @@
 <main id="lobby" class="lobby">
   <section class="welcome parchment">
     <h1>MTG Battle Arena</h1>
-    <p class="lede">Play or simulate your Physical &amp; What-If Commander decks against Forge AI or head-to-head on a live rules-enforced tabletop.</p>
+    <p class="lede">Play or simulate your Physical &amp; What-If Commander decks against the Built-in AI or head-to-head on a live rules-enforced WebAssembly tabletop — running 100% in your browser.</p>
     <ol class="steps">
-      <li><b>Choose the decks.</b> Launch straight from <b>My MTG Collection → Decks → Battle Arena</b> to fight with your Physical &amp; What-If decks, or pick any Forge precon / random deck here.</li>
-      <li><b>Choose the players.</b> Play a seat yourself (<b>Human</b>) or let <b>Forge AI</b> pilot it.</li>
+      <li><b>Choose the decks.</b> Launch straight from <b>My MTG Collection → Battle Arena</b> with your Physical &amp; What-If decks, or paste a deck list / Archidekt link here.</li>
+      <li><b>Choose the players.</b> Play a seat yourself (<b>Human</b>) or let the <b>Built-in AI</b> pilot it.</li>
       <li><b>Play or watch.</b> Every spell, attack, and block is animated with a replay timeline and <b>Branch from here</b>.</li>
     </ol>
   </section>
   <section class="parchment">
     <h2>A new game</h2>
-    <p class="hint">One seat per player. Choose <b>Human</b> to play in this browser, or <b>Forge AI</b> to let Forge's built-in AI pilot the deck.</p>
+    <p class="hint">One seat per player. Choose <b>Human</b> to play in this browser, or <b>Built-in AI</b> to let the arena's computer opponent pilot the deck.</p>
     <div id="seats"></div>
     <div class="row">
       <button id="add-seat" class="btn">+ Add a seat</button>
@@ -88,7 +89,7 @@
       </label>
       <label title="If a player doesn't answer in time, a safe default is used. 0 = wait forever.">Decision timeout (s, 0 = none) <input id="timeout" type="number" min="0" value="0" style="width:6em"></label>
       <label>Starting life <input id="life" type="number" min="1" placeholder="default" style="width:6em"></label>
-      <input type="checkbox" id="agent-names" style="display:none">
+      <label class="hidden"><input type="checkbox" id="agent-names"> Unnamed agents invent their own name</label>
     </div>
     <div class="row">
       <button id="create" class="btn primary">Create the game</button>
@@ -189,6 +190,7 @@
     <div class="row"><button class="btn primary" id="help-close">To the table</button></div>
   </div>
 </div>
+<script src="runtime/shim.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

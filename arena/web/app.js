@@ -7,8 +7,8 @@
 // to battlefield to graveyard and no image is ever re-created (which is what used to make the board flash).
 
 const EXAMPLES = [
-  "random:commander",
-  "random:commander",
+  "",
+  "",
 ];
 const $ = (s, root) => (root || document).querySelector(s);
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
@@ -25,13 +25,8 @@ function myToken(g, seat) { return (tokens()[g] || {})[seat]; }
 function keys() { return store("mtgai-keys", {}); }
 function saveKey(g, k) { const m = keys(); m[g] = k; put("mtgai-keys", m); }
 
-const API_BASE = new URL(".", document.baseURI).pathname.replace(/\/$/, "");
-function apiUrl(path) {
-  return path.startsWith("/") ? API_BASE + path : API_BASE + "/" + path;
-}
-
 async function api(method, path, body, headers) {
-  const r = await fetch(apiUrl(path), { method, headers: { "Content-Type": "application/json", ...(headers || {}) }, body: body ? JSON.stringify(body) : undefined });
+  const r = await fetch(path, { method, headers: { "Content-Type": "application/json", ...(headers || {}) }, body: body ? JSON.stringify(body) : undefined });
   let j = {};
   try { j = await r.json(); } catch {}
   if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
@@ -46,7 +41,7 @@ function parseHash() {
 // ================================================================ lobby
 
 /**
- * The deck list: Archidekt decks played here before and every precon that comes with Forge, picked by typing part of
+ * The deck list: Archidekt decks played here before and every precon that comes with the arena, picked by typing part of
  * a name (the browser's own suggestions). Labels map back to the ids the server takes as a seat's deck_url.
  */
 const deckLib = { byLabel: new Map(), byId: new Map(), loaded: false };
@@ -69,7 +64,8 @@ function seatDeck(r) {
     const t = r.querySelector(".s-pick").value.trim();
     return deckLib.byLabel.get(t) || (/archidekt\.com|^precon:/i.test(t) ? t : null);
   }
-  return r.querySelector(".s-url").value.trim();
+  const u = r.querySelector(".s-url");
+  return u.dataset.list ? "list:" + u.dataset.list : u.value.trim();
 }
 
 function seatRow(i, url, ctl, name) {
@@ -78,13 +74,13 @@ function seatRow(i, url, ctl, name) {
   const listed = /^precon:/i.test(url || "");
   r.innerHTML = `<span>Seat ${i}</span>
     <span class="s-deck"><select class="s-src" title="Where this seat's deck comes from"><option value="url">Archidekt link</option><option value="list">From the deck list</option><option value="random">Random deck</option></select>
-    <input type="text" class="s-url" placeholder="https://archidekt.com/decks/..." value="${esc(rnd || listed ? "" : url)}">
-    <input type="text" class="s-pick" list="decklib" placeholder="Type to search: decks played here, Commander precons, precons…" title="Decks played here before, and every preconstructed deck that comes with Forge (Commander precons and others). Type part of a name, a set code or a year.">
+    <input type="text" class="s-url" placeholder="https://archidekt.com/decks/... (or paste a deck list)" title="An Archidekt deck link, or a whole deck list pasted here (one card per line, like &quot;4 Lightning Bolt&quot;)" value="${esc(rnd || listed ? "" : url)}">
+    <input type="text" class="s-pick" list="decklib" placeholder="Type to search: decks played here, Commander precons, precons…" title="Decks played here before, and every preconstructed deck that comes with the arena (Commander precons and others). Type part of a name, a set code or a year.">
     <span class="s-rnd dim">Dealt when the game is created: a random 1–3 colour deck, or a random commander deck in a Commander game.</span></span>
-    <select class="s-ctl"><option value="human">Human (you, in the browser)</option><option value="forge_ai">Forge AI</option></select>
+    <select class="s-ctl"><option value="human">Human (you, in the browser)</option><option value="builtin_ai">Built-in AI</option></select>
     <input type="text" class="s-name" placeholder="name (optional)" title="Optional seat display name" value="${esc(name || "")}">
     <button class="del" title="remove">×</button>`;
-  r.querySelector(".s-ctl").value = ctl === "human" ? "human" : "forge_ai";
+  r.querySelector(".s-ctl").value = ctl === "human" ? "human" : "builtin_ai";
   const src = r.querySelector(".s-src");
   src.value = rnd ? "random" : listed ? "list" : "url";
   if (listed) { const d = deckLib.byId.get(url); r.querySelector(".s-pick").value = d ? deckLabel(d) : url; }
@@ -94,6 +90,17 @@ function seatRow(i, url, ctl, name) {
   const pick = r.querySelector(".s-pick");
   pick.oninput = () => pick.classList.toggle("bad", deckLib.loaded && !!pick.value.trim() && !seatDeckOk(pick.value.trim()));
   r.querySelector(".del").onclick = () => { r.remove(); renumber(); };
+  // a deck list pasted into the link field (Archidekt's export, MTGO/Arena text…) is kept whole, lines and all
+  const urlIn = r.querySelector(".s-url");
+  urlIn.addEventListener("paste", (e) => {
+    const t = e.clipboardData?.getData("text") || "";
+    if (!/\n/.test(t.trim())) return;
+    e.preventDefault();
+    urlIn.dataset.list = t;
+    const n = (t.match(/^\s*\d+/gm) || []).reduce((a, x) => a + parseInt(x, 10), 0);
+    urlIn.value = `Pasted deck list (${n} cards)`;
+  });
+  urlIn.addEventListener("input", () => { delete urlIn.dataset.list; });
   return r;
 }
 const seatDeckOk = (t) => deckLib.byLabel.has(t) || /archidekt\.com|^precon:/i.test(t);
@@ -101,9 +108,9 @@ function renumber() { [...document.querySelectorAll(".seatrow")].forEach((r, i) 
 
 function initLobby() {
   const seats = $("#seats");
-  seats.append(seatRow(0, EXAMPLES[0], "human"), seatRow(1, EXAMPLES[1], "forge_ai"));
+  seats.append(seatRow(0, EXAMPLES[0], "human"), seatRow(1, EXAMPLES[1], "builtin_ai"));
   loadDeckList();
-  $("#add-seat").onclick = () => { seats.append(seatRow(seats.children.length, EXAMPLES[seats.children.length % 2], "forge_ai")); };
+  $("#add-seat").onclick = () => { seats.append(seatRow(seats.children.length, EXAMPLES[seats.children.length % 2], "builtin_ai")); };
   $("#create").onclick = async () => {
     const msg = $("#create-msg");
     const rows = [...document.querySelectorAll(".seatrow")];
@@ -115,7 +122,7 @@ function initLobby() {
       decision_timeout_s: parseInt($("#timeout").value || "0", 10),
       agents_choose_names: $("#agent-names").checked,
     };
-    // the Forge AI speed last picked in a game carries over to new ones
+    // the built-in AI speed last picked in a game carries over to new ones
     const delay = store("mtgai-forge-delay", null);
     if (delay != null) body.forge_ai_delay_ms = delay;
     const life = parseInt($("#life").value, 10);
@@ -126,7 +133,7 @@ function initLobby() {
       const g = await api("POST", "/api/games", body);
       saveKey(g.game_id, g.host_key);
       const missing = g.seats.flatMap((s) => s.deck.missing_cards.map((c) => `seat ${s.seat}: ${c}`));
-      msg.textContent = missing.length ? "Created. Cards Forge doesn't know (left out): " + missing.join(", ") : "Created.";
+      msg.textContent = missing.length ? "Created. Cards the rules engine doesn't know (left out): " + missing.join(", ") : "Created.";
       location.hash = `game=${g.game_id}&key=${g.host_key}`;
       loadDeckList(); // (decks fetched from Archidekt now count as played here)
     } catch (e) {
@@ -144,7 +151,7 @@ async function refreshGames() {
       t.innerHTML = "<tr><th>Game</th><th>Status</th><th>Players</th><th></th></tr>";
       for (const g of j.games) {
         const tr = el("tr");
-        const seats = g.seats.map((s) => `${esc(s.name)} <span class="pseat">(${esc(s.deck)}${s.controller === "forge_ai" ? ", Forge AI" : s.joined ? "" : ", seat open"})</span>`).join("<br>");
+        const seats = g.seats.map((s) => `${esc(s.name)} <span class="pseat">(${esc(s.deck)}${s.controller === "builtin_ai" ? ", Built-in AI" : s.joined ? "" : ", seat open"})</span>`).join("<br>");
         const st = g.status + (g.winner ? ` — ${esc(g.winner)} won` : "");
         tr.innerHTML = `<td>${g.game_id}<div class="pseat">${g.format}</div></td><td>${st}</td><td>${seats}</td><td><div class="gacts"></div></td>`;
         const acts = tr.querySelector(".gacts");
@@ -307,7 +314,7 @@ const seatName = (i) => (i < 0 ? "The game" : (S.seats[i]?.name || "Seat " + i))
 const seatColor = (i) => `var(--s${((i % 6) + 6) % 6})`;
 const pidColor = (pid) => { const s = seatByPid(pid); return s ? seatColor(s.seat) : "var(--gilt)"; };
 const playerName = (pid) => S.shown?.players.find((p) => p.id === pid)?.name || seatByPid(pid)?.name || pid;
-const kindLabel = (k) => (k === "forge_ai" ? "Forge AI" : k === "human" ? "Human" : "AI agent");
+const kindLabel = (k) => (k === "builtin_ai" ? "Built-in AI" : k === "human" ? "Human" : "AI agent");
 
 function onLive(j) {
   const lobby = j.lobby;
@@ -365,9 +372,10 @@ function renderTopbar(lobby) {
   $("#btn-rematch").classList.toggle("hidden", !S.key || lobby.status === "lobby");
   $("#btn-rematch").classList.toggle("primary", lobby.status === "finished" || lobby.status === "error");
   $("#btn-close").classList.toggle("hidden", !S.key);
-  // only the host sets the pace, and only where the Forge AI plays
+  $("#dl-record").classList.toggle("hidden", !S.key);
+  // only the host sets the pace, and only where the built-in AI plays
   const fs = $("#forge-speed");
-  $("#forge-ctl").classList.toggle("hidden", !S.key || lobby.status === "finished" || lobby.status === "error" || lobby.forge_ai_delay_ms == null || !lobby.seats.some((s) => s.controller === "forge_ai"));
+  $("#forge-ctl").classList.toggle("hidden", !S.key || lobby.status === "finished" || lobby.status === "error" || lobby.forge_ai_delay_ms == null || !lobby.seats.some((s) => s.controller === "builtin_ai"));
   if (document.activeElement !== fs && !S.settingPace) showForgeSpeed(lobby.forge_ai_delay_ms);
   const mySeat = playingSeat(S.game);
   // the seat this browser plays can concede while the game runs (and that player is still in it)
@@ -419,11 +427,11 @@ function renderJoin(lobby) {
   box.dataset.sig = sig;
   box.replaceChildren(...lobby.seats.map((s) => {
     const c = el("div", "prompt-card");
-    if (s.controller === "forge_ai") { c.innerHTML = `<b>Seat ${s.seat}</b> — ${esc(s.deck.name)} — played by Forge AI`; return c; }
+    if (s.controller === "builtin_ai") { c.innerHTML = `<b>Seat ${s.seat}</b> — ${esc(s.deck.name)} — played by the built-in AI`; return c; }
     if (s.controller === "human") {
       c.innerHTML = `<b>Seat ${s.seat}</b> — ${esc(s.deck.name)} — human player ${s.joined ? `<span class="joined">✓ ${esc(s.name)}${myToken(S.game, s.seat) ? " (this browser)" : ""}</span>` : "<i>open</i>"}`;
       if (s.joined && myToken(S.game, s.seat)) {
-        const link = `${location.origin}/#game=${S.game}&p=${s.seat}&t=${myToken(S.game, s.seat)}`;
+        const link = window.arena ? window.arena.link(`game=${S.game}&p=${s.seat}&t=${myToken(S.game, s.seat)}`, S.game) : `${location.origin}/#game=${S.game}&p=${s.seat}&t=${myToken(S.game, s.seat)}`;
         const b = el("button", "btn small takeseat", "Copy player link (to play this seat from another browser)");
         b.onclick = () => copyText(link, b);
         c.append(el("div"), b);
@@ -517,11 +525,11 @@ const DECISION_WORDS = {
 
 /**
  * Seats whose own answers (with their reasoning) reach this viewer. Their moves are narrated from those answers;
- * everyone else's (Forge AI, or other seats when watching through one player's eyes) from the game log.
+ * everyone else's (the built-in AI, or other seats when watching through one player's eyes) from the game log.
  */
 function answeredSeats() {
   const out = new Set();
-  for (const s of S.seats) if (s.controller !== "forge_ai" && (S.p === "all" || String(s.seat) === String(S.p))) out.add(s.seat);
+  for (const s of S.seats) if (s.controller !== "builtin_ai" && (S.p === "all" || String(s.seat) === String(S.p))) out.add(s.seat);
   return out;
 }
 
@@ -681,7 +689,7 @@ function narrateLog(e, covered) {
   if (e.type === "damage" || e.type === "zone_change" || e.type === "life" || e.type === "game_outcome") {
     // results of a resolving spell or ability sit under it
     const nest = chain.resolving && e.type !== "game_outcome" ? 1 : 0;
-    // Forge's closing summary counts turns its own way; the closing table gives the rounds
+    // a closing summary that counts turns its own way is left out; the closing table gives the rounds
     if (e.type === "game_outcome" && /^(Turn \d+|Match Duration\b.*)$/i.test(t.trim())) return null;
     if (/^Send countered spell/.test(t)) return { seat: -1, html: "A spell was countered.", minor: true, event: true, time: Date.now(), chain: nest };
     return { seat: actor ? actor.seat : -1, html: rich(t), minor: true, event: true, time: Date.now(), chain: nest };
@@ -751,8 +759,10 @@ const faceSig = new Map();
 const seatEls = new Map();
 
 function imgUrl(c) {
+  // the host sends each card's picture (Scryfall); anything else is looked up on Scryfall by name
+  if (c.img) return c.img;
   const name = c.real_name || c.name;
-  return apiUrl(`/api/cardimage?name=${encodeURIComponent(name)}${c.set ? "&set=" + encodeURIComponent(c.set) : ""}${c.token ? "&token=1" : ""}`);
+  return `https://api.scryfall.com/cards/named?exact=${encodeURIComponent(name)}&format=image&version=normal${c.set ? "&set=" + encodeURIComponent(c.set) : ""}`;
 }
 
 function colorClass(c) {
@@ -834,7 +844,7 @@ function cardEl(key, c) {
     els.set(key, d);
   }
   d._card = c;
-  const fs = [c.name, c.real_name, c.face_down, c.hidden, settings.images, c.set].join("|");
+  const fs = [c.name, c.real_name, c.face_down, c.hidden, settings.images, c.set, c.img].join("|");
   if (faceSig.get(key) !== fs) { faceSig.set(key, fs); fillFace(d.firstElementChild, c); }
   setHTML(d.children[1], badgesHTML(c));
   d.classList.toggle("tapped", !!c.tapped);
@@ -1715,7 +1725,7 @@ const announcer = {
   clear() { this.q = []; this.busy = false; $("#banner").classList.add("hidden"); $("#feed").replaceChildren(); clearTimeout(this.t); updateGameOver(); },
   push(ev) {
     if (settings.pace === "off") { if (ev.reasoning && ev.seat >= 0) say(S.seats[ev.seat]?.player_id, ev.reasoning, seatName(ev.seat)); return; }
-    // falling behind: first drop minor notes, then old turn banners; real moves (Forge AI's included, which carry no
+    // falling behind: first drop minor notes, then old turn banners; real moves (the built-in AI's included, which carry no
     // reasoning) are kept and simply shown faster
     if (this.q.length > 6) this.q = this.q.filter((x) => !x.minor);
     if (this.q.length > 8) { const lastTurn = this.q.map((x) => !!x.turn).lastIndexOf(true); this.q = this.q.filter((x, i) => !x.turn || i === lastTurn); }
@@ -2444,7 +2454,7 @@ async function submitMine(token, answer, errBox, label) {
   document.querySelectorAll("#quickbar button, #cardmenu button").forEach((b) => (b.disabled = true));
   const restore = () => { mine.sending = false; body.querySelectorAll("button, select, input").forEach((b) => (b.disabled = !!b.dataset.off)); if (mine.validate) mine.validate(); $("#quickbar").dataset.sig = "x"; renderQuickbar(); };
   try {
-    const r = await fetch(apiUrl(`/api/agent/act?wait=0`), { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: JSON.stringify(answer) });
+    const r = await fetch(`/api/agent/act?wait=0`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: JSON.stringify(answer) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) { errBox.textContent = j.error || ("HTTP " + r.status); restore(); errBox.scrollIntoView({ block: "nearest" }); return; }
     mine = freshMine(null); mine.last = label || null; refreshSelectable();
@@ -2465,7 +2475,7 @@ async function manaToggle(token) {
   const lab = el("label", "manual", `<input type="checkbox"> Choose which lands to tap myself`);
   lab.title = "Off: the game taps your lands for you when you cast something (the chronicle says which). On: you pick each land.";
   const cb = $("input", lab);
-  const call = (body) => fetch(apiUrl("/api/agent/settings"), { method: body ? "POST" : "GET", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: body ? JSON.stringify(body) : undefined }).then((r) => r.json());
+  const call = (body) => fetch("/api/agent/settings", { method: body ? "POST" : "GET", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: body ? JSON.stringify(body) : undefined }).then((r) => r.json());
   if (S.autoPay == null) { try { S.autoPay = (await call()).auto_pay_mana !== false; } catch { S.autoPay = true; } }
   cb.checked = !S.autoPay;
   cb.onchange = async () => { S.autoPay = !cb.checked; try { await call({ auto_pay_mana: S.autoPay }); } catch {} };
@@ -2729,11 +2739,8 @@ async function spawnGame(kind) {
     const m = timelineUI.branchTarget();
     if (!m) return;
     const words = `Start a new game from round ${m.round || m.turn}${m.active ? " (" + m.active + "'s turn" : ""}, ${PHASES.find((p) => p[0] === m.phase)?.[1] || m.phase}${m.active ? ")" : ""}?\n\n` +
-      "The board is copied as it was: every card in every zone (libraries in order), life, counters, mana and whose turn it is. " +
-      (m.stack_busy ? "Spells and abilities on the stack at that moment are NOT carried over. " : "") +
-      (/damage/.test(m.phase) ? "A combat can't be copied once damage is being dealt: the branch starts at the end of combat. "
-        : S.seats.length > 2 && /declare_/.test(m.phase) ? "With more than two players, a combat in progress can't be copied: the branch starts at the beginning of combat, and attackers are declared again. " : "") +
-      "Effects that last until end of turn and this turn's history (spells cast, damage dealt) start fresh.\n\nThis game is left as it is.";
+      "The game is played again up to that moment, so everything is exactly as it was: every card in every zone (libraries in order), " +
+      "life, counters, mana, spells and abilities on the stack, combat, effects that last until end of turn, and whose turn it is.\n\nThis game is left as it is.";
     if (!confirm(words)) return;
     body = { at: m.i };
   }
@@ -2764,7 +2771,7 @@ async function concedeMine() {
   const b = $("#btn-concede");
   b.disabled = true;
   try {
-    const r = await fetch(apiUrl("/api/agent/concede"), { method: "POST", headers: { Authorization: "Bearer " + token } });
+    const r = await fetch("/api/agent/concede", { method: "POST", headers: { Authorization: "Bearer " + token } });
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "HTTP " + r.status);
     setText(b, "⚐ Conceding…");
     poll();
@@ -2784,7 +2791,7 @@ async function closeGame() {
   } catch (e) { alert("Could not close the game: " + e.message); }
 }
 
-/** Shows a game's Forge AI pause, adding an entry for a value (set through the API) that isn't in the list. */
+/** Shows a game's built-in AI pause, adding an entry for a value (set through the API) that isn't in the list. */
 function showForgeSpeed(ms) {
   const fs = $("#forge-speed"), v = String(ms);
   if (![...fs.options].some((o) => o.value === v)) { const o = el("option"); o.value = v; o.textContent = `${ms / 1000} s a move`; fs.append(o); }
@@ -2837,6 +2844,18 @@ function initControls() {
   vb.onclick = (e) => { e.stopPropagation(); vp.classList.toggle("hidden"); vb.setAttribute("aria-expanded", String(!vp.classList.contains("hidden"))); };
   document.addEventListener("mousedown", (e) => { if (!vp.contains(e.target) && e.target !== vb) { vp.classList.add("hidden"); vb.setAttribute("aria-expanded", "false"); } });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") vp.classList.add("hidden"); });
+  $("#dl-record").onclick = async (e) => {
+    e.preventDefault();
+    try {
+      const r = await api("GET", `/api/games/${S.game}/record?key=${encodeURIComponent(S.key || "")}`);
+      const out = { ...r.summary, events: String(r.events || "").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return l; } }), final_state: r.final_state };
+      const a = el("a");
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(out, null, 1)], { type: "application/json" }));
+      a.download = `${S.game}-history.json`;
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    } catch (err) { alert("Could not get the history: " + err.message); }
+  };
   $("#btn-help").onclick = () => $("#help").classList.remove("hidden");
   $("#help-close").onclick = () => $("#help").classList.add("hidden");
   $("#help").onclick = (e) => { if (e.target.id === "help") $("#help").classList.add("hidden"); };
@@ -2866,3 +2885,68 @@ initLobby();
 refreshGames();
 window.addEventListener("hashchange", showRoute);
 showRoute();
+
+// Same-origin postMessage bridge so My MTG Collection's Battle Arena tab can launch Vault deck matches directly
+window.addEventListener("message", async (ev) => {
+  if (ev.origin !== location.origin) return;
+  const msg = ev.data;
+  if (!msg || typeof msg !== "object") return;
+  const reply = (payload) => {
+    try { (ev.source || window.parent)?.postMessage(payload, location.origin); } catch {}
+  };
+  if (msg.type === "mtg-collection:ping") {
+    reply({ type: "mtg-arena:ready" });
+    return;
+  }
+  if (msg.type === "mtg-collection:start-match" && msg.payload) {
+    try {
+      const data = await api("POST", "/api/games", msg.payload);
+      saveKey(data.game_id, data.host_key);
+      // Auto-join the first Human seat (if any) so the player drops straight onto the tabletop
+      const humanSeats = (data.seats || []).filter((s) => s.controller === "human");
+      let initialPersp = "all";
+      if (humanSeats.length === 1) {
+        const hs = humanSeats[0];
+        try {
+          const joined = await api(
+            "POST",
+            `/api/games/${encodeURIComponent(data.game_id)}/join?key=${encodeURIComponent(data.host_key)}`,
+            { seat: hs.seat, name: hs.name }
+          );
+          if (joined?.token) {
+            saveToken(data.game_id, hs.seat, joined.token);
+            initialPersp = String(hs.seat);
+          }
+        } catch {}
+      }
+      const missingCardsBySeat = (data.seats || [])
+        .filter((st) => Array.isArray(st.deck?.missing_cards) && st.deck.missing_cards.length > 0)
+        .map((st) => ({
+          seat: st.seat,
+          deckName: st.deck?.name || `Seat ${st.seat + 1}`,
+          missing: st.deck.missing_cards,
+        }));
+      const nextHash = `#game=${encodeURIComponent(data.game_id)}&key=${encodeURIComponent(data.host_key)}${initialPersp !== "all" ? `&p=${encodeURIComponent(initialPersp)}` : ""}`;
+      location.hash = nextHash;
+      reply({
+        type: "mtg-arena:match-started",
+        requestId: msg.requestId,
+        gameId: data.game_id,
+        hostKey: data.host_key,
+        format: data.format,
+        viewerPath: `/arena/${nextHash}`,
+        seats: data.seats || [],
+        missingCardsBySeat,
+      });
+    } catch (err) {
+      reply({
+        type: "mtg-arena:match-error",
+        requestId: msg.requestId,
+        error: err?.message || "Failed to start Battle Arena match.",
+      });
+    }
+  }
+});
+if (window.parent && window.parent !== window) {
+  try { window.parent.postMessage({ type: "mtg-arena:ready" }, location.origin); } catch {}
+}

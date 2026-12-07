@@ -1,8 +1,6 @@
 import express from 'express';
 import cors from 'cors';
 import fs from 'fs';
-import http from 'http';
-import https from 'https';
 import path from 'path';
 import crypto from 'crypto';
 import zlib from 'zlib';
@@ -169,10 +167,6 @@ if (VAULT_PASSWORD) {
   app.use((req, res, next) => {
     if (req.path === '/api/health') return next();
     const authHeader = req.headers.authorization || '';
-    // Allow Human player-seat Bearer tokens through to the Forge Arena sidecar proxy
-    if (req.path.startsWith('/arena/api/agent/') && authHeader.startsWith('Bearer ')) {
-      return next();
-    }
     if (authHeader.startsWith('Basic ')) {
       try {
         const decoded = Buffer.from(authHeader.slice(6), 'base64').toString('utf8');
@@ -2913,163 +2907,54 @@ app.post('/api/decks/optimize-suggestions', async (req, res) => {
 });
 
 // =========================================================================
-// BATTLE ARENA SIDECAR BRIDGE & /arena REVERSE PROXY (FORGE AI + HUMAN ONLY)
+// BATTLE ARENA (BROWSER-NATIVE IRONSMITH WEBASSEMBLY — ZERO JAVA / SIDECAR)
 // =========================================================================
-const ARENA_URL = (process.env.ARENA_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
-const ARENA_TARGET = new URL(ARENA_URL);
-const ARENA_IS_HTTPS = ARENA_TARGET.protocol === 'https:';
-const ARENA_AGENT = ARENA_IS_HTTPS
-  ? new https.Agent({ keepAlive: true, maxSockets: 32, keepAliveMsecs: 30000 })
-  : new http.Agent({ keepAlive: true, maxSockets: 32, keepAliveMsecs: 30000 });
+const ARENA_WEB_DIR = path.join(ROOT_DIR, 'arena', 'web');
+const ARENA_VENDOR_DIR = path.join(ARENA_WEB_DIR, 'vendor', 'ironsmith');
+const ARENA_WASM_FILE = path.join(ARENA_VENDOR_DIR, 'engine_bg.wasm');
+const ARENA_WASM_GZ_FILE = path.join(ARENA_VENDOR_DIR, 'engine_bg.wasm.gz');
+const ARENA_VERSION_FILE = path.join(ARENA_VENDOR_DIR, '.version');
 
-app.get('/api/arena/status', async (_req, res) => {
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 2500);
-    const r = await fetch(`${ARENA_URL}/api/health`, { signal: ctrl.signal });
-    clearTimeout(timer);
-    if (!r.ok) {
-      return res.json({ ok: true, online: false, games: 0, arenaUrl: '/arena/' });
+app.get('/api/arena/status', (_req, res) => {
+  const ready = fs.existsSync(ARENA_WASM_FILE);
+  let version = '1.0.4';
+  if (ready && fs.existsSync(ARENA_VERSION_FILE)) {
+    try {
+      version = fs.readFileSync(ARENA_VERSION_FILE, 'utf8').trim() || version;
+    } catch {
+      // ignore version read error
     }
-    const data = await r.json().catch(() => ({}));
-    return res.json({
-      ok: true,
-      online: Boolean(data.ok),
-      games: Number(data.games) || 0,
-      arenaUrl: '/arena/',
-    });
-  } catch {
-    return res.json({ ok: true, online: false, games: 0, arenaUrl: '/arena/' });
   }
+  return res.json({
+    ok: true,
+    ready,
+    engine: 'ironsmith-wasm',
+    version,
+    arenaUrl: '/arena/',
+  });
 });
 
-app.get('/api/arena/precons', async (_req, res) => {
+// Same-origin Archidekt deck JSON proxy so Battle Arena can load Archidekt links from any domain (avoids CORS)
+app.get('/api/arena/archidekt', async (req, res) => {
+  const id = String(req.query.id || '').trim();
+  if (!/^\d{1,12}$/.test(id)) {
+    return res.status(400).json({ error: 'Valid numeric Archidekt deck id is required.' });
+  }
+  const cacheKey = `arena:archidekt:${id}`;
+  const cached = getCache(cacheKey);
+  if (cached) return res.json(cached);
   try {
-    const cached = getCache('arena:precons');
-    if (cached) return res.json(cached);
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 10000);
-    const r = await fetch(`${ARENA_URL}/api/decks`, { signal: ctrl.signal });
-    clearTimeout(timer);
+    const r = await fetch(`https://archidekt.com/api/decks/${id}/`, {
+      headers: { ...SCRYFALL_HEADERS, Accept: 'application/json' },
+    });
     if (!r.ok) {
-      return res.status(502).json({ error: `Arena returned HTTP ${r.status}` });
+      return res.status(r.status).json({ error: `Archidekt returned HTTP ${r.status} for deck ${id}` });
     }
     const data = await r.json();
-    const payload = { ok: true, decks: Array.isArray(data.decks) ? data.decks : [] };
-    setCache('arena:precons', payload, 10 * 60 * 1000);
-    return res.json(payload);
-  } catch {
-    return res.status(503).json({
-      error: 'Battle Arena engine is offline. Start it with `bash arena/scripts/run.sh` (Linux) or `npm run arena:start` (Windows).',
-    });
-  }
-});
-
-app.post('/api/arena/start', async (req, res) => {
-  try {
-    const rawSeats = Array.isArray(req.body?.seats) ? req.body.seats : [];
-    if (rawSeats.length < 2 || rawSeats.length > 4) {
-      return res.status(400).json({ error: 'Choose between 2 and 4 seats to start a match.' });
-    }
-
-    // Use the live in-memory vault directly (avoids synchronous disk reads and stale-save races)
-    const forgeSeats = [];
-
-    for (let i = 0; i < rawSeats.length; i++) {
-      const s = rawSeats[i] || {};
-      const ctlRaw = String(s.controller || 'forge_ai').toLowerCase();
-      if (ctlRaw !== 'human' && ctlRaw !== 'forge_ai') {
-        return res.status(400).json({ error: `Seat ${i + 1}: only "human" and "forge_ai" controllers are supported.` });
-      }
-      const seatPayload = {
-        controller: ctlRaw,
-        ...(s.name && String(s.name).trim() ? { name: String(s.name).trim() } : {}),
-      };
-
-      const source = String(s.source || 'vault');
-      if (source === 'vault') {
-        const deck = (vault.decks || []).find((d) => d.id === s.deckId);
-        if (!deck) {
-          return res.status(404).json({ error: `Seat ${i + 1}: selected deck was not found in your vault.` });
-        }
-        const commanders = [];
-        const main = [];
-        for (const entry of deck.cards || []) {
-          if (entry.isMaybeboard || !entry.card?.name) continue;
-          const cardObj = {
-            name: entry.card.name,
-            quantity: Math.max(1, Number(entry.quantity) || 1),
-            ...(entry.card.setCode ? { set: entry.card.setCode } : {}),
-            ...(entry.card.collectorNumber ? { collectorNumber: entry.card.collectorNumber } : {}),
-          };
-          if (entry.isCommander) commanders.push(cardObj);
-          else main.push(cardObj);
-        }
-        if (commanders.length === 0 && main.length === 0) {
-          return res.status(400).json({ error: `Seat ${i + 1}: "${deck.name}" has no cards.` });
-        }
-        seatPayload.deck = { name: deck.name, commanders, main };
-      } else if (source === 'precon') {
-        const preconId = String(s.preconId || '').trim();
-        if (!preconId) {
-          return res.status(400).json({ error: `Seat ${i + 1}: pick a Forge precon deck.` });
-        }
-        seatPayload.deck_url = preconId;
-      } else if (source === 'random') {
-        seatPayload.deck_url = req.body?.format === 'constructed' ? 'random:constructed' : 'random:commander';
-      } else {
-        return res.status(400).json({ error: `Seat ${i + 1}: unknown deck source "${source}".` });
-      }
-
-      forgeSeats.push(seatPayload);
-    }
-
-    const arenaBody = {
-      seats: forgeSeats,
-      format: req.body?.format || 'auto',
-      decision_timeout_s: 0,
-      agents_choose_names: false,
-      ...(Number.isFinite(Number(req.body?.forgeAiDelayMs))
-        ? { forge_ai_delay_ms: Math.max(0, Number(req.body.forgeAiDelayMs)) }
-        : { forge_ai_delay_ms: 1500 }),
-      ...(Number(req.body?.startingLife) > 0 ? { starting_life: Number(req.body.startingLife) } : {}),
-    };
-
-    const r = await fetch(`${ARENA_URL}/api/games`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(arenaBody),
-    });
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      return res.status(r.status).json({ error: data.error || `Arena returned HTTP ${r.status}` });
-    }
-
-    const missingCardsBySeat = (data.seats || [])
-      .filter((st) => Array.isArray(st.deck?.missing_cards) && st.deck.missing_cards.length > 0)
-      .map((st) => ({
-        seat: st.seat,
-        deckName: st.deck?.name || `Seat ${st.seat + 1}`,
-        missing: st.deck.missing_cards,
-      }));
-
-    return res.json({
-      ok: true,
-      gameId: data.game_id,
-      hostKey: data.host_key,
-      format: data.format,
-      viewerPath: `/arena/#game=${encodeURIComponent(data.game_id)}&key=${encodeURIComponent(data.host_key)}`,
-      seats: data.seats || [],
-      missingCardsBySeat,
-    });
+    setCache(cacheKey, data, 10 * 60 * 1000);
+    return res.json(data);
   } catch (err) {
-    console.error('Arena start match error:', err);
-    return res.status(503).json({
-      error:
-        err?.cause?.code === 'ECONNREFUSED'
-          ? 'Battle Arena engine is offline. Start it with `bash arena/scripts/run.sh` (Linux) or `npm run arena:start` (Windows).'
-          : err?.message || 'Could not start Battle Arena match.',
-    });
+    return res.status(502).json({ error: err?.message || 'Could not reach Archidekt.' });
   }
 });
 
@@ -3081,75 +2966,42 @@ app.use((req, res, next) => {
   return next();
 });
 
-// Reverse-proxy /arena/* -> local Forge Arena sidecar (protects Arena behind VAULT_PASSWORD too!)
-app.use('/arena', (req, res) => {
-  try {
-    const transport = ARENA_IS_HTTPS ? https : http;
-    const upstreamPath = (req.url || '/').startsWith('/') ? req.url : `/${req.url}`;
-
-    const headers = { ...req.headers, host: ARENA_TARGET.host };
-    delete headers['content-length'];
-    // Don't forward Vault Basic Auth to Forge (only forward Arena Bearer seat tokens)
-    if (headers.authorization && headers.authorization.startsWith('Basic ')) {
-      delete headers.authorization;
-    }
-
-    const hasParsedBody =
-      req.method !== 'GET' &&
-      req.method !== 'HEAD' &&
-      req.body !== undefined &&
-      req.headers['content-type']?.includes('application/json');
-    const serializedBody = hasParsedBody ? Buffer.from(JSON.stringify(req.body), 'utf8') : null;
-    if (serializedBody) {
-      headers['content-length'] = String(serializedBody.length);
-    }
-
-    const proxyReq = transport.request(
-      {
-        protocol: ARENA_TARGET.protocol,
-        hostname: ARENA_TARGET.hostname,
-        port: ARENA_TARGET.port || (ARENA_IS_HTTPS ? 443 : 80),
-        agent: ARENA_AGENT,
-        method: req.method,
-        path: upstreamPath,
-        headers,
-        timeout: 120000,
-      },
-      (proxyRes) => {
-        res.status(proxyRes.statusCode || 502);
-        for (const [k, v] of Object.entries(proxyRes.headers)) {
-          if (v !== undefined && k.toLowerCase() !== 'transfer-encoding') {
-            res.setHeader(k, v);
-          }
-        }
-        proxyRes.pipe(res, { end: true });
-      }
-    );
-
-    proxyReq.on('timeout', () => {
-      proxyReq.destroy();
-      if (!res.headersSent) res.status(504).json({ error: 'Arena proxy request timed out.' });
-    });
-
-    proxyReq.on('error', () => {
-      if (!res.headersSent) {
-        res.status(503).send(
-          '<html><body style="font-family:sans-serif;background:#1a1007;color:#f3dc8f;padding:2rem;text-align:center;"><h2>Battle Arena Engine Offline</h2><p>Start the Forge sidecar with <code>bash arena/scripts/run.sh</code> (Linux) or <code>npm run arena:start</code> (Windows).</p></body></html>'
-        );
-      }
-    });
-
-    if (serializedBody) {
-      proxyReq.end(serializedBody);
-    } else if (req.method === 'GET' || req.method === 'HEAD') {
-      proxyReq.end();
-    } else {
-      req.pipe(proxyReq, { end: true });
-    }
-  } catch (err) {
-    if (!res.headersSent) res.status(500).json({ error: err.message || 'Arena proxy error' });
+// Fast pre-compressed WASM delivery (streams ~7 MB .wasm.gz at 0% CPU with immutable browser caching)
+app.get('/arena/vendor/ironsmith/engine_bg.wasm', (req, res, next) => {
+  if (
+    /\bgzip\b/i.test(String(req.headers['accept-encoding'] || '')) &&
+    fs.existsSync(ARENA_WASM_GZ_FILE)
+  ) {
+    res.setHeader('Content-Type', 'application/wasm');
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    return res.sendFile(ARENA_WASM_GZ_FILE);
   }
+  return next();
 });
+
+// Serve browser-native Ironsmith Battle Arena static files behind VAULT_PASSWORD
+if (fs.existsSync(ARENA_WEB_DIR)) {
+  app.use(
+    '/arena/vendor',
+    express.static(path.join(ARENA_WEB_DIR, 'vendor'), {
+      maxAge: '1y',
+      immutable: true,
+    })
+  );
+  app.use(
+    '/arena',
+    express.static(ARENA_WEB_DIR, {
+      maxAge: '5m',
+      setHeaders(res, filePath) {
+        if (filePath.endsWith('index.html') || filePath.endsWith('config.json')) {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
+    })
+  );
+}
 
 // Production static files serving (immutable long-term cache for Vite hashed /assets/*, no-cache for index.html)
 const distDir = path.join(ROOT_DIR, 'dist');

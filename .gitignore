@@ -8,10 +8,8 @@ release/
 # Local user vault, personal collection & API caches (NEVER commit)
 data/
 
-# Battle Arena local Forge/JDK downloads, compiled Java classes & match logs (NEVER commit)
-arena/vendor/
-arena/data/
-arena/server/build/
+# Battle Arena local Ironsmith WebAssembly download (NEVER commit)
+arena/web/vendor/
 
 # Environment & secrets
 .env
