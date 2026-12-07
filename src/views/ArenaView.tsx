@@ -101,7 +101,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
   const [engineVersion, setEngineVersion] = useState('1.0.4');
   const [format, setFormat] = useState<'auto' | 'commander' | 'constructed'>('auto');
   const [startingLife, setStartingLife] = useState<string>('');
-  const [aiDelayMs, setAiDelayMs] = useState<number>(1500);
+  const [aiDelayMs, setAiDelayMs] = useState<number>(400);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeMatch, setActiveMatch] = useState<ActiveMatch | null>(null);
@@ -109,6 +109,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
   const [tabletopReady, setTabletopReady] = useState(false);
   const [tabletopError, setTabletopError] = useState<string | null>(null);
   const [showTabletop, setShowTabletop] = useState(false);
+  const [iframeMounted, setIframeMounted] = useState(false);
   const [fullScreen, setFullScreen] = useState(false);
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -349,6 +350,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
     setCompileProgress({ phase: 'wasm', done: 0, total: 0, message: 'Initializing Battle Arena...' });
     setTabletopReady(false);
     setTabletopError(null);
+    setIframeMounted(true);
     setShowTabletop(true);
 
     if (iframeReadyRef.current) {
@@ -357,6 +359,15 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
   };
 
   const handleBackToSetup = () => {
+    // Gracefully close the active game while keeping the Web Worker + compiled card registry warm for instant rematches!
+    try {
+      iframeRef.current?.contentWindow?.postMessage(
+        { type: 'mtg-collection:close-active' },
+        window.location.origin
+      );
+    } catch {
+      // ignore if iframe not mounted
+    }
     setFullScreen(false);
     setShowTabletop(false);
     setStarting(false);
@@ -365,172 +376,173 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
     setTabletopReady(false);
     setTabletopError(null);
     pendingLaunchRef.current = null;
-    iframeReadyRef.current = false;
   };
 
-  // LIVE TABLETOP VIEW (runs Ironsmith WASM right inside the embedded /arena/ iframe)
-  if (showTabletop) {
-    return (
-      <div
-        className={
-          fullScreen
-            ? 'fixed inset-0 z-50 bg-[#120b05] p-2 sm:p-3 flex flex-col gap-2'
-            : 'space-y-3'
-        }
-      >
-        <div className="arena-panel-gold px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <Swords className="w-5 h-5 text-[#7a5414] shrink-0" />
-            <div className="min-w-0">
-              <div className="font-arena text-sm font-black text-[#2a1606] tracking-wider flex items-center gap-2 flex-wrap">
-                <span>
-                  {activeMatch
-                    ? `LIVE BATTLE ARENA — ${activeMatch.format.toUpperCase()}`
-                    : starting
-                      ? 'COMPILING DECKS IN WEBASSEMBLY...'
-                      : 'BATTLE ARENA LOBBY'}
-                </span>
-                {activeMatch && (
-                  <span className="text-[11px] font-mono-num px-2 py-0.5 rounded bg-[#2f6e3a]/15 text-[#1f5228] border border-[#2f6e3a]/40">
-                    Game {activeMatch.gameId}
-                  </span>
-                )}
-              </div>
-              <p className="text-[11px] text-[#5a4325]">
-                Running 100% locally in your browser via Ironsmith WebAssembly — keep this tab open while playing.
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleBackToSetup}
-              className="arena-btn-secondary px-3 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              NEW MATCH SETUP
-            </button>
-            <button
-              type="button"
-              onClick={() => setFullScreen((v) => !v)}
-              className="arena-btn-primary px-3 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer"
-            >
-              {fullScreen ? (
-                <>
-                  <Minimize2 className="w-3.5 h-3.5" />
-                  EXIT FULL SCREEN
-                </>
-              ) : (
-                <>
-                  <Maximize2 className="w-3.5 h-3.5" />
-                  FULL SCREEN
-                </>
-              )}
-            </button>
-          </div>
-        </div>
-
-        {activeMatch && activeMatch.missingCardsBySeat.length > 0 && (
-          <div className="px-4 py-2 rounded-[3px] bg-[#fff3d1] border border-[#b8861d] text-xs text-[#5a3b08] flex items-start gap-2">
-            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#a16207]" />
-            <div>
-              <strong>Note:</strong> Some cards couldn&apos;t be loaded and were skipped:{' '}
-              {activeMatch.missingCardsBySeat
-                .map((m) => `${m.deckName} (${m.missing.slice(0, 4).join(', ')}${m.missing.length > 4 ? ` +${m.missing.length - 4} more` : ''})`)
-                .join(' • ')}
-            </div>
-          </div>
-        )}
-
+  // Keep the Arena iframe mounted once started so the on-device WebAssembly compiled card cache stays warm across matches!
+  return (
+    <div className="space-y-5">
+      {/* LIVE TABLETOP VIEW (visible when a match is active; kept mounted hidden during setup so WASM stays warm) */}
+      {iframeMounted && (
         <div
-          className={`relative rounded-[4px] overflow-hidden border-2 border-[#6e5018] shadow-[0_14px_38px_rgba(0,0,0,0.75)] bg-[#140c06] ${
-            fullScreen ? 'flex-1 min-h-0' : ''
-          }`}
+          className={
+            !showTabletop
+              ? 'hidden'
+              : fullScreen
+                ? 'fixed inset-0 z-50 bg-[#120b05] p-2 sm:p-3 flex flex-col gap-2'
+                : 'space-y-3'
+          }
         >
-          {tabletopError ? (
-            <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#140c06]/92 backdrop-blur-[2px] p-6">
-              <div className="arena-panel-gold max-w-lg w-full p-6 text-center space-y-3 shadow-2xl border-2 border-[#9e2a1e]">
-                <AlertTriangle className="w-8 h-8 text-[#9e2a1e] mx-auto" />
-                <h2 className="font-arena text-base font-black text-[#7a1d14] tracking-wider">
-                  BATTLE ARENA ENGINE ERROR
-                </h2>
-                <p className="text-xs text-[#5a4325] leading-relaxed break-words">
-                  {tabletopError}
+          <div className="arena-panel-gold px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Swords className="w-5 h-5 text-[#7a5414] shrink-0" />
+              <div className="min-w-0">
+                <div className="font-arena text-sm font-black text-[#2a1606] tracking-wider flex items-center gap-2 flex-wrap">
+                  <span>
+                    {activeMatch
+                      ? `LIVE BATTLE ARENA — ${activeMatch.format.toUpperCase()}`
+                      : starting
+                        ? 'COMPILING DECKS IN WEBASSEMBLY...'
+                        : 'BATTLE ARENA'}
+                  </span>
+                  {activeMatch && (
+                    <span className="text-[11px] font-mono-num px-2 py-0.5 rounded bg-[#2f6e3a]/15 text-[#1f5228] border border-[#2f6e3a]/40">
+                      Game {activeMatch.gameId}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-[#5a4325]">
+                  Running 100% locally on your device via Ironsmith WebAssembly — compiled cards stay cached for instant rematches.
                 </p>
-                <button
-                  type="button"
-                  onClick={handleBackToSetup}
-                  className="arena-btn-primary px-4 py-2 text-xs cursor-pointer"
-                >
-                  BACK TO MATCH SETUP
-                </button>
               </div>
             </div>
-          ) : (starting || !tabletopReady) && (
-            <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#140c06]/88 backdrop-blur-[2px] p-6">
-              <div className="arena-panel-gold max-w-md w-full p-6 text-center space-y-3.5 shadow-2xl">
-                <Loader2 className="w-8 h-8 animate-spin text-[#7a5414] mx-auto" />
-                <h2 className="font-arena text-base font-black text-[#2a1606] tracking-wider">
-                  {compileProgress?.phase === 'compiling'
-                    ? 'COMPILING CARD RULES IN WEBASSEMBLY'
-                    : compileProgress?.phase === 'starting'
-                      ? 'DEALING OPENING HANDS...'
-                      : 'LOADING IRONSMITH WEBASSEMBLY ENGINE'}
-                </h2>
-                <p className="text-xs font-semibold text-[#4a2c0c]">
-                  {compileProgress?.message || 'Starting WebAssembly rules engine...'}
-                </p>
-                {compileProgress && compileProgress.total > 0 && compileProgress.phase === 'compiling' && (
-                  <div className="space-y-1">
-                    <div className="w-full h-2.5 rounded-full bg-[#d8c494] border border-[#8a682a] overflow-hidden">
-                      <div
-                        className="h-full bg-gradient-to-r from-[#7a5414] via-[#c9a24a] to-[#2f6e3a] transition-all duration-300"
-                        style={{
-                          width: `${Math.min(100, Math.round((compileProgress.done / compileProgress.total) * 100))}%`,
-                        }}
-                      />
-                    </div>
-                    <div className="text-[11px] font-mono-num text-[#5a4325]">
-                      {Math.min(100, Math.round((compileProgress.done / compileProgress.total) * 100))}% ({compileProgress.done} / {compileProgress.total} unique cards)
-                    </div>
-                  </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleBackToSetup}
+                className="arena-btn-secondary px-3 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                NEW MATCH SETUP
+              </button>
+              <button
+                type="button"
+                onClick={() => setFullScreen((v) => !v)}
+                className="arena-btn-primary px-3 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                {fullScreen ? (
+                  <>
+                    <Minimize2 className="w-3.5 h-3.5" />
+                    EXIT FULL SCREEN
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 className="w-3.5 h-3.5" />
+                    FULL SCREEN
+                  </>
                 )}
-                <p className="text-[11px] text-[#5a4325] leading-relaxed">
-                  Ironsmith compiles every card&apos;s Oracle text directly inside your browser (~20–40 seconds for 100-card Commander decks). The tabletop opens automatically when ready.
-                </p>
+              </button>
+            </div>
+          </div>
+
+          {activeMatch && activeMatch.missingCardsBySeat.length > 0 && (
+            <div className="px-4 py-2 rounded-[3px] bg-[#fff3d1] border border-[#b8861d] text-xs text-[#5a3b08] flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#a16207]" />
+              <div>
+                <strong>Note:</strong> Some cards couldn&apos;t be loaded and were skipped:{' '}
+                {activeMatch.missingCardsBySeat
+                  .map((m) => `${m.deckName} (${m.missing.slice(0, 4).join(', ')}${m.missing.length > 4 ? ` +${m.missing.length - 4} more` : ''})`)
+                  .join(' • ')}
               </div>
             </div>
           )}
 
-          <iframe
-            ref={iframeRef}
-            title="MTG Battle Arena Tabletop"
-            src="/arena/"
-            onLoad={() => {
-              try {
-                iframeRef.current?.contentWindow?.postMessage(
-                  { type: 'mtg-collection:ping' },
-                  window.location.origin
-                );
-              } catch {
-                // ignore cross-frame init race
-              }
-            }}
-            className={
-              fullScreen
-                ? 'w-full h-full border-0 bg-[#140c06]'
-                : 'w-full h-[calc(100dvh-205px)] min-h-[580px] border-0 bg-[#140c06]'
-            }
-          />
-        </div>
-      </div>
-    );
-  }
+          <div
+            className={`relative rounded-[4px] overflow-hidden border-2 border-[#6e5018] shadow-[0_14px_38px_rgba(0,0,0,0.75)] bg-[#140c06] ${
+              fullScreen ? 'flex-1 min-h-0' : ''
+            }`}
+          >
+            {tabletopError ? (
+              <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#140c06]/92 backdrop-blur-[2px] p-6">
+                <div className="arena-panel-gold max-w-lg w-full p-6 text-center space-y-3 shadow-2xl border-2 border-[#9e2a1e]">
+                  <AlertTriangle className="w-8 h-8 text-[#9e2a1e] mx-auto" />
+                  <h2 className="font-arena text-base font-black text-[#7a1d14] tracking-wider">
+                    BATTLE ARENA ENGINE ERROR
+                  </h2>
+                  <p className="text-xs text-[#5a4325] leading-relaxed break-words">
+                    {tabletopError}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleBackToSetup}
+                    className="arena-btn-primary px-4 py-2 text-xs cursor-pointer"
+                  >
+                    BACK TO MATCH SETUP
+                  </button>
+                </div>
+              </div>
+            ) : (starting || !tabletopReady) && (
+              <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#140c06]/88 backdrop-blur-[2px] p-6">
+                <div className="arena-panel-gold max-w-md w-full p-6 text-center space-y-3.5 shadow-2xl">
+                  <Loader2 className="w-8 h-8 animate-spin text-[#7a5414] mx-auto" />
+                  <h2 className="font-arena text-base font-black text-[#2a1606] tracking-wider">
+                    {compileProgress?.phase === 'compiling'
+                      ? 'COMPILING CARD RULES IN WEBASSEMBLY'
+                      : compileProgress?.phase === 'starting'
+                        ? 'DEALING OPENING HANDS...'
+                        : 'LOADING IRONSMITH WEBASSEMBLY ENGINE'}
+                  </h2>
+                  <p className="text-xs font-semibold text-[#4a2c0c]">
+                    {compileProgress?.message || 'Starting WebAssembly rules engine...'}
+                  </p>
+                  {compileProgress && compileProgress.total > 0 && compileProgress.phase === 'compiling' && (
+                    <div className="space-y-1">
+                      <div className="w-full h-2.5 rounded-full bg-[#d8c494] border border-[#8a682a] overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-r from-[#7a5414] via-[#c9a24a] to-[#2f6e3a] transition-all duration-300"
+                          style={{
+                            width: `${Math.min(100, Math.round((compileProgress.done / compileProgress.total) * 100))}%`,
+                          }}
+                        />
+                      </div>
+                      <div className="text-[11px] font-mono-num text-[#5a4325]">
+                        {Math.min(100, Math.round((compileProgress.done / compileProgress.total) * 100))}% ({compileProgress.done} / {compileProgress.total} unique cards)
+                      </div>
+                    </div>
+                  )}
+                  <p className="text-[11px] text-[#5a4325] leading-relaxed">
+                    Running locally on your device — first match compiles each unique card once (~20–35s for 100-card decks); rematches &amp; subsequent games start nearly instantly!
+                  </p>
+                </div>
+              </div>
+            )}
 
-  // MATCH SETUP LOBBY VIEW
-  return (
-    <div className="space-y-5">
+            <iframe
+              ref={iframeRef}
+              title="MTG Battle Arena Tabletop"
+              src="/arena/"
+              onLoad={() => {
+                try {
+                  iframeRef.current?.contentWindow?.postMessage(
+                    { type: 'mtg-collection:ping' },
+                    window.location.origin
+                  );
+                } catch {
+                  // ignore cross-frame init race
+                }
+              }}
+              className={
+                fullScreen
+                  ? 'w-full h-full border-0 bg-[#140c06]'
+                  : 'w-full h-[calc(100dvh-205px)] min-h-[580px] border-0 bg-[#140c06]'
+              }
+            />
+          </div>
+        </div>
+      )}
+
+      {/* MATCH SETUP LOBBY VIEW */}
+      <div className={showTabletop ? 'hidden' : 'space-y-5'}>
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
@@ -791,9 +803,9 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                 className="parch-input w-full px-2.5 py-1.5 text-xs"
               >
                 <option value={0}>Instant (Full Speed)</option>
-                <option value={700}>Fast (0.7s / move)</option>
-                <option value={1500}>Normal (1.5s / move)</option>
-                <option value={3000}>Relaxed (3s / move)</option>
+                <option value={400}>Snappy (0.4s / move — Recommended)</option>
+                <option value={900}>Normal (0.9s / move)</option>
+                <option value={1800}>Relaxed (1.8s / move)</option>
               </select>
             </div>
 
@@ -840,6 +852,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 };

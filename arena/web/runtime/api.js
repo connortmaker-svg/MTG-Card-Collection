@@ -53,11 +53,17 @@ export class Arena {
     }
   }
 
-  /** Removes a game and gives its engine's memory back (a closed game's board is no longer shown). */
+  /** Removes a game and recycles its warm WasmGame registry so future matches start instantly. */
   discard(g) {
     this.games.delete(g.id);
     // (after the loop has let go of it)
-    setTimeout(() => { try { g.engine?.free(); } catch { /* freed */ } g.engine = null; }, 2000);
+    setTimeout(() => {
+      try {
+        if (g.engine?.recycle) g.engine.recycle();
+        else g.engine?.free();
+      } catch { /* freed */ }
+      g.engine = null;
+    }, 300);
   }
 
   bridgeBase() { return `http://localhost:${BRIDGE_PORT}`; }

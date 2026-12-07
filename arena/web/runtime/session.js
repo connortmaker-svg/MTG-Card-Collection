@@ -22,7 +22,7 @@ const b64 = (b) => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export const DEFAULT_AI_DELAY_MS = 2000, MAX_AI_DELAY_MS = 30000;
+export const DEFAULT_AI_DELAY_MS = 400, MAX_AI_DELAY_MS = 30000;
 export const KIND = { AGENT: "agent", HUMAN: "human", BOT: "builtin_ai" };
 export const kindOf = (s) => {
   const c = String(s || "agent").toLowerCase();
@@ -158,6 +158,10 @@ export class Session {
     this.seed = (rand(4).reduce((a, b) => a * 256 + b, 0) >>> 0) || 1;
     this.loopWake = null;
     this.images = new Map();
+    this.seatPrintings = new Map();
+    this.seatPrintingCursors = new Map();
+    this.instanceImages = new Map();
+    this.lastTimelineSig = null;
     this.live = new LiveStore(this);
   }
 
@@ -289,7 +293,7 @@ export class Session {
     await this.engine.registerInChunks(
       order.map((s) => ({ name: s.deck.name, main: s.deck.main.map(deckCard), commanders: s.deck.commandersData.map(deckCard) })),
       tick,
-      6,
+      10,
       (done, total) => {
         this.compileProgress = {
           phase: "compiling",
@@ -300,7 +304,24 @@ export class Session {
       }
     );
     this.compileProgress = { phase: "starting", done: 1, total: 1, message: "Dealing opening hands..." };
-    for (const s of this.seats) for (const c of [...s.deck.main, ...s.deck.commandersData, ...s.deck.sideboard]) if (!this.images.has(c.name)) this.images.set(c.name, imageOf(c));
+    // Preserve exact per-seat, per-copy printing art so each deck & basic land keeps its exact Vault artwork!
+    this.seatPrintings.clear();
+    this.seatPrintingCursors.clear();
+    this.instanceImages.clear();
+    for (const s of order) {
+      const byName = new Map();
+      const allCards = [...s.deck.commandersData, ...s.deck.main, ...s.deck.sideboard];
+      for (const c of allCards) {
+        const url = imageOf(c);
+        if (!url) continue;
+        const key = String(c.name || "").trim().toLowerCase();
+        if (!byName.has(key)) byName.set(key, []);
+        byName.get(key).push(url);
+        if (!this.images.has(key)) this.images.set(key, url);
+      }
+      this.seatPrintings.set(s.engineIndex, byName);
+      this.seatPrintingCursors.set(s.engineIndex, new Map());
+    }
     const cfg = {
       names: this.engineNames, life: this.startingLife ?? (this.format === "commander" ? 40 : 20), seed: this.seed, gameId: this.id,
       commander: this.format === "commander",
@@ -498,14 +519,35 @@ export class Session {
     void before;
   }
 
+  /** Compact signature of visible board state so priority-only passes skip expensive full-player timeline captures. */
+  publicBoardSig(gv) {
+    if (!gv) return "";
+    const ps = (gv.players || []).map((p) => `${p.life}:${p.status}:${p.counters?.poison || 0}`).join(",");
+    const zs = (gv.zones || [])
+      .filter((z) => z.zone !== "library")
+      .map((z) => `${z.ownerId}:${z.zone}:${z.count ?? z.cards?.length ?? 0}:${(z.cards || []).filter((c) => c.tapped).length}:${(z.cards || []).filter((c) => c.isAttacking).length}`)
+      .join("|");
+    return `${gv.turn}|${gv.step}|${gv.activePlayerId}|${(gv.stack || []).length}|${(gv.combatAssignments || []).length}|${ps}|${zs}`;
+  }
+
   async afterStep() {
     const pub = this.engine.view(null).state.gameView;
     if (this.format === "commander") this.noteCommanderDamage(this.lastPublic, pub);
-    // the engine clears the table when the game ends; the board people see stays as it was at that moment
-    if (!pub.gameOver) this.preOver = { pub: this.engine.view(null), players: Array.from({ length: this.seats.length }, (_, p) => this.engine.view(p)) };
     this.lastPublic = pub;
     this.chronicle.step(pub);
-    this.timeline.capture();
+    const sig = this.publicBoardSig(pub);
+    const boardChanged = sig !== this.lastTimelineSig;
+    if (boardChanged || pub.gameOver) {
+      this.lastTimelineSig = sig;
+      // Only snapshot all-player views when the board actually changes (eliminates 4x manabrewView per priority pass!)
+      if (!pub.gameOver) {
+        this.preOver = {
+          pub: this.engine.view(null),
+          players: Array.from({ length: this.seats.length }, (_, p) => this.engine.view(p)),
+        };
+      }
+      this.timeline.capture();
+    }
     if (pub.gameOver) this.wakeAll();
   }
 
@@ -537,12 +579,33 @@ export class Session {
     return out;
   }
 
-  /** A card's picture: from the decks' card data, or (tokens and the like) looked up in the background. */
+  /** A card's picture: exact per-card-instance printing from the owner's deck, falling back to tokens/name lookup. */
   imageFor(name, c) {
-    if (this.images.has(name)) return this.images.get(name);
+    const cid = c?.id ? String(c.id) : "";
+    if (cid && this.instanceImages.has(cid)) return this.instanceImages.get(cid);
+    const key = String(name || "").trim().toLowerCase();
+    const ownerMatch = /^player-(\d+)$/.exec(String(c?.ownerId || ""));
+    if (ownerMatch && key && !c?.identity?.isToken) {
+      const ownerIdx = parseInt(ownerMatch[1], 10);
+      const list = this.seatPrintings.get(ownerIdx)?.get(key);
+      if (list && list.length > 0) {
+        let url;
+        if (list.length === 1 || !cid) {
+          url = list[0];
+        } else {
+          const cursors = this.seatPrintingCursors.get(ownerIdx);
+          const idx = cursors.get(key) || 0;
+          url = list[idx % list.length];
+          cursors.set(key, idx + 1);
+        }
+        if (cid) this.instanceImages.set(cid, url);
+        return url;
+      }
+    }
+    if (key && this.images.has(key)) return this.images.get(key);
     if (c?.identity?.isToken && name) {
-      this.images.set(name, null);
-      tokenImage(name).then((url) => { if (url) this.images.set(name, url); });
+      this.images.set(key, null);
+      tokenImage(name).then((url) => { if (url) this.images.set(key, url); });
     }
     return null;
   }

@@ -224,7 +224,7 @@ const S = {
   status: null, timelineSize: 0, pendingReplay: false,
 };
 const PACE = { calm: 1.5, normal: 1, quick: 0.55, off: 0 };
-const settings = store("mtgai-view", { pace: "normal", size: "1", images: true, side: true, helpSeen: false });
+const settings = store("mtgai-view", { pace: "quick", ann: "side", size: "1", images: true, side: true, helpSeen: false });
 const saveSettings = () => put("mtgai-view", settings);
 
 /** Every card we have seen this game, by id (ids are stable across zones). */
@@ -305,7 +305,7 @@ async function poll() {
   } catch (e) {
     $("#turnmark").textContent = "Cannot load game: " + e.message;
   }
-  S.timer = setTimeout(poll, 900);
+  S.timer = setTimeout(poll, 220);
 }
 
 const seatOf = (i) => S.seats[i];
@@ -2918,6 +2918,17 @@ window.addEventListener("message", async (ev) => {
   };
   if (msg.type === "mtg-collection:ping") {
     reply({ type: "mtg-arena:ready" });
+    return;
+  }
+  if (msg.type === "mtg-collection:close-active") {
+    if (S.game && S.key) {
+      try {
+        await api("POST", `/api/games/${encodeURIComponent(S.game)}/close?key=${encodeURIComponent(S.key)}`, {});
+      } catch {}
+    }
+    clearTimeout(S.timer);
+    location.hash = "";
+    reply({ type: "mtg-arena:closed" });
     return;
   }
   if (msg.type === "mtg-collection:start-match" && msg.payload) {
