@@ -42,6 +42,9 @@ const SellListModal = lazy(() =>
 const PreconCostModal = lazy(() =>
   import('../components/collection/PreconCostModal').then((m) => ({ default: m.PreconCostModal }))
 );
+const BulkFindModal = lazy(() =>
+  import('../components/collection/BulkFindModal').then((m) => ({ default: m.BulkFindModal }))
+);
 
 interface CollectionViewProps {
   collection: Record<string, CollectionEntry>;
@@ -164,6 +167,11 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkFeedback, setBulkFeedback] = useState<{ added: number; notFound: string[] } | null>(null);
 
+  // Bulk Find Modal & optional active grid filter
+  const [bulkFindOpen, setBulkFindOpen] = useState(false);
+  const [bulkFindText, setBulkFindText] = useState('');
+  const [bulkFindIds, setBulkFindIds] = useState<Set<string> | null>(null);
+
   useEffect(() => {
     if (!quickAddOpen) return;
     const q = quickQuery.trim();
@@ -215,7 +223,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
   // Reset pagination window whenever filters or view mode change
   useEffect(() => {
     setVisibleCount(PAGE_STEP);
-  }, [deferredFilters, foilOnly, notInDecksOnly, viewMode]);
+  }, [deferredFilters, foilOnly, notInDecksOnly, bulkFindIds, viewMode]);
 
   const stats = useMemo(() => {
     let totalCopies = 0;
@@ -269,6 +277,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
     for (let i = 0; i < searchableEntries.length; i++) {
       const { entry: e, haystack, typeLower } = searchableEntries[i];
       const c = e.card;
+      if (bulkFindIds && !bulkFindIds.has(c.id)) continue;
       if (foilOnly && (e.foilQuantity || 0) <= 0) continue;
       if (notInDecksOnly && getSpareCount(e) <= 0) continue;
       if (q && !haystack.includes(q)) continue;
@@ -320,7 +329,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
           return (b.updatedAt || '').localeCompare(a.updatedAt || '');
       }
     });
-  }, [searchableEntries, deferredFilters, foilOnly, notInDecksOnly, usedInRealDecks]);
+  }, [searchableEntries, deferredFilters, foilOnly, notInDecksOnly, bulkFindIds, usedInRealDecks]);
 
   const visibleEntries = useMemo(
     () => filteredEntries.slice(0, visibleCount),
@@ -706,6 +715,18 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
           {entries.length > 0 && (
             <>
               <button
+                type="button"
+                onClick={() => setBulkFindOpen(true)}
+                className={`px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer ${
+                  bulkFindIds ? 'arena-btn-primary' : 'arena-btn-cyan'
+                }`}
+                title="Paste a card list to instantly check which cards you own, spare copies, and which Physical Decks they are in"
+              >
+                <Search className="w-3.5 h-3.5" />
+                BULK FIND{bulkFindIds ? ` (${bulkFindIds.size})` : ''}
+              </button>
+
+              <button
                 onClick={() => setSellSelectMode((v) => !v)}
                 className={`px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer ${
                   sellSelectMode ? 'arena-btn-pink' : 'arena-btn-secondary'
@@ -976,6 +997,40 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
           </div>
         }
       />
+
+      {/* Active Bulk Find Grid Filter Banner */}
+      {bulkFindIds && (
+        <div className="arena-panel-gold p-3 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="text-sm text-[#2a1c0d] flex items-center gap-2">
+            <Search className="w-4 h-4 text-[#2b5276]" />
+            <span>
+              <strong>Bulk Find Filter Active:</strong> Showing{' '}
+              <strong className="font-mono-num text-[#2f6e3a]">
+                {filteredEntries.length}
+              </strong>{' '}
+              matched printing{filteredEntries.length === 1 ? '' : 's'} from your pasted list.
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setBulkFindOpen(true)}
+              className="arena-btn-primary px-3 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer"
+            >
+              <Search className="w-3.5 h-3.5" />
+              EDIT BULK FIND LIST
+            </button>
+            <button
+              type="button"
+              onClick={() => setBulkFindIds(null)}
+              className="arena-btn-secondary px-3 py-1.5 text-xs flex items-center gap-1 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+              CLEAR FILTER
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Sell Selection Action Banner */}
       {sellSelectMode && (
@@ -1565,6 +1620,25 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
           </div>
         );
       })()}
+
+      {/* Bulk Find Modal */}
+      {bulkFindOpen && (
+        <Suspense fallback={null}>
+          <BulkFindModal
+            collection={collection}
+            decks={decks}
+            text={bulkFindText}
+            onChangeText={setBulkFindText}
+            onClose={() => setBulkFindOpen(false)}
+            onInspectCard={(card, tab = 'printings') => onInspectCard(card, tab)}
+            onApplyToGrid={(matchedIds, rawText) => {
+              setBulkFindText(rawText);
+              setBulkFindIds(matchedIds.size > 0 ? matchedIds : null);
+              setBulkFindOpen(false);
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Sell / Buylist Builder Modal */}
       {sellModalOpen && (
