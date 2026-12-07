@@ -237,6 +237,7 @@ export class Session {
     this.run().catch((e) => {
       console.error("game " + this.id + " crashed", e);
       this.error = String(e?.message || e);
+      this.compileProgress = { phase: "error", done: 0, total: 0, message: this.error };
       this.status = "error";
       this.finishedAt = Date.now();
       this.recordActivity(-1, "info", "The game stopped with an error: " + this.error);
@@ -271,6 +272,7 @@ export class Session {
     if (this.resume) first = this.resume.first;
     else if (this.branch) first = this.branch.first;
     else {
+      this.compileProgress = { phase: "coin_toss", done: 0, total: 0, message: "Flipping coin for play/draw..." };
       const winner = this.seats[Math.floor((this.seed % 1000) / 1000 * n)];
       this.recordActivity(-1, "info", `${winner.name} won the coin toss.`);
       first = await this.askPlayOrDraw(winner);
@@ -281,9 +283,23 @@ export class Session {
     for (const s of this.seats) s.engineIndex = (s.index - first + n) % n;
     const order = [...this.seats].sort((a, b) => a.engineIndex - b.engineIndex);
     this.engineNames = order.map((s) => this.uniqueName(s));
+    this.compileProgress = { phase: "wasm", done: 0, total: 0, message: "Loading Ironsmith WebAssembly engine..." };
     this.engine = await Engine.create();
-    // compiling the cards takes a while (about 0.1 s a card): a few at a time, so the viewer keeps being answered
-    await this.engine.registerInChunks(order.map((s) => ({ name: s.deck.name, main: s.deck.main.map(deckCard), commanders: s.deck.commandersData.map(deckCard) })), tick);
+    // compiling the cards takes a while (about 0.1-0.2 s a card): a few at a time, so the viewer keeps being answered
+    await this.engine.registerInChunks(
+      order.map((s) => ({ name: s.deck.name, main: s.deck.main.map(deckCard), commanders: s.deck.commandersData.map(deckCard) })),
+      tick,
+      6,
+      (done, total) => {
+        this.compileProgress = {
+          phase: "compiling",
+          done,
+          total,
+          message: `Compiling card rules in WebAssembly: ${done} / ${total}`,
+        };
+      }
+    );
+    this.compileProgress = { phase: "starting", done: 1, total: 1, message: "Dealing opening hands..." };
     for (const s of this.seats) for (const c of [...s.deck.main, ...s.deck.commandersData, ...s.deck.sideboard]) if (!this.images.has(c.name)) this.images.set(c.name, imageOf(c));
     const cfg = {
       names: this.engineNames, life: this.startingLife ?? (this.format === "commander" ? 40 : 20), seed: this.seed, gameId: this.id,
@@ -292,6 +308,7 @@ export class Session {
       decks: order.map((s) => ({ name: s.deck.name, main: s.deck.main.map(deckCard), commanders: this.format === "commander" ? s.deck.commandersData.map(deckCard) : [] })),
     };
     const started = this.engine.start(cfg);
+    this.compileProgress = { phase: "ready", done: 1, total: 1, message: "Ready" };
     if (started.mode === "puzzle") this.recordActivity(-1, "info", "The decks were started without the format's deck checks (" + truncate(started.reason, 160) + ").");
     this.chronicle = new Chronicle(this.ids, n, { firstSeat: 0, startRound: this.branch?.round || this.resume?.round || 0 });
     this.stateBuilder = new StateBuilder({
@@ -674,6 +691,7 @@ export class Session {
   lobbyJson(host, baseUrl, inviteUrl) {
     const m = { game_id: this.id, status: this.status, format: this.format, decision_timeout_s: this.decisionTimeoutSeconds, forge_ai_delay_ms: this.aiDelayMs, ai_delay_ms: this.aiDelayMs, created_at: this.createdAt };
     if (this.error) m.error = this.error;
+    if (this.compileProgress) m.compile_progress = this.compileProgress;
     if (this.winner) m.winner = this.winner;
     if (this.origin) m.origin = this.origin;
     if (this.parentId) m.parent_id = this.parentId;

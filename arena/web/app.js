@@ -257,7 +257,7 @@ function showRoute() {
   if (r.at != null && r.at !== "") S.pendingReplay = { at: parseInt(r.at, 10) || 0, play: new URLSearchParams(location.hash.slice(1)).get("play") === "1" };
   document.body.classList.add("ingame");
   $("#lobby").classList.add("hidden"); $("#game").classList.remove("hidden"); $("#gamebar").classList.remove("hidden");
-  if (!settings.helpSeen) { $("#help").classList.remove("hidden"); settings.helpSeen = true; saveSettings(); }
+  if (!settings.helpSeen && window.parent === window) { $("#help").classList.remove("hidden"); settings.helpSeen = true; saveSettings(); }
   poll();
 }
 
@@ -348,6 +348,27 @@ function onLive(j) {
   renderWaiting(S.pending);
   renderMine(j);
   timelineUI.liveTick();
+  const hasMyDecision = S.pending.some((d) => d.seat === playingSeat(S.game));
+  if (!j.state) {
+    if (lobby.status === "error" && lobby.error) {
+      setText($("#turnmark"), "Error: " + lobby.error);
+    } else if (lobby.compile_progress?.message && !hasMyDecision) {
+      setText($("#turnmark"), lobby.compile_progress.message);
+    }
+  }
+  if (window.parent && window.parent !== window) {
+    try {
+      window.parent.postMessage({
+        type: "mtg-arena:live-status",
+        gameId: lobby.game_id,
+        status: lobby.status,
+        error: lobby.error || null,
+        hasState: Boolean(j.state),
+        hasDecision: hasMyDecision,
+        compileProgress: lobby.compile_progress || null,
+      }, location.origin);
+    } catch {}
+  }
   if (S.pendingReplay && S.timelineSize > 0) {
     const pr = S.pendingReplay; S.pendingReplay = false;
     if (pr === true) startReplay(0, true); else startReplay(pr.at, !!pr.play);
@@ -2887,6 +2908,7 @@ window.addEventListener("hashchange", showRoute);
 showRoute();
 
 // Same-origin postMessage bridge so My MTG Collection's Battle Arena tab can launch Vault deck matches directly
+const handledStartRequests = new Set();
 window.addEventListener("message", async (ev) => {
   if (ev.origin !== location.origin) return;
   const msg = ev.data;
@@ -2899,6 +2921,10 @@ window.addEventListener("message", async (ev) => {
     return;
   }
   if (msg.type === "mtg-collection:start-match" && msg.payload) {
+    if (msg.requestId) {
+      if (handledStartRequests.has(msg.requestId)) return;
+      handledStartRequests.add(msg.requestId);
+    }
     try {
       const data = await api("POST", "/api/games", msg.payload);
       saveKey(data.game_id, data.host_key);
@@ -2927,7 +2953,11 @@ window.addEventListener("message", async (ev) => {
           missing: st.deck.missing_cards,
         }));
       const nextHash = `#game=${encodeURIComponent(data.game_id)}&key=${encodeURIComponent(data.host_key)}${initialPersp !== "all" ? `&p=${encodeURIComponent(initialPersp)}` : ""}`;
-      location.hash = nextHash;
+      if (location.hash === nextHash) {
+        showRoute();
+      } else {
+        location.hash = nextHash;
+      }
       reply({
         type: "mtg-arena:match-started",
         requestId: msg.requestId,

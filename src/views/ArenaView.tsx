@@ -44,6 +44,13 @@ interface MissingCardsWarning {
   missing: string[];
 }
 
+interface CompileProgress {
+  phase: 'coin_toss' | 'wasm' | 'compiling' | 'starting' | 'ready' | 'error';
+  done: number;
+  total: number;
+  message: string;
+}
+
 interface ActiveMatch {
   gameId: string;
   viewerPath: string;
@@ -98,12 +105,15 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeMatch, setActiveMatch] = useState<ActiveMatch | null>(null);
+  const [compileProgress, setCompileProgress] = useState<CompileProgress | null>(null);
+  const [tabletopReady, setTabletopReady] = useState(false);
+  const [tabletopError, setTabletopError] = useState<string | null>(null);
   const [showTabletop, setShowTabletop] = useState(false);
   const [fullScreen, setFullScreen] = useState(false);
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const iframeReadyRef = useRef(false);
-  const pendingLaunchRef = useRef<{ requestId: string; payload: unknown } | null>(null);
+  const pendingLaunchRef = useRef<{ requestId: string; payload: unknown; dispatched: boolean } | null>(null);
 
   const playableDecks = useMemo(
     () => decks.filter((d) => (d.cards || []).some((c) => !c.isMaybeboard)),
@@ -179,7 +189,8 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
   const flushPendingLaunch = useCallback(() => {
     const pending = pendingLaunchRef.current;
     const win = iframeRef.current?.contentWindow;
-    if (!pending || !win || !iframeReadyRef.current) return;
+    if (!pending || pending.dispatched || !win || !iframeReadyRef.current) return;
+    pending.dispatched = true;
     win.postMessage(
       {
         type: 'mtg-collection:start-match',
@@ -190,7 +201,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
     );
   }, []);
 
-  // Listen for ready / match-started / match-error events from the embedded /arena/ iframe
+  // Listen for ready / match-started / live-status / match-error events from the embedded /arena/ iframe
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
       if (ev.origin !== window.location.origin) return;
@@ -212,6 +223,25 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
           format: String(msg.format || 'commander'),
           missingCardsBySeat: Array.isArray(msg.missingCardsBySeat) ? msg.missingCardsBySeat : [],
         });
+      } else if (msg.type === 'mtg-arena:live-status') {
+        if (msg.compileProgress) {
+          setCompileProgress(msg.compileProgress as CompileProgress);
+        }
+        if (msg.status === 'error' && msg.error) {
+          setTabletopError(String(msg.error));
+          setStarting(false);
+          return;
+        }
+        if (msg.hasState || msg.hasDecision || msg.status === 'lobby' || msg.status === 'finished') {
+          setTabletopReady(true);
+          setStarting(false);
+        } else if (
+          msg.compileProgress &&
+          ['wasm', 'compiling', 'starting'].includes(String(msg.compileProgress.phase))
+        ) {
+          // After coin toss finishes, show compilation progress bar until the board is dealt
+          setTabletopReady(false);
+        }
       } else if (msg.type === 'mtg-arena:match-error') {
         if (pendingLaunchRef.current && msg.requestId !== pendingLaunchRef.current.requestId) {
           return;
@@ -313,9 +343,12 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
     };
 
     const requestId = `match-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    pendingLaunchRef.current = { requestId, payload };
+    pendingLaunchRef.current = { requestId, payload, dispatched: false };
     setStarting(true);
     setActiveMatch(null);
+    setCompileProgress({ phase: 'wasm', done: 0, total: 0, message: 'Initializing Battle Arena...' });
+    setTabletopReady(false);
+    setTabletopError(null);
     setShowTabletop(true);
 
     if (iframeReadyRef.current) {
@@ -323,19 +356,14 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
     }
   };
 
-  const handleOpenStandaloneLobby = () => {
-    setError(null);
-    setStarting(false);
-    setActiveMatch(null);
-    pendingLaunchRef.current = null;
-    setShowTabletop(true);
-  };
-
   const handleBackToSetup = () => {
     setFullScreen(false);
     setShowTabletop(false);
     setStarting(false);
     setActiveMatch(null);
+    setCompileProgress(null);
+    setTabletopReady(false);
+    setTabletopError(null);
     pendingLaunchRef.current = null;
     iframeReadyRef.current = false;
   };
@@ -420,15 +448,56 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
             fullScreen ? 'flex-1 min-h-0' : ''
           }`}
         >
-          {starting && (
+          {tabletopError ? (
+            <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#140c06]/92 backdrop-blur-[2px] p-6">
+              <div className="arena-panel-gold max-w-lg w-full p-6 text-center space-y-3 shadow-2xl border-2 border-[#9e2a1e]">
+                <AlertTriangle className="w-8 h-8 text-[#9e2a1e] mx-auto" />
+                <h2 className="font-arena text-base font-black text-[#7a1d14] tracking-wider">
+                  BATTLE ARENA ENGINE ERROR
+                </h2>
+                <p className="text-xs text-[#5a4325] leading-relaxed break-words">
+                  {tabletopError}
+                </p>
+                <button
+                  type="button"
+                  onClick={handleBackToSetup}
+                  className="arena-btn-primary px-4 py-2 text-xs cursor-pointer"
+                >
+                  BACK TO MATCH SETUP
+                </button>
+              </div>
+            </div>
+          ) : (starting || !tabletopReady) && (
             <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#140c06]/88 backdrop-blur-[2px] p-6">
-              <div className="arena-panel-gold max-w-md w-full p-6 text-center space-y-3 shadow-2xl">
+              <div className="arena-panel-gold max-w-md w-full p-6 text-center space-y-3.5 shadow-2xl">
                 <Loader2 className="w-8 h-8 animate-spin text-[#7a5414] mx-auto" />
                 <h2 className="font-arena text-base font-black text-[#2a1606] tracking-wider">
-                  COMPILING DECKS IN WEBASSEMBLY
+                  {compileProgress?.phase === 'compiling'
+                    ? 'COMPILING CARD RULES IN WEBASSEMBLY'
+                    : compileProgress?.phase === 'starting'
+                      ? 'DEALING OPENING HANDS...'
+                      : 'LOADING IRONSMITH WEBASSEMBLY ENGINE'}
                 </h2>
-                <p className="text-xs text-[#5a4325] leading-relaxed">
-                  Ironsmith compiles each card&apos;s Oracle rules text inside a browser Web Worker when a match starts (~5–15 seconds for 100-card Commander decks).
+                <p className="text-xs font-semibold text-[#4a2c0c]">
+                  {compileProgress?.message || 'Starting WebAssembly rules engine...'}
+                </p>
+                {compileProgress && compileProgress.total > 0 && compileProgress.phase === 'compiling' && (
+                  <div className="space-y-1">
+                    <div className="w-full h-2.5 rounded-full bg-[#d8c494] border border-[#8a682a] overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-[#7a5414] via-[#c9a24a] to-[#2f6e3a] transition-all duration-300"
+                        style={{
+                          width: `${Math.min(100, Math.round((compileProgress.done / compileProgress.total) * 100))}%`,
+                        }}
+                      />
+                    </div>
+                    <div className="text-[11px] font-mono-num text-[#5a4325]">
+                      {Math.min(100, Math.round((compileProgress.done / compileProgress.total) * 100))}% ({compileProgress.done} / {compileProgress.total} unique cards)
+                    </div>
+                  </div>
+                )}
+                <p className="text-[11px] text-[#5a4325] leading-relaxed">
+                  Ironsmith compiles every card&apos;s Oracle text directly inside your browser (~20–40 seconds for 100-card Commander decks). The tabletop opens automatically when ready.
                 </p>
               </div>
             </div>
@@ -505,17 +574,6 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
             <RefreshCw className={`w-3.5 h-3.5 ${statusLoading ? 'animate-spin' : ''}`} />
             REFRESH
           </button>
-
-          {engineReady && (
-            <button
-              type="button"
-              onClick={handleOpenStandaloneLobby}
-              className="arena-btn-cyan px-3.5 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer"
-            >
-              <Cpu className="w-3.5 h-3.5" />
-              OPEN ARENA TABLETOP
-            </button>
-          )}
         </div>
       </div>
 

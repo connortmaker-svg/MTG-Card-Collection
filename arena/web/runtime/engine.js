@@ -20,9 +20,21 @@ export async function loadIronsmith() {
         wasm: new URL("../vendor/ironsmith/engine_bg.wasm", import.meta.url).href,
       };
       const mod = await import(/* @vite-ignore */ s.module);
-      await mod.default({ engine: s.wasm, verifier: false });
+      let engineInput = s.wasm;
+      if (typeof s.wasm === "string") {
+        // Explicit same-origin fetch guarantees HTTP Basic Auth credentials & works regardless of proxy MIME headers
+        const res = await fetch(s.wasm, { credentials: "same-origin" });
+        if (!res.ok) {
+          throw new Error(`Failed to load Ironsmith WebAssembly engine (HTTP ${res.status}). Run "npm run arena:setup" on the server.`);
+        }
+        engineInput = await res.arrayBuffer();
+      }
+      await mod.default({ engine: engineInput, verifier: false });
       return mod;
-    })();
+    })().catch((err) => {
+      modPromise = null;
+      throw err;
+    });
   }
   return modPromise;
 }
@@ -145,13 +157,15 @@ export class Engine {
   }
 
   /** register(), a few unique cards at a time, awaiting pause() between them. */
-  async registerInChunks(decks, pause, size = 6) {
+  async registerInChunks(decks, pause, size = 6, onProgress = null) {
     const seen = new Set(), cards = [];
     for (const d of decks) for (const c of [...d.commanders, ...d.main]) if (!seen.has(c.name)) { seen.add(c.name); cards.push(c); }
     const failed = [];
+    if (onProgress) onProgress(0, cards.length);
     for (let k = 0; k < cards.length; k += size) {
       const r = this.g.registerManabrewDeckSources([{ name: "cards", cards: cards.slice(k, k + size) }]);
       if (r?.failed?.length) failed.push(...r.failed);
+      if (onProgress) onProgress(Math.min(cards.length, k + size), cards.length);
       await pause();
     }
     return { loaded: cards.length - failed.length, failed };

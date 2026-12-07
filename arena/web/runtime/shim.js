@@ -23,21 +23,29 @@
   const siteUrl = () => String(config.public_url || new URL(".", location.href).href).replace(/\/+$/, "");
 
   // ------------------------------------------------------------------------------------------ the local arena
-  const worker = new Worker(new URL("worker.js", here), { type: "module" });
+  const worker = new Worker(new URL("worker.js", here), { type: "module", credentials: "same-origin" });
   const waiting = new Map();
-  let seq = 0, readyResolve;
+  let seq = 0, readyResolve, workerFailed = null;
   const ready = new Promise((r) => (readyResolve = r));
   worker.onmessage = (e) => {
     const m = e.data || {};
     if (m.kind === "ready") readyResolve();
     else if (m.kind === "res") { const w = waiting.get(m.id); waiting.delete(m.id); w?.(m.res); }
   };
-  worker.onerror = (e) => console.error("arena worker", e.message || e);
+  worker.onerror = (e) => {
+    const msg = e?.message || "Battle Arena Web Worker failed to start.";
+    console.error("arena worker", msg, e);
+    workerFailed = msg;
+    readyResolve();
+    for (const [, w] of waiting) w({ status: 500, body: { error: msg } });
+    waiting.clear();
+  };
   const sendEnv = () => worker.postMessage({ kind: "env", env: { siteUrl: siteUrl(), peerId } });
   sendEnv();
   configP.then(sendEnv);
   async function local(req) {
     await ready;
+    if (workerFailed) return { status: 500, body: { error: workerFailed } };
     const id = ++seq;
     return new Promise((resolve) => { waiting.set(id, resolve); worker.postMessage({ kind: "req", id, req }); });
   }
