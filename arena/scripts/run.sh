@@ -11,7 +11,7 @@ ALLOW_AGENTS="${ARENA_ALLOW_AGENTS:-false}"
 HOST="${ARENA_HOST:-127.0.0.1}"
 PORT="${ARENA_PORT:-8080}"
 
-[ -d "$ROOT/server/build/classes" ] || "$ROOT/scripts/build.sh"
+[ -d "$ROOT/server/build/classes" ] || bash "$ROOT/scripts/build.sh"
 cd "$FORGE_DIR"
 exec "$JAVA_HOME/bin/java" "-Xmx$XMX" -Djava.awt.headless=true -Dio.netty.tryReflectionSetAccessible=true \
   -Dfile.encoding=UTF-8 -Dmtgai.root="$ROOT" -Dmtgai.forge="$FORGE_DIR" -Dmtgai.allowAgents="$ALLOW_AGENTS" \

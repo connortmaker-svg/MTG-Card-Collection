@@ -27,5 +27,5 @@ fi
 
 # Keep Forge's preferences and caches strictly inside arena/data/
 printf "userDir=%s\ncacheDir=%s\n" "$ROOT/data/forge-user" "$ROOT/data/forge-cache" > forge/forge.profile.properties
-"$ROOT/scripts/build.sh"
+bash "$ROOT/scripts/build.sh"
 echo "Arena setup complete. Start with: bash arena/scripts/run.sh"
