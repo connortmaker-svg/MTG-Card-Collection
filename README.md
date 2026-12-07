@@ -62,6 +62,30 @@ npm run dist:mac    # macOS (DMG + ZIP)
 npm run dist:linux  # Linux (AppImage + DEB)
 ```
 
+### Virtual Battle Arena (Optional Sidecar — Forge AI & Human)
+
+Pit your **Physical Decks** and **What-If Decks** against each other or against **Forge AI** (or pilot them yourself as **Human**) on a live rules-enforced tabletop inside **Decks → Battle Arena** (or **Battle** inside any deck).
+
+- Uses a pinned, one-time local installation of **Java 21 + Forge 2.0.16** (`arena/vendor/`, gitignored — **never auto-updates** after initial setup).
+- External AI agent seats are disabled by default; only **Human** and **Forge AI** seats are enabled.
+- Served automatically under `/arena/` through the Express server (so it shares your `VAULT_PASSWORD` login with no extra exposed port).
+
+**Linux / Nginx Server:**
+```bash
+# 1. One-time download of pinned JDK 21 + Forge 2.0.16 (~500 MB) & compile
+bash arena/scripts/setup.sh
+
+# 2. Run as a local sidecar alongside mtg-collection (binds to 127.0.0.1:8080)
+pm2 start arena/scripts/run.sh --name mtg-arena
+```
+*(In your Nginx `location /` block proxying to `mtg-collection`, set `proxy_read_timeout 120s;` so Forge deck loading and human-seat long-polling never time out.)*
+
+**Windows Local:**
+```powershell
+npm run arena:setup   # one-time download (skipped automatically if Forge is already installed)
+npm run arena:start   # starts sidecar on 127.0.0.1:8080
+```
+
 ### Deploy as Your Personal Website (Render, Railway, Fly.io, or Docker)
 
 This repo includes a production [Dockerfile](./Dockerfile) and [render.yaml](./render.yaml) ready for single-user personal hosting over HTTPS (so the mobile Camera Scanner works on your phone too):

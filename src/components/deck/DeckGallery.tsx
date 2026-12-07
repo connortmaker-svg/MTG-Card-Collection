@@ -16,6 +16,7 @@ interface DeckGalleryProps {
   onDeleteDeck: (deckId: string) => Promise<void>;
   onOpenArchidektImport: () => void;
   onOpenSynergyBuilder: () => void;
+  onOpenBattleArena: () => void;
 }
 
 const MINI_BAR_SEGMENTS = [
@@ -40,6 +41,7 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
   onDeleteDeck,
   onOpenArchidektImport,
   onOpenSynergyBuilder,
+  onOpenBattleArena,
 }) => {
   const [newDeckModal, setNewDeckModal] = useState(false);
   const [newDeckName, setNewDeckName] = useState('');
@@ -92,6 +94,14 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={onOpenBattleArena}
+            title="Fight your Physical & What-If decks virtually against Forge AI or Human"
+            className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+          >
+            <Swords className="w-4 h-4 text-[#f3dc8f]" />
+            BATTLE ARENA
+          </button>
           <button
             onClick={onOpenSynergyBuilder}
             title="Auto-build a synergistic 100-card What-If Commander deck from your owned physical cards"

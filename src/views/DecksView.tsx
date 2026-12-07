@@ -25,6 +25,7 @@ import {
   Zap,
   Wand2,
   Camera,
+  Swords,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
@@ -59,6 +60,11 @@ const DeckOptimizerModal = lazy(() =>
 const CollectionDeckBuilderModal = lazy(() =>
   import('../components/deck/CollectionDeckBuilderModal').then((m) => ({
     default: m.CollectionDeckBuilderModal,
+  }))
+);
+const BattleArenaModal = lazy(() =>
+  import('../components/deck/BattleArenaModal').then((m) => ({
+    default: m.BattleArenaModal,
   }))
 );
 import {
@@ -418,6 +424,10 @@ export const DecksView: React.FC<DecksViewProps> = ({
 }) => {
   const [galleryTab, setGalleryTab] = useState<DeckKind>('collection');
   const [synergyBuilderOpen, setSynergyBuilderOpen] = useState(false);
+  const [battleArenaState, setBattleArenaState] = useState<{
+    open: boolean;
+    initialDeck?: CommanderDeck | null;
+  }>({ open: false, initialDeck: null });
 
   // Inside Deck Builder state
   const [ownershipFilter, setOwnershipFilter] = useState<'all' | 'owned' | 'missing'>('all');
@@ -1100,6 +1110,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
           onDeleteDeck={onDeleteDeck}
           onOpenArchidektImport={onOpenArchidektImport}
           onOpenSynergyBuilder={() => setSynergyBuilderOpen(true)}
+          onOpenBattleArena={() => setBattleArenaState({ open: true, initialDeck: null })}
         />
         {synergyBuilderOpen && (
           <Suspense fallback={null}>
@@ -1113,6 +1124,16 @@ export const DecksView: React.FC<DecksViewProps> = ({
                 await onSaveBuiltWhatIfDeck(payload);
                 setGalleryTab('sandbox');
               }}
+            />
+          </Suspense>
+        )}
+        {battleArenaState.open && (
+          <Suspense fallback={null}>
+            <BattleArenaModal
+              open={battleArenaState.open}
+              decks={decks}
+              initialDeck={battleArenaState.initialDeck}
+              onClose={() => setBattleArenaState({ open: false, initialDeck: null })}
             />
           </Suspense>
         )}
@@ -1259,6 +1280,17 @@ export const DecksView: React.FC<DecksViewProps> = ({
               >
                 <Camera className="w-3.5 h-3.5 text-[#f3dc8f]" />
                 Verify Deck
+              </button>
+            )}
+
+            {activeDeck.cards.length > 0 && (
+              <button
+                onClick={() => setBattleArenaState({ open: true, initialDeck: activeDeck })}
+                title="Fight this deck virtually against Forge AI or another one of your decks"
+                className="arena-btn-secondary px-3 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <Swords className="w-3.5 h-3.5 text-[#f3dc8f]" />
+                Battle
               </button>
             )}
 
@@ -2203,6 +2235,16 @@ export const DecksView: React.FC<DecksViewProps> = ({
                 /* preview from optimizer modal */
               })
             }
+          />
+        </Suspense>
+      )}
+      {battleArenaState.open && (
+        <Suspense fallback={null}>
+          <BattleArenaModal
+            open={battleArenaState.open}
+            decks={decks}
+            initialDeck={battleArenaState.initialDeck}
+            onClose={() => setBattleArenaState({ open: false, initialDeck: null })}
           />
         </Suspense>
       )}

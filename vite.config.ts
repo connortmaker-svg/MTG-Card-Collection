@@ -11,6 +11,10 @@ export default defineConfig({
         target: 'http://localhost:3456',
         changeOrigin: true,
       },
+      '/arena': {
+        target: 'http://localhost:3456',
+        changeOrigin: true,
+      },
     },
   },
 });

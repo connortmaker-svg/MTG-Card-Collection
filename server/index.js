@@ -1,6 +1,8 @@
 import express from 'express';
 import cors from 'cors';
 import fs from 'fs';
+import http from 'http';
+import https from 'https';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
@@ -36,6 +38,10 @@ if (VAULT_PASSWORD) {
   app.use((req, res, next) => {
     if (req.path === '/api/health') return next();
     const authHeader = req.headers.authorization || '';
+    // Allow Human player-seat Bearer tokens through to the Forge Arena sidecar proxy
+    if (req.path.startsWith('/arena/api/agent/') && authHeader.startsWith('Bearer ')) {
+      return next();
+    }
     if (authHeader.startsWith('Basic ')) {
       try {
         const decoded = Buffer.from(authHeader.slice(6), 'base64').toString('utf8');
@@ -2754,6 +2760,231 @@ app.post('/api/decks/optimize-suggestions', async (req, res) => {
   } catch (err) {
     console.error('Deck optimize suggestions error:', err);
     res.status(500).json({ error: err.message || 'Could not generate optimization suggestions' });
+  }
+});
+
+// =========================================================================
+// BATTLE ARENA SIDECAR BRIDGE & /arena REVERSE PROXY (FORGE AI + HUMAN ONLY)
+// =========================================================================
+const ARENA_URL = (process.env.ARENA_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
+
+app.get('/api/arena/status', async (_req, res) => {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2500);
+    const r = await fetch(`${ARENA_URL}/api/health`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!r.ok) {
+      return res.json({ ok: true, online: false, games: 0, arenaUrl: '/arena/' });
+    }
+    const data = await r.json().catch(() => ({}));
+    return res.json({
+      ok: true,
+      online: Boolean(data.ok),
+      games: Number(data.games) || 0,
+      arenaUrl: '/arena/',
+    });
+  } catch {
+    return res.json({ ok: true, online: false, games: 0, arenaUrl: '/arena/' });
+  }
+});
+
+app.get('/api/arena/precons', async (_req, res) => {
+  try {
+    const cached = getCache('arena:precons');
+    if (cached) return res.json(cached);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    const r = await fetch(`${ARENA_URL}/api/decks`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!r.ok) {
+      return res.status(502).json({ error: `Arena returned HTTP ${r.status}` });
+    }
+    const data = await r.json();
+    const payload = { ok: true, decks: Array.isArray(data.decks) ? data.decks : [] };
+    setCache('arena:precons', payload, 10 * 60 * 1000);
+    return res.json(payload);
+  } catch {
+    return res.status(503).json({
+      error: 'Battle Arena engine is offline. Start it with `bash arena/scripts/run.sh` (Linux) or `npm run arena:start` (Windows).',
+    });
+  }
+});
+
+app.post('/api/arena/start', async (req, res) => {
+  try {
+    const rawSeats = Array.isArray(req.body?.seats) ? req.body.seats : [];
+    if (rawSeats.length < 2 || rawSeats.length > 4) {
+      return res.status(400).json({ error: 'Choose between 2 and 4 seats to start a match.' });
+    }
+
+    const vault = loadVault();
+    const forgeSeats = [];
+
+    for (let i = 0; i < rawSeats.length; i++) {
+      const s = rawSeats[i] || {};
+      const ctlRaw = String(s.controller || 'forge_ai').toLowerCase();
+      if (ctlRaw !== 'human' && ctlRaw !== 'forge_ai') {
+        return res.status(400).json({ error: `Seat ${i + 1}: only "human" and "forge_ai" controllers are supported.` });
+      }
+      const seatPayload = {
+        controller: ctlRaw,
+        ...(s.name && String(s.name).trim() ? { name: String(s.name).trim() } : {}),
+      };
+
+      const source = String(s.source || 'vault');
+      if (source === 'vault') {
+        const deck = (vault.decks || []).find((d) => d.id === s.deckId);
+        if (!deck) {
+          return res.status(404).json({ error: `Seat ${i + 1}: selected deck was not found in your vault.` });
+        }
+        const commanders = [];
+        const main = [];
+        for (const entry of deck.cards || []) {
+          if (entry.isMaybeboard || !entry.card?.name) continue;
+          const cardObj = {
+            name: entry.card.name,
+            quantity: Math.max(1, Number(entry.quantity) || 1),
+            ...(entry.card.setCode ? { set: entry.card.setCode } : {}),
+            ...(entry.card.collectorNumber ? { collectorNumber: entry.card.collectorNumber } : {}),
+          };
+          if (entry.isCommander) commanders.push(cardObj);
+          else main.push(cardObj);
+        }
+        if (commanders.length === 0 && main.length === 0) {
+          return res.status(400).json({ error: `Seat ${i + 1}: "${deck.name}" has no cards.` });
+        }
+        seatPayload.deck = { name: deck.name, commanders, main };
+      } else if (source === 'precon') {
+        const preconId = String(s.preconId || '').trim();
+        if (!preconId) {
+          return res.status(400).json({ error: `Seat ${i + 1}: pick a Forge precon deck.` });
+        }
+        seatPayload.deck_url = preconId;
+      } else if (source === 'random') {
+        seatPayload.deck_url = req.body?.format === 'constructed' ? 'random:constructed' : 'random:commander';
+      } else {
+        return res.status(400).json({ error: `Seat ${i + 1}: unknown deck source "${source}".` });
+      }
+
+      forgeSeats.push(seatPayload);
+    }
+
+    const arenaBody = {
+      seats: forgeSeats,
+      format: req.body?.format || 'auto',
+      decision_timeout_s: 0,
+      agents_choose_names: false,
+      ...(Number.isFinite(Number(req.body?.forgeAiDelayMs))
+        ? { forge_ai_delay_ms: Math.max(0, Number(req.body.forgeAiDelayMs)) }
+        : { forge_ai_delay_ms: 1500 }),
+      ...(Number(req.body?.startingLife) > 0 ? { starting_life: Number(req.body.startingLife) } : {}),
+    };
+
+    const r = await fetch(`${ARENA_URL}/api/games`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(arenaBody),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      return res.status(r.status).json({ error: data.error || `Arena returned HTTP ${r.status}` });
+    }
+
+    const missingCardsBySeat = (data.seats || [])
+      .filter((st) => Array.isArray(st.deck?.missing_cards) && st.deck.missing_cards.length > 0)
+      .map((st) => ({
+        seat: st.seat,
+        deckName: st.deck?.name || `Seat ${st.seat + 1}`,
+        missing: st.deck.missing_cards,
+      }));
+
+    return res.json({
+      ok: true,
+      gameId: data.game_id,
+      hostKey: data.host_key,
+      format: data.format,
+      viewerPath: `/arena/#game=${encodeURIComponent(data.game_id)}&key=${encodeURIComponent(data.host_key)}`,
+      seats: data.seats || [],
+      missingCardsBySeat,
+    });
+  } catch (err) {
+    console.error('Arena start match error:', err);
+    return res.status(503).json({
+      error:
+        err?.cause?.code === 'ECONNREFUSED'
+          ? 'Battle Arena engine is offline. Start it with `bash arena/scripts/run.sh` (Linux) or `npm run arena:start` (Windows).'
+          : err?.message || 'Could not start Battle Arena match.',
+    });
+  }
+});
+
+// Redirect /arena -> /arena/ so relative assets (style.css, app.js, api/...) always resolve under /arena/
+app.get('/arena', (_req, res) => res.redirect(302, '/arena/'));
+
+// Reverse-proxy /arena/* -> local Forge Arena sidecar (protects Arena behind VAULT_PASSWORD too!)
+app.use('/arena', (req, res) => {
+  try {
+    const target = new URL(ARENA_URL);
+    const isHttps = target.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const upstreamPath = (req.url || '/').startsWith('/') ? req.url : `/${req.url}`;
+
+    const headers = { ...req.headers, host: target.host };
+    delete headers['content-length'];
+    // Don't forward Vault Basic Auth to Forge (only forward Arena Bearer seat tokens)
+    if (headers.authorization && headers.authorization.startsWith('Basic ')) {
+      delete headers.authorization;
+    }
+
+    const hasParsedBody =
+      req.method !== 'GET' &&
+      req.method !== 'HEAD' &&
+      req.body !== undefined &&
+      req.headers['content-type']?.includes('application/json');
+    const serializedBody = hasParsedBody ? Buffer.from(JSON.stringify(req.body), 'utf8') : null;
+    if (serializedBody) {
+      headers['content-length'] = String(serializedBody.length);
+    }
+
+    const proxyReq = transport.request(
+      {
+        protocol: target.protocol,
+        hostname: target.hostname,
+        port: target.port || (isHttps ? 443 : 80),
+        method: req.method,
+        path: upstreamPath,
+        headers,
+        timeout: 120000,
+      },
+      (proxyRes) => {
+        res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+        proxyRes.pipe(res, { end: true });
+      }
+    );
+
+    proxyReq.on('timeout', () => {
+      proxyReq.destroy();
+      if (!res.headersSent) res.status(504).json({ error: 'Arena proxy request timed out.' });
+    });
+
+    proxyReq.on('error', () => {
+      if (!res.headersSent) {
+        res.status(503).send(
+          '<html><body style="font-family:sans-serif;background:#1a1007;color:#f3dc8f;padding:2rem;text-align:center;"><h2>Battle Arena Engine Offline</h2><p>Start the Forge sidecar with <code>bash arena/scripts/run.sh</code> (Linux) or <code>npm run arena:start</code> (Windows).</p></body></html>'
+        );
+      }
+    });
+
+    if (serializedBody) {
+      proxyReq.end(serializedBody);
+    } else if (req.method === 'GET' || req.method === 'HEAD') {
+      proxyReq.end();
+    } else {
+      req.pipe(proxyReq, { end: true });
+    }
+  } catch (err) {
+    if (!res.headersSent) res.status(500).json({ error: err.message || 'Arena proxy error' });
   }
 });
 

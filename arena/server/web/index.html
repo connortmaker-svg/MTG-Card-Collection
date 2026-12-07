@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MTG Agent Arena</title>
+<link rel="icon" type="image/x-icon" href="favicon.ico">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;700;900&family=EB+Garamond:ital,wght@0,400;0,500;0,600;1,400;1,500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#"><span class="brand-gem"></span>MTG Agent Arena</a>
+  <div id="gamebar" class="gamebar hidden">
+    <span id="gb-id" class="plaque"></span>
+    <span id="gb-status" class="plaque"></span>
+    <span id="gb-playing" class="plaque playing hidden"></span>
+    <label class="ctl" id="persp-ctl"><span class="lbl">Seen by</span>
+      <select id="perspective" title="Whose eyes to watch through. 'Everything' shows every hand."></select>
+    </label>
+    <label class="ctl hidden" id="forge-ctl" title="How long the game pauses after each of the Forge AI's moves (a new turn, a land, a spell or ability, attacks, blocks), so you can follow it"><span class="lbl">Forge AI speed</span>
+      <select id="forge-speed">
+        <option value="0">Full speed</option>
+        <option value="700">Fast (0.7 s a move)</option>
+        <option value="2000">Normal (2 s a move)</option>
+        <option value="4000">Slow (4 s a move)</option>
+        <option value="8000">Very slow (8 s a move)</option>
+      </select>
+    </label>
+    <button id="btn-rematch" class="btn small hidden" title="Start a new game with the same decks and players. A finished game is closed, and its players carry straight on into the new one.">↻ New game, same decks</button>
+    <button id="btn-concede" class="btn small danger hidden" title="Concede the game for the seat you are playing: you lose, and the others play on">⚐ Concede</button>
+    <button id="btn-close" class="btn small hidden" title="End this game now (a running game ends as a draw) and remove it from the list of games">✕ Close game</button>
+    <button id="btn-chronicle" class="btn small" title="Show or hide the side panel (your moves and the chronicle)">Chronicle</button>
+    <div class="viewmenu">
+      <button id="btn-view" class="btn small" title="Display settings" aria-haspopup="true" aria-expanded="false">View ▾</button>
+      <div id="viewpanel" class="viewpanel parchment hidden">
+        <h3>Display</h3>
+        <label title="How long each move is announced in the middle of the table">Announcements
+          <select id="pace">
+            <option value="calm">Calm</option>
+            <option value="normal" selected>Normal</option>
+            <option value="quick">Quick</option>
+            <option value="off">Off</option>
+          </select>
+        </label>
+        <label title="Where moves are announced: a big banner in the middle of the table, or small notes at its side that don't cover the board">Announce as
+          <select id="annstyle">
+            <option value="auto">Auto (notes while you play)</option>
+            <option value="center">Banner in the middle</option>
+            <option value="side">Notes at the side</option>
+          </select>
+        </label>
+        <label title="Card size on the table">Card size
+          <select id="cardsize">
+            <option value="0.85">Small</option>
+            <option value="1" selected>Medium</option>
+            <option value="1.18">Large</option>
+          </select>
+        </label>
+        <label><input type="checkbox" id="opt-images" checked> Show card art</label>
+        <a class="report-issue" href="https://github.com/Coletronix/magic_the_gathering_ai_1v1/issues" target="_blank" rel="noopener noreferrer" title="Opens this project's issues page on GitHub in a new tab">Report an issue ↗</a>
+      </div>
+    </div>
+    <button id="btn-help" class="btn small" title="How to read the table">?</button>
+  </div>
+</header>
+
+<main id="lobby" class="lobby">
+  <section class="welcome parchment">
+    <h1>MTG Battle Arena</h1>
+    <p class="lede">Play or simulate your Physical &amp; What-If Commander decks against Forge AI or head-to-head on a live rules-enforced tabletop.</p>
+    <ol class="steps">
+      <li><b>Choose the decks.</b> Launch straight from <b>My MTG Collection → Decks → Battle Arena</b> to fight with your Physical &amp; What-If decks, or pick any Forge precon / random deck here.</li>
+      <li><b>Choose the players.</b> Play a seat yourself (<b>Human</b>) or let <b>Forge AI</b> pilot it.</li>
+      <li><b>Play or watch.</b> Every spell, attack, and block is animated with a replay timeline and <b>Branch from here</b>.</li>
+    </ol>
+  </section>
+  <section class="parchment">
+    <h2>A new game</h2>
+    <p class="hint">One seat per player. Choose <b>Human</b> to play in this browser, or <b>Forge AI</b> to let Forge's built-in AI pilot the deck.</p>
+    <div id="seats"></div>
+    <div class="row">
+      <button id="add-seat" class="btn">+ Add a seat</button>
+      <label>Format
+        <select id="format"><option value="auto">Auto (Commander if every deck has a commander)</option><option value="commander">Commander</option><option value="constructed">Constructed</option></select>
+      </label>
+      <label title="If a player doesn't answer in time, a safe default is used. 0 = wait forever.">Decision timeout (s, 0 = none) <input id="timeout" type="number" min="0" value="0" style="width:6em"></label>
+      <label>Starting life <input id="life" type="number" min="1" placeholder="default" style="width:6em"></label>
+      <input type="checkbox" id="agent-names" style="display:none">
+    </div>
+    <div class="row">
+      <button id="create" class="btn primary">Create the game</button>
+      <span id="create-msg" class="msg"></span>
+    </div>
+  </section>
+  <section class="parchment">
+    <h2>Games</h2>
+    <div id="games"></div>
+  </section>
+</main>
+
+<main id="game" class="game hidden">
+  <div class="tablewrap">
+    <section id="joinpanel" class="joinpanel parchment hidden">
+      <h2>Waiting for the players</h2>
+      <p class="hint">Give each agent a prompt: the universal one (any agent takes the first free seat) or a seat-specific one. The duel begins as soon as every seat is filled.</p>
+      <div id="universal" class="prompt-card hidden"></div>
+      <div id="prompts"></div>
+    </section>
+    <div id="table" class="table">
+      <div id="seats-top" class="seats-row top"></div>
+      <div id="midline" class="midline">
+        <div id="turnmark" class="turnmark"></div>
+        <div id="outlist" class="outlist hidden" title="Players knocked out of the game"></div>
+        <div id="quickbar" class="quickbar" title="Your decision's main answers (the side panel has every option)"></div>
+        <div id="phasetrack" class="phasetrack"></div>
+      </div>
+      <div id="seats-bottom" class="seats-row bottom"></div>
+      <div id="stackzone" class="stackzone empty"><div class="stack-title">The Stack</div><div id="stack" class="stack-cards"></div></div>
+      <svg id="arrows" class="arrows"></svg>
+      <svg id="dragarrow" class="arrows dragarrow"></svg>
+      <div id="fx" class="fx"></div>
+      <div id="banner" class="banner hidden"></div>
+      <div id="feed" class="feednotes"></div>
+      <div id="replaymark" class="replaymark hidden">Replay</div>
+      <div id="gameover" class="gameover hidden"></div>
+    </div>
+    <div id="minefloat" class="minefloat hidden"></div>
+    <div id="timeline" class="timeline">
+      <button class="btn small" id="tl-start" title="Back to the first moment (Home)" aria-label="First moment"><svg class="tl-ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="2" height="11"/><path d="M9 2.5 L3.8 8 L9 13.5 Z"/><path d="M15 2.5 L9.8 8 L15 13.5 Z"/></svg></button>
+      <button class="btn small" id="tl-prev" title="One moment back (←)" aria-label="One moment back"><svg class="tl-ico flip" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 2.5 L11 8 L3 13.5 Z"/><rect x="12" y="2.5" width="2" height="11"/></svg></button>
+      <button class="btn small" id="tl-play" title="Replay from here (Space)">▶</button>
+      <button class="btn small" id="tl-next" title="One moment forward (→)" aria-label="One moment forward"><svg class="tl-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 2.5 L11 8 L3 13.5 Z"/><rect x="12" y="2.5" width="2" height="11"/></svg></button>
+      <div class="tl-track" id="tl-track"><div id="tl-turns" class="tl-turns"></div><div id="tl-head" class="tl-head hidden"></div></div>
+      <span id="tl-label" class="tl-label">Live</span>
+      <button class="btn small hidden" id="tl-branch" title="Start a new game from the board at this moment, to try different decisions">⑂ Branch from here</button>
+      <button class="btn small live" id="tl-live" title="Back to the live game (Esc)">● Live</button>
+    </div>
+  </div>
+  <aside id="side" class="side">
+    <section id="mine" class="mine parchment hidden">
+      <h3><span id="mine-title">Your move</span></h3>
+      <div id="mine-body"></div>
+    </section>
+    <section id="waiting" class="waiting"></section>
+    <section class="chronicle parchment">
+      <div class="tabs">
+        <button data-tab="chron" class="tab active">Chronicle</button>
+        <button data-tab="log" class="tab">Full game log</button>
+      </div>
+      <div id="chron" class="feed"></div>
+      <div id="log" class="feed hidden"></div>
+    </section>
+  </aside>
+</main>
+
+<button id="jump-mine" class="btn primary jump-mine" title="Scroll down to your decision">Your move ↓</button>
+<div id="preview" class="preview hidden"></div>
+<div id="popover" class="popover hidden"></div>
+<div id="cardmenu" class="cardmenu parchment hidden"></div>
+<div id="handview" class="handview parchment hidden"></div>
+<div id="help" class="modal hidden">
+  <div class="modal-body parchment">
+    <h2>How to read the table</h2>
+    <div class="helpgrid">
+      <div><b>Your side and theirs.</b> The player you watch sits at the bottom; opponents sit across the table, their cards facing you, just like a real game.</div>
+      <div><b>Rows.</b> Each player's side has three rows: creatures in front (nearest the middle), other permanents in the middle row, and lands at the back. Exile, the graveyard and the command zone (with the number of cards left in the library under it) stand in a column on their right.</div>
+      <div><b>Turned sideways</b> means <i>tapped</i>: the card has been used this turn. A faded creature has just arrived and can't attack yet.</div>
+      <div><span class="key atk"></span> <b>Red arrows</b> are attacks. <span class="key blk"></span> <b>Blue arrows</b> are blocks. <span class="key tgt"></span> <b>Gold arrows</b> show what a spell or ability is aimed at.</div>
+      <div><b>The stack</b> (middle right) holds spells and abilities waiting to happen. The top one resolves first.</div>
+      <div><b>The strip across the middle</b> shows the round (one round is every player taking a turn), whose turn it is, and the steps of the turn; the lit step is the current one. Hover over a step to learn what happens in it. Players knocked out leave the table and are listed there with ☠.</div>
+      <div><b>Announcements.</b> Each move is announced with the player's own reasoning: as a banner in the middle of the table, or (while you play a seat) as small notes at the side. Change their style and pace under <i>View</i>.</div>
+      <div><b>Chains of effects.</b> In the chronicle, triggered abilities say what set them off (⚡ … because …) and what a resolving spell or ability did is indented under it (↳). Spells that leave the stack stay there a moment marked <i>✓ Done</i>; point at a stack entry to light up its source and targets.</div>
+      <div><b>Replay.</b> The bar under the table has one block per turn, in the colour of the player whose turn it was, numbered by round: click a turn (or drag along the bar) to go back to it, or press ▶ to replay with every move announced again. Page Up / Page Down jump a turn.</div>
+      <div><b>Click any card</b> to read it in full (click elsewhere or press Esc to put it away). Card names in the chronicle light up the card on the table; click one to read it.</div>
+    </div>
+    <h2 class="help-sub">Playing a seat yourself</h2>
+    <div class="helpgrid">
+      <div><b>Your move</b> appears at the top of the right-hand panel whenever the game needs a decision from you. With the panel closed, the main answers sit on the strip across the middle of the table, and a question that needs more (a number, a mode, an order…) opens over the table, so the whole game can be played without the panel. Cards you can use glow gold on the table; click one to read it and see what it does, <b>double-click</b> it to do it.</div>
+      <div><b>Playing a land or casting a spell:</b> double-click the glowing card in your hand, or press its button in the panel. Hovering a button lights up its card on the table.</div>
+      <div><b>Mana is paid for you</b> by tapping your lands automatically; the chronicle says which ones were tapped. Tick <i>Choose which lands to tap</i> in the panel to pick them yourself.</div>
+      <div><b>Attacking and blocking:</b> drag a glowing creature onto the player (or planeswalker) it should attack, or onto the attacker it should block; a dashed arrow shows the plan until you declare. Double-clicking a creature, or the lists in the panel, work too.</div>
+      <div><b>Passing</b> moves the game to the next step. <i>Pass until end of turn</i> skips ahead until something needs your answer. <i>Concede</i> in the top bar gives the game up.</div>
+      <div><b>Choosing targets or cards:</b> click the options (or double-click the glowing cards); when several are allowed, press <i>Confirm</i>. Your picks glow green.</div>
+      <div><b>Hidden information:</b> while you play, you see only your own hand. Everything is revealed once the game ends.</div>
+    </div>
+    <div class="row"><button class="btn primary" id="help-close">To the table</button></div>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
