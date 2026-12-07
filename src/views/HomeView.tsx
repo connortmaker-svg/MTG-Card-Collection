@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import type { ActiveTab, CardData, CollectionEntry, CommanderDeck, WantListItem } from '../types';
 import { ColorIdentityPips } from '../components/common/ManaCost';
-import { computeDeckStats, formatUsd, getDeckKind, getEntryTotalPaid } from '../utils/mtg';
+import { buildDeckOwnershipPools, computeDeckStats, formatUsd, getDeckKind, getEntryTotalPaid } from '../utils/mtg';
 
 interface HomeViewProps {
   collection: Record<string, CollectionEntry>;
@@ -86,17 +86,23 @@ export const HomeView: React.FC<HomeViewProps> = ({
     };
   }, [collection, wantList]);
 
-  const realDecksCount = decks.filter((d) => getDeckKind(d) === 'collection').length;
-  const brewDecksCount = decks.filter((d) => getDeckKind(d) === 'sandbox').length;
+  const { realDecksCount, brewDecksCount } = useMemo(() => {
+    let real = 0;
+    let brew = 0;
+    for (const d of decks) {
+      if (getDeckKind(d) === 'sandbox') brew++;
+      else real++;
+    }
+    return { realDecksCount: real, brewDecksCount: brew };
+  }, [decks]);
 
-  const topDeckSummaries = useMemo(
-    () =>
-      decks.slice(0, 4).map((deck) => ({
-        deck,
-        st: computeDeckStats(deck, collection),
-      })),
-    [decks, collection]
-  );
+  const topDeckSummaries = useMemo(() => {
+    const pools = buildDeckOwnershipPools(collection);
+    return decks.slice(0, 4).map((deck) => ({
+      deck,
+      st: computeDeckStats(deck, collection, undefined, undefined, pools),
+    }));
+  }, [decks, collection]);
 
   return (
     <div className="space-y-6">
@@ -251,6 +257,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
                       <img
                         src={art}
                         alt={deck.name}
+                        loading="lazy"
+                        decoding="async"
                         className="w-full h-full object-cover object-top group-hover:scale-[1.03] transition-transform"
                       />
                     )}

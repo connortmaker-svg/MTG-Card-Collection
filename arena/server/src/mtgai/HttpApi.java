@@ -24,7 +24,19 @@ import java.util.concurrent.*;
 /** The HTTP+JSON API (agents, web UI) and the static web UI. */
 public final class HttpApi {
     private final Map<String, GameSession> games = new ConcurrentHashMap<>();
+    private final Map<String, StaticCacheEntry> staticCache = new ConcurrentHashMap<>();
     private final String publicUrl;
+
+    private static final class StaticCacheEntry {
+        final long lastModified;
+        final String contentType;
+        final byte[] bytes;
+        StaticCacheEntry(long lastModified, String contentType, byte[] bytes) {
+            this.lastModified = lastModified;
+            this.contentType = contentType;
+            this.bytes = bytes;
+        }
+    }
     private final boolean allowAgents = Boolean.parseBoolean(System.getProperty("mtgai.allowAgents", "false"));
     private final ExecutorService deckPool = Executors.newFixedThreadPool(4);
     /** Carries on from the games recorded on disk, so ids don't repeat after a restart. */
@@ -763,8 +775,12 @@ public final class HttpApi {
     }
 
     private static void send(HttpExchange ex, int code, String type, byte[] b) throws IOException {
+        send(ex, code, type, b, "no-store");
+    }
+
+    private static void send(HttpExchange ex, int code, String type, byte[] b, String cacheControl) throws IOException {
         ex.getResponseHeaders().set("Content-Type", type);
-        ex.getResponseHeaders().set("Cache-Control", "no-store");
+        ex.getResponseHeaders().set("Cache-Control", cacheControl);
         ex.sendResponseHeaders(code, code == 204 ? -1 : b.length);
         if (code != 204) try (OutputStream os = ex.getResponseBody()) { os.write(b); }
     }
@@ -777,10 +793,19 @@ public final class HttpApi {
             send(ex, 404, "text/plain", "Not found".getBytes(StandardCharsets.UTF_8));
             return;
         }
-        String name = f.getFileName().toString();
-        String type = name.endsWith(".html") ? "text/html; charset=utf-8" : name.endsWith(".js") ? "text/javascript; charset=utf-8"
-                : name.endsWith(".css") ? "text/css; charset=utf-8" : name.endsWith(".md") ? "text/markdown; charset=utf-8"
-                : name.endsWith(".json") ? "application/json" : name.endsWith(".svg") ? "image/svg+xml" : "application/octet-stream";
-        send(ex, 200, type, Files.readAllBytes(f));
+        String key = f.toString();
+        long mtime = Files.getLastModifiedTime(f).toMillis();
+        StaticCacheEntry cached = staticCache.get(key);
+        if (cached == null || cached.lastModified != mtime) {
+            String name = f.getFileName().toString();
+            String type = name.endsWith(".html") ? "text/html; charset=utf-8" : name.endsWith(".js") ? "text/javascript; charset=utf-8"
+                    : name.endsWith(".css") ? "text/css; charset=utf-8" : name.endsWith(".md") ? "text/markdown; charset=utf-8"
+                    : name.endsWith(".json") ? "application/json" : name.endsWith(".svg") ? "image/svg+xml"
+                    : name.endsWith(".ico") ? "image/x-icon" : "application/octet-stream";
+            cached = new StaticCacheEntry(mtime, type, Files.readAllBytes(f));
+            staticCache.put(key, cached);
+        }
+        String cacheControl = path.endsWith(".html") ? "no-cache" : "public, max-age=300";
+        send(ex, 200, cached.contentType, cached.bytes, cacheControl);
     }
 }

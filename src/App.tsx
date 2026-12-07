@@ -1,4 +1,4 @@
-import React, { Component, Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import React, { Component, Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, AlertCircle, RotateCcw } from 'lucide-react';
 import { api } from './api';
 import type {
@@ -140,10 +140,16 @@ export function App() {
   } | null>(null);
 
   const [globalToast, setGlobalToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const attemptedMetaUidsRef = useRef<Set<string>>(new Set());
 
   const flashToast = (msg: string) => {
     setGlobalToast(msg);
-    window.setTimeout(() => setGlobalToast(null), 2600);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setGlobalToast(null);
+      toastTimerRef.current = null;
+    }, 2600);
   };
 
   useEffect(() => {
@@ -172,12 +178,14 @@ export function App() {
     const missingUids = new Set<string>();
     for (const deck of vault.decks) {
       for (const entry of deck.cards) {
-        if (entry.card.id && !cardMeta[entry.card.id]) {
-          missingUids.add(entry.card.id);
+        const uid = entry.card.id;
+        if (uid && !cardMeta[uid] && !attemptedMetaUidsRef.current.has(uid)) {
+          missingUids.add(uid);
         }
       }
     }
     if (missingUids.size === 0) return;
+    for (const uid of missingUids) attemptedMetaUidsRef.current.add(uid);
     let cancelled = false;
     api
       .getArchidektCardMeta([...missingUids])
@@ -187,7 +195,8 @@ export function App() {
         }
       })
       .catch(() => {
-        // graceful fallback to local estimates if offline
+        // Allow retry if offline error occurred
+        for (const uid of missingUids) attemptedMetaUidsRef.current.delete(uid);
       });
     return () => {
       cancelled = true;

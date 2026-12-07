@@ -509,11 +509,33 @@ export interface DeckStats {
   bracket: DeckBracketEstimate;
 }
 
+export interface DeckOwnershipPools {
+  exactBase: Map<string, number>;
+  oracleBase: Map<string, number>;
+}
+
+/** Precompute ownership pools once so computing stats across many decks is O(collection + decks) instead of O(decks * collection). */
+export function buildDeckOwnershipPools(
+  collection: Record<string, CollectionEntry>
+): DeckOwnershipPools {
+  const exactBase = new Map<string, number>();
+  const oracleBase = new Map<string, number>();
+  for (const colEntry of Object.values(collection)) {
+    const qty = (colEntry.quantity || 0) + (colEntry.foilQuantity || 0);
+    if (qty <= 0) continue;
+    exactBase.set(colEntry.card.id, (exactBase.get(colEntry.card.id) || 0) + qty);
+    const oKey = colEntry.card.oracleId || colEntry.card.name.toLowerCase();
+    oracleBase.set(oKey, (oracleBase.get(oKey) || 0) + qty);
+  }
+  return { exactBase, oracleBase };
+}
+
 export function computeDeckStats(
   deck: CommanderDeck,
   collection: Record<string, CollectionEntry>,
   cardMeta?: Record<string, ArchidektCardMeta>,
-  deckCombos: DeckComboInfo[] = []
+  deckCombos: DeckComboInfo[] = [],
+  ownershipPools?: DeckOwnershipPools
 ): DeckStats {
   const commanders = deck.cards.filter((c) => c.isCommander);
   const activeCards = deck.cards.filter((c) => !c.isMaybeboard);
@@ -579,15 +601,9 @@ export function computeDeckStats(
   const nameCounts = new Map<string, { count: number; entry: DeckCardEntry }>();
 
   // Build mutable ownership pools so multiple printings of Basic Lands share owned copies accurately
-  const exactPool = new Map<string, number>();
-  const oraclePool = new Map<string, number>();
-  for (const colEntry of Object.values(collection)) {
-    const qty = (colEntry.quantity || 0) + (colEntry.foilQuantity || 0);
-    if (qty <= 0) continue;
-    exactPool.set(colEntry.card.id, (exactPool.get(colEntry.card.id) || 0) + qty);
-    const oKey = colEntry.card.oracleId || colEntry.card.name.toLowerCase();
-    oraclePool.set(oKey, (oraclePool.get(oKey) || 0) + qty);
-  }
+  const basePools = ownershipPools ?? buildDeckOwnershipPools(collection);
+  const exactPool = new Map<string, number>(basePools.exactBase);
+  const oraclePool = new Map<string, number>(basePools.oracleBase);
 
   for (const m of maybeCards) maybeboardCount += m.quantity;
 

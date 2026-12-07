@@ -56,6 +56,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   const [pendingAdd, setPendingAdd] = useState<{ card: CardData; isFoil: boolean } | null>(null);
   const searchTimer = useRef<number | null>(null);
   const acTimer = useRef<number | null>(null);
+  const searchSeqRef = useRef(0);
   const collectionIndex = useMemo(() => buildCollectionIndex(collection), [collection]);
 
   const buildScryfallQuery = useCallback((f: FilterState) => {
@@ -89,6 +90,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
 
   const runSearch = useCallback(
     async (f: FilterState, allPrints: boolean, pageNum = 1, append = false) => {
+      const seq = ++searchSeqRef.current;
       const q = buildScryfallQuery(f);
       setLoading(true);
       setError(null);
@@ -99,15 +101,17 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           unique: allPrints ? 'prints' : 'cards',
           order: f.sort || 'edhrec',
         });
+        if (seq !== searchSeqRef.current) return;
         setResults((prev) => (append ? [...prev, ...res.data] : res.data));
         setTotalCards(res.totalCards);
         setHasMore(res.hasMore);
         setPage(pageNum);
       } catch (err: unknown) {
+        if (seq !== searchSeqRef.current) return;
         setError(err instanceof Error ? err.message : 'Search failed');
         if (!append) setResults([]);
       } finally {
-        setLoading(false);
+        if (seq === searchSeqRef.current) setLoading(false);
       }
     },
     [buildScryfallQuery]

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Heart,
   Search,
@@ -100,8 +100,10 @@ export const WantListView: React.FC<WantListViewProps> = ({
     };
   }, [addQuery]);
 
+  const deferredTextFilter = useDeferredValue(textFilter);
+
   const filteredItems = useMemo(() => {
-    const q = textFilter.trim().toLowerCase();
+    const q = deferredTextFilter.trim().toLowerCase();
     const order = { high: 0, medium: 1, low: 2 };
     return wantList
       .filter((item) => {
@@ -114,7 +116,7 @@ export const WantListView: React.FC<WantListViewProps> = ({
         return true;
       })
       .sort((a, b) => order[a.priority] - order[b.priority] || a.card.name.localeCompare(b.card.name));
-  }, [wantList, priorityFilter, deckFilter, textFilter]);
+  }, [wantList, priorityFilter, deckFilter, deferredTextFilter]);
 
   const totalCost = useMemo(() => {
     return filteredItems.reduce((sum, item) => {

@@ -4,10 +4,6 @@ $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $VendorDir = if ($env:ARENA_VENDOR_DIR) {
     $env:ARENA_VENDOR_DIR
-} elseif (Test-Path (Join-Path $Root "vendor\forge")) {
-    Join-Path $Root "vendor"
-} elseif (Test-Path (Join-Path $env:USERPROFILE ".gemini\antigravity\scratch\mtg_agent_arena\vendor\forge")) {
-    Join-Path $env:USERPROFILE ".gemini\antigravity\scratch\mtg_agent_arena\vendor"
 } else {
     Join-Path $Root "vendor"
 }

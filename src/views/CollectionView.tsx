@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Layers,
   Plus,
@@ -193,6 +193,29 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
   }, [quickQuery, quickAllPrints, quickAddOpen]);
 
   const entries = useMemo(() => Object.values(collection), [collection]);
+  const deferredFilters = useDeferredValue(filters);
+  const PAGE_STEP = 120;
+  const [visibleCount, setVisibleCount] = useState(PAGE_STEP);
+  const loadMoreRef = useRef<HTMLDivElement>(null);
+
+  // Precompute lowercased search haystacks once per collection update instead of allocating per keystroke
+  const searchableEntries = useMemo(
+    () =>
+      entries.map((entry) => {
+        const c = entry.card;
+        return {
+          entry,
+          haystack: `${c.name} ${c.typeLine} ${c.oracleText} ${c.setName} ${c.setCode} ${c.collectorNumber}`.toLowerCase(),
+          typeLower: (c.typeLine || '').toLowerCase(),
+        };
+      }),
+    [entries]
+  );
+
+  // Reset pagination window whenever filters or view mode change
+  useEffect(() => {
+    setVisibleCount(PAGE_STEP);
+  }, [deferredFilters, foilOnly, notInDecksOnly, viewMode]);
 
   const stats = useMemo(() => {
     let totalCopies = 0;
@@ -232,68 +255,95 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
   }, [entries]);
 
   const filteredEntries = useMemo(() => {
-    const q = filters.search.trim().toLowerCase();
-    return entries
-      .filter((e) => {
-        const c = e.card;
-        if (foilOnly && (e.foilQuantity || 0) <= 0) return false;
-        if (notInDecksOnly && getSpareCount(e) <= 0) return false;
-        if (q) {
-          const hay = `${c.name} ${c.typeLine} ${c.oracleText} ${c.setName} ${c.setCode} ${c.collectorNumber}`.toLowerCase();
-          if (!hay.includes(q)) return false;
+    const q = deferredFilters.search.trim().toLowerCase();
+    const typeParts = deferredFilters.type ? deferredFilters.type.split(' ') : [];
+    const hasColors = deferredFilters.colors.length > 0;
+    const hasC = hasColors && deferredFilters.colors.includes('C');
+    const wubrg = hasColors ? deferredFilters.colors.filter((x) => x !== 'C') : [];
+    const cmcTarget =
+      deferredFilters.cmc && deferredFilters.cmc !== '7+'
+        ? parseInt(deferredFilters.cmc, 10)
+        : null;
+
+    const matched: CollectionEntry[] = [];
+    for (let i = 0; i < searchableEntries.length; i++) {
+      const { entry: e, haystack, typeLower } = searchableEntries[i];
+      const c = e.card;
+      if (foilOnly && (e.foilQuantity || 0) <= 0) continue;
+      if (notInDecksOnly && getSpareCount(e) <= 0) continue;
+      if (q && !haystack.includes(q)) continue;
+      if (hasColors) {
+        const id = c.colorIdentity || [];
+        if (hasC && wubrg.length === 0) {
+          if (id.length > 0) continue;
+        } else if (!wubrg.every((col) => id.includes(col))) {
+          continue;
         }
-        if (filters.colors.length > 0) {
-          const id = c.colorIdentity || [];
-          const hasC = filters.colors.includes('C');
-          const wubrg = filters.colors.filter((x) => x !== 'C');
-          if (hasC && wubrg.length === 0) {
-            if (id.length > 0) return false;
-          } else {
-            const matchesAny = wubrg.every((col) => id.includes(col));
-            if (!matchesAny) return false;
-          }
+      }
+      if (deferredFilters.cmc) {
+        if (deferredFilters.cmc === '7+') {
+          if ((c.cmc || 0) < 7) continue;
+        } else if (Math.floor(c.cmc || 0) !== cmcTarget) {
+          continue;
         }
-        if (filters.cmc) {
-          if (filters.cmc === '7+') {
-            if ((c.cmc || 0) < 7) return false;
-          } else if (Math.floor(c.cmc || 0) !== parseInt(filters.cmc, 10)) {
-            return false;
-          }
+      }
+      if (typeParts.length > 0 && !typeParts.every((part) => typeLower.includes(part))) {
+        continue;
+      }
+      if (deferredFilters.rarity && c.rarity !== deferredFilters.rarity) continue;
+      matched.push(e);
+    }
+
+    return matched.sort((a, b) => {
+      switch (deferredFilters.sort) {
+        case 'name':
+          return (a.card.name || '').localeCompare(b.card.name || '');
+        case 'price': {
+          const pa = a.card.priceUsd ?? a.card.priceUsdFoil ?? 0;
+          const pb = b.card.priceUsd ?? b.card.priceUsdFoil ?? 0;
+          return pb - pa;
         }
-        if (filters.type) {
-          const tLower = (c.typeLine || '').toLowerCase();
-          if (!filters.type.split(' ').every((part) => tLower.includes(part))) return false;
+        case 'cmc':
+          return (
+            (a.card.cmc || 0) - (b.card.cmc || 0) ||
+            (a.card.name || '').localeCompare(b.card.name || '')
+          );
+        case 'qty':
+          return b.quantity + b.foilQuantity - (a.quantity + a.foilQuantity);
+        case 'set':
+          return (
+            (a.card.setCode || '').localeCompare(b.card.setCode || '') ||
+            (a.card.name || '').localeCompare(b.card.name || '')
+          );
+        case 'recent':
+        default:
+          return (b.updatedAt || '').localeCompare(a.updatedAt || '');
+      }
+    });
+  }, [searchableEntries, deferredFilters, foilOnly, notInDecksOnly, usedInRealDecks]);
+
+  const visibleEntries = useMemo(
+    () => filteredEntries.slice(0, visibleCount),
+    [filteredEntries, visibleCount]
+  );
+  const hasMoreEntries = visibleCount < filteredEntries.length;
+
+  // Auto-load next slice as the user scrolls near the bottom of large collections
+  useEffect(() => {
+    if (!hasMoreEntries) return;
+    const node = loadMoreRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') return;
+    const obs = new IntersectionObserver(
+      (obsEntries) => {
+        if (obsEntries.some((entry) => entry.isIntersecting)) {
+          setVisibleCount((prev) => Math.min(filteredEntries.length, prev + PAGE_STEP));
         }
-        if (filters.rarity && c.rarity !== filters.rarity) return false;
-        return true;
-      })
-      .sort((a, b) => {
-        switch (filters.sort) {
-          case 'name':
-            return (a.card.name || '').localeCompare(b.card.name || '');
-          case 'price': {
-            const pa = a.card.priceUsd ?? a.card.priceUsdFoil ?? 0;
-            const pb = b.card.priceUsd ?? b.card.priceUsdFoil ?? 0;
-            return pb - pa;
-          }
-          case 'cmc':
-            return (
-              (a.card.cmc || 0) - (b.card.cmc || 0) ||
-              (a.card.name || '').localeCompare(b.card.name || '')
-            );
-          case 'qty':
-            return b.quantity + b.foilQuantity - (a.quantity + a.foilQuantity);
-          case 'set':
-            return (
-              (a.card.setCode || '').localeCompare(b.card.setCode || '') ||
-              (a.card.name || '').localeCompare(b.card.name || '')
-            );
-          case 'recent':
-          default:
-            return (b.updatedAt || '').localeCompare(a.updatedAt || '');
-        }
-      });
-  }, [entries, filters, foilOnly, notInDecksOnly, usedInRealDecks]);
+      },
+      { rootMargin: '600px' }
+    );
+    obs.observe(node);
+    return () => obs.disconnect();
+  }, [hasMoreEntries, filteredEntries.length]);
 
   const adjustEntry = async (
     card: CardData,
@@ -1006,7 +1056,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
       ) : viewMode === 'grid' ? (
         /* GRAPHICAL BINDER GRID ON WOVEN FELT */
         <div className="felt-table p-4 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
-          {filteredEntries.map((entry) => {
+          {visibleEntries.map((entry) => {
             const c = entry.card;
             const hasFoilOnly = entry.quantity === 0 && entry.foilQuantity > 0;
             const special = getCardSpecialTag(c);
@@ -1171,7 +1221,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#a9874f]/45">
-                {filteredEntries.map((entry) => {
+                {visibleEntries.map((entry) => {
                   const c = entry.card;
                   const isSelectedToSell = sellSelectedIds.has(c.id);
                   const rowVal =
@@ -1213,6 +1263,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
                           <img
                             src={c.imageSmall || c.imageNormal}
                             alt={c.name}
+                            loading="lazy"
                             decoding="async"
                             className="w-8 h-11 rounded object-cover border border-[#5c4318] shrink-0"
                           />
@@ -1330,6 +1381,37 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
                 })}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* Progressive Pagination Footer (auto-loads on scroll + manual controls) */}
+      {hasMoreEntries && (
+        <div
+          ref={loadMoreRef}
+          className="arena-panel px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+        >
+          <span className="text-xs font-mono-num text-[#5a4325]">
+            Showing <strong className="text-[#2a1606]">{visibleEntries.length}</strong> of{' '}
+            <strong className="text-[#2a1606]">{filteredEntries.length}</strong> matching printings
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                setVisibleCount((prev) => Math.min(filteredEntries.length, prev + PAGE_STEP))
+              }
+              className="arena-btn-primary px-3.5 py-1.5 text-xs cursor-pointer"
+            >
+              LOAD {Math.min(PAGE_STEP, filteredEntries.length - visibleEntries.length)} MORE
+            </button>
+            <button
+              type="button"
+              onClick={() => setVisibleCount(filteredEntries.length)}
+              className="arena-btn-secondary px-3.5 py-1.5 text-xs cursor-pointer"
+            >
+              SHOW ALL ({filteredEntries.length})
+            </button>
           </div>
         </div>
       )}

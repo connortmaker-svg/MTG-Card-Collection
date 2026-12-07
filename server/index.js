@@ -5,6 +5,7 @@ import http from 'http';
 import https from 'https';
 import path from 'path';
 import crypto from 'crypto';
+import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -22,8 +23,138 @@ const SCRYFALL_HEADERS = {
 };
 
 const app = express();
+app.disable('x-powered-by');
 app.use(cors());
 app.use(express.json({ limit: '25mb' }));
+
+// Lightweight security headers
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  next();
+});
+
+// Zero-dependency native gzip response compression (cuts /api/vault, JS/CSS, and Arena JSON payloads ~80%)
+const COMPRESSIBLE_CONTENT_TYPE =
+  /^(?:text\/|application\/(?:json|javascript|x-javascript|xml)|image\/svg\+xml)/i;
+const GZIP_MIN_BYTES = 1024;
+
+app.use((req, res, next) => {
+  if (
+    req.method === 'HEAD' ||
+    req.headers.range ||
+    !/\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''))
+  ) {
+    return next();
+  }
+
+  const origWrite = res.write.bind(res);
+  const origEnd = res.end.bind(res);
+  let decided = false;
+  let gzStream = null;
+
+  const shouldCompress = (singleChunkBytes = null) => {
+    if (res.headersSent) return false;
+    if (res.statusCode !== 200) return false;
+    if (res.getHeader('content-encoding')) return false;
+    const ct = String(res.getHeader('content-type') || '');
+    if (!COMPRESSIBLE_CONTENT_TYPE.test(ct)) return false;
+    if (singleChunkBytes !== null) {
+      return singleChunkBytes >= GZIP_MIN_BYTES;
+    }
+    const cl = Number(res.getHeader('content-length'));
+    if (Number.isFinite(cl) && cl > 0 && cl < GZIP_MIN_BYTES) return false;
+    return true;
+  };
+
+  const setVaryAcceptEncoding = () => {
+    const existing = String(res.getHeader('vary') || '');
+    if (!existing) {
+      res.setHeader('Vary', 'Accept-Encoding');
+    } else if (!/\baccept-encoding\b/i.test(existing)) {
+      res.setHeader('Vary', `${existing}, Accept-Encoding`);
+    }
+  };
+
+  res.write = function compressedWrite(chunk, encoding, cb) {
+    if (!decided) {
+      decided = true;
+      if (shouldCompress(null)) {
+        setVaryAcceptEncoding();
+        res.removeHeader('content-length');
+        res.setHeader('Content-Encoding', 'gzip');
+        gzStream = zlib.createGzip({ level: 6 });
+        gzStream.on('data', (buf) => {
+          if (!origWrite(buf)) {
+            gzStream.pause();
+            res.once('drain', () => gzStream && gzStream.resume());
+          }
+        });
+        gzStream.on('drain', () => res.emit('drain'));
+        gzStream.on('end', () => origEnd());
+        gzStream.on('error', () => {
+          if (!res.writableEnded) origEnd();
+        });
+        res.once('close', () => {
+          if (gzStream) gzStream.destroy();
+        });
+      }
+    }
+    if (gzStream) {
+      return gzStream.write(chunk, encoding, cb);
+    }
+    return origWrite(chunk, encoding, cb);
+  };
+
+  res.end = function compressedEnd(chunk, encoding, cb) {
+    if (typeof chunk === 'function') {
+      cb = chunk;
+      chunk = undefined;
+      encoding = undefined;
+    } else if (typeof encoding === 'function') {
+      cb = encoding;
+      encoding = undefined;
+    }
+
+    // Fast path for buffered single-shot responses (res.json / res.send)
+    if (!decided) {
+      decided = true;
+      if (chunk !== undefined && chunk !== null) {
+        const buf = Buffer.isBuffer(chunk)
+          ? chunk
+          : Buffer.from(String(chunk), typeof encoding === 'string' ? encoding : 'utf8');
+        if (shouldCompress(buf.length)) {
+          setVaryAcceptEncoding();
+          zlib.gzip(buf, { level: 6 }, (err, compressed) => {
+            if (err || res.writableEnded) {
+              if (!res.writableEnded) origEnd(buf, cb);
+              return;
+            }
+            res.setHeader('Content-Encoding', 'gzip');
+            res.setHeader('Content-Length', String(compressed.length));
+            origEnd(compressed, cb);
+          });
+          return res;
+        }
+        return origEnd(buf, cb);
+      }
+      return origEnd(chunk, encoding, cb);
+    }
+
+    if (gzStream) {
+      if (cb) res.once('finish', cb);
+      if (chunk !== undefined && chunk !== null) {
+        gzStream.end(chunk, encoding);
+      } else {
+        gzStream.end();
+      }
+      return res;
+    }
+    return origEnd(chunk, encoding, cb);
+  };
+
+  next();
+});
 
 // Health check for cloud hosts (Render, Railway, Fly.io, Docker)
 app.get('/api/health', (_req, res) => {
@@ -73,9 +204,10 @@ if (VAULT_PASSWORD) {
   });
 }
 
-// Simple TTL cache for Scryfall requests
+// Simple LRU + TTL cache for Scryfall & Arena metadata requests
 const cache = new Map();
 const CACHE_TTL_MS = 15 * 60 * 1000;
+const inFlightScryfall = new Map();
 
 function getCache(key) {
   const entry = cache.get(key);
@@ -84,11 +216,16 @@ function getCache(key) {
     cache.delete(key);
     return null;
   }
+  // Refresh LRU recency so hot entries aren't evicted
+  cache.delete(key);
+  cache.set(key, entry);
   return entry.value;
 }
 
 function setCache(key, value, ttl = CACHE_TTL_MS) {
-  if (cache.size > 500) {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= 600) {
     const firstKey = cache.keys().next().value;
     cache.delete(firstKey);
   }
@@ -319,17 +456,29 @@ async function fetchScryfallJson(url) {
   const cached = getCache(url);
   if (cached) return cached;
 
-  const res = await fetch(url, { headers: SCRYFALL_HEADERS });
-  if (res.status === 404) {
-    return { notFound: true, data: [], total_cards: 0 };
+  const existing = inFlightScryfall.get(url);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    const res = await fetch(url, { headers: SCRYFALL_HEADERS });
+    if (res.status === 404) {
+      return { notFound: true, data: [], total_cards: 0 };
+    }
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`Scryfall error ${res.status}: ${text.slice(0, 200)}`);
+    }
+    const json = await res.json();
+    setCache(url, json);
+    return json;
+  })();
+
+  inFlightScryfall.set(url, promise);
+  try {
+    return await promise;
+  } finally {
+    inFlightScryfall.delete(url);
   }
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Scryfall error ${res.status}: ${text.slice(0, 200)}`);
-  }
-  const json = await res.json();
-  setCache(url, json);
-  return json;
 }
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -2767,6 +2916,11 @@ app.post('/api/decks/optimize-suggestions', async (req, res) => {
 // BATTLE ARENA SIDECAR BRIDGE & /arena REVERSE PROXY (FORGE AI + HUMAN ONLY)
 // =========================================================================
 const ARENA_URL = (process.env.ARENA_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
+const ARENA_TARGET = new URL(ARENA_URL);
+const ARENA_IS_HTTPS = ARENA_TARGET.protocol === 'https:';
+const ARENA_AGENT = ARENA_IS_HTTPS
+  ? new https.Agent({ keepAlive: true, maxSockets: 32, keepAliveMsecs: 30000 })
+  : new http.Agent({ keepAlive: true, maxSockets: 32, keepAliveMsecs: 30000 });
 
 app.get('/api/arena/status', async (_req, res) => {
   try {
@@ -2818,7 +2972,7 @@ app.post('/api/arena/start', async (req, res) => {
       return res.status(400).json({ error: 'Choose between 2 and 4 seats to start a match.' });
     }
 
-    const vault = loadVault();
+    // Use the live in-memory vault directly (avoids synchronous disk reads and stale-save races)
     const forgeSeats = [];
 
     for (let i = 0; i < rawSeats.length; i++) {
@@ -2930,12 +3084,10 @@ app.use((req, res, next) => {
 // Reverse-proxy /arena/* -> local Forge Arena sidecar (protects Arena behind VAULT_PASSWORD too!)
 app.use('/arena', (req, res) => {
   try {
-    const target = new URL(ARENA_URL);
-    const isHttps = target.protocol === 'https:';
-    const transport = isHttps ? https : http;
+    const transport = ARENA_IS_HTTPS ? https : http;
     const upstreamPath = (req.url || '/').startsWith('/') ? req.url : `/${req.url}`;
 
-    const headers = { ...req.headers, host: target.host };
+    const headers = { ...req.headers, host: ARENA_TARGET.host };
     delete headers['content-length'];
     // Don't forward Vault Basic Auth to Forge (only forward Arena Bearer seat tokens)
     if (headers.authorization && headers.authorization.startsWith('Basic ')) {
@@ -2954,16 +3106,22 @@ app.use('/arena', (req, res) => {
 
     const proxyReq = transport.request(
       {
-        protocol: target.protocol,
-        hostname: target.hostname,
-        port: target.port || (isHttps ? 443 : 80),
+        protocol: ARENA_TARGET.protocol,
+        hostname: ARENA_TARGET.hostname,
+        port: ARENA_TARGET.port || (ARENA_IS_HTTPS ? 443 : 80),
+        agent: ARENA_AGENT,
         method: req.method,
         path: upstreamPath,
         headers,
         timeout: 120000,
       },
       (proxyRes) => {
-        res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+        res.status(proxyRes.statusCode || 502);
+        for (const [k, v] of Object.entries(proxyRes.headers)) {
+          if (v !== undefined && k.toLowerCase() !== 'transfer-encoding') {
+            res.setHeader(k, v);
+          }
+        }
         proxyRes.pipe(res, { end: true });
       }
     );
@@ -2993,15 +3151,36 @@ app.use('/arena', (req, res) => {
   }
 });
 
-// Production static files serving
+// Production static files serving (immutable long-term cache for Vite hashed /assets/*, no-cache for index.html)
 const distDir = path.join(ROOT_DIR, 'dist');
 function attachStaticFrontend() {
   if (fs.existsSync(distDir)) {
-    app.use(express.static(distDir));
+    const assetsDir = path.join(distDir, 'assets');
+    if (fs.existsSync(assetsDir)) {
+      app.use(
+        '/assets',
+        express.static(assetsDir, {
+          maxAge: '1y',
+          immutable: true,
+          fallthrough: false,
+        })
+      );
+    }
+    app.use(
+      express.static(distDir, {
+        maxAge: '1h',
+        setHeaders(res, filePath) {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('/{*splat}', (req, res) => {
       if (req.path.startsWith('/assets/')) {
         return res.status(404).end();
       }
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

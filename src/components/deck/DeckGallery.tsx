@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Swords, Plus, Link2, Trash2, Crown, X, FlaskConical, GitBranch, Wand2 } from 'lucide-react';
 import type { ArchidektCardMeta, CollectionEntry, CommanderDeck, DeckKind } from '../../types';
 import { ColorIdentityPips } from '../common/ManaCost';
-import { computeDeckStats, formatUsd, getDeckKind } from '../../utils/mtg';
+import { buildDeckOwnershipPools, computeDeckStats, formatUsd, getDeckKind } from '../../utils/mtg';
 
 interface DeckGalleryProps {
   decks: CommanderDeck[];
@@ -57,11 +57,12 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
   );
   const displayedDecks = galleryTab === 'collection' ? collectionDecks : sandboxDecks;
 
-  // Memoize stats per deck so modal typing / tab switching never recomputes all decks
+  // Memoize stats per deck with shared ownership pools so N decks never rescan the full collection N times
   const statsByDeckId = useMemo(() => {
+    const pools = buildDeckOwnershipPools(collection);
     const map = new Map<string, ReturnType<typeof computeDeckStats>>();
     for (const d of decks) {
-      map.set(d.id, computeDeckStats(d, collection, cardMeta));
+      map.set(d.id, computeDeckStats(d, collection, cardMeta, undefined, pools));
     }
     return map;
   }, [decks, collection, cardMeta]);
@@ -259,6 +260,7 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
                     <img
                       src={cover}
                       alt={deck.name}
+                      loading="lazy"
                       decoding="async"
                       className="w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-300"
                     />

@@ -7,8 +7,8 @@
 // to battlefield to graveyard and no image is ever re-created (which is what used to make the board flash).
 
 const EXAMPLES = [
-  "https://archidekt.com/decks/28316486/space_deck",
-  "https://archidekt.com/decks/21319716/quandrix_unlimited_secrets_of_strixhaven",
+  "random:commander",
+  "random:commander",
 ];
 const $ = (s, root) => (root || document).querySelector(s);
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
