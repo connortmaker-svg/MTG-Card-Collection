@@ -325,7 +325,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               {summary.recentCards.map((entry) => (
                 <div
                   key={entry.card.id}
-                  onClick={() => onInspectCard(entry.card, 'printings')}
+                  onClick={() => onInspectCard(entry.card, 'details')}
                   className="mtg-card-frame relative rounded-md overflow-hidden aspect-[488/680] border border-[#6e5018] cursor-pointer shadow-md"
                 >
                   {entry.card.imageNormal && (
@@ -366,7 +366,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               {summary.priorityWants.map((item) => (
                 <div
                   key={item.id}
-                  onClick={() => onInspectCard(item.card, 'printings')}
+                  onClick={() => onInspectCard(item.card, 'details')}
                   className="parch-inset hover:bg-[#fff6dc] hover:border-[#6e5018] flex items-center gap-2.5 p-2 cursor-pointer transition-colors"
                 >
                   <img

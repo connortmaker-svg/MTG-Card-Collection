@@ -859,7 +859,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
                     className="rounded-[3px] bg-[#1f130a]/90 border border-[#6e5018] hover:border-[#f3dc8f] p-2.5 flex flex-col gap-2"
                   >
                     <div
-                      onClick={() => onInspectCard(c, 'printings')}
+                      onClick={() => onInspectCard(c, 'details')}
                       className="relative rounded-md overflow-hidden aspect-[488/680] cursor-pointer group shrink-0"
                     >
                       {c.imageNormal && (
@@ -1123,7 +1123,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
                     if (sellSelectMode) {
                       toggleSellSelect(c.id);
                     } else {
-                      onInspectCard(c, 'printings');
+                      onInspectCard(c, 'details');
                     }
                   }}
                   className={`mtg-card-frame relative rounded-[11px] overflow-hidden aspect-[488/680] bg-[#140c06] border cursor-pointer shadow-lg ${
@@ -1299,7 +1299,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
                             if (sellSelectMode) {
                               toggleSellSelect(c.id);
                             } else {
-                              onInspectCard(c, 'printings');
+                              onInspectCard(c, 'details');
                             }
                           }}
                           className="flex items-center gap-3 text-left group cursor-pointer"
@@ -1630,7 +1630,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
             text={bulkFindText}
             onChangeText={setBulkFindText}
             onClose={() => setBulkFindOpen(false)}
-            onInspectCard={(card, tab = 'printings') => onInspectCard(card, tab)}
+            onInspectCard={(card, tab = 'details') => onInspectCard(card, tab)}
             onApplyToGrid={(matchedIds, rawText) => {
               setBulkFindText(rawText);
               setBulkFindIds(matchedIds.size > 0 ? matchedIds : null);

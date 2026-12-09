@@ -2,6 +2,7 @@ import type {
   ArchidektCardMeta,
   ArchidektPreview,
   CardData,
+  CardLiveStats,
   CollectionEntry,
   CommanderDeck,
   DeckComboAnalysis,
@@ -185,6 +186,11 @@ export const api = {
   getCardPrints: (oracleId: string) =>
     apiJson<{ data: CardData[]; totalPrints: number }>(
       `/api/scryfall/prints/${encodeURIComponent(oracleId)}`
+    ),
+
+  getCardStats: (cardId: string) =>
+    apiJson<CardLiveStats>(
+      `/api/scryfall/card-stats/${encodeURIComponent(cardId)}`
     ),
 
   getSetCards: (setCode: string) =>

@@ -249,7 +249,7 @@ export const SYNERGY_THEMES: SynergyThemeDef[] = [
 ];
 
 // Fast mana & free/premier competitive interaction (distinguishes Bracket 4–5 from Bracket 2–3)
-const HIGH_POWER_CATALYSTS = new Set<string>([
+export const HIGH_POWER_CATALYSTS = new Set<string>([
   'sol ring', 'mana vault', 'mana crypt', 'chrome mox', 'mox diamond', 'mox opal', 'mox amber',
   'lotus petal', 'jeweled lotus', 'lion\'s eye diamond', 'grim monolith', 'ancient tomb', 'gaea\'s cradle',
   'serra\'s sanctum', 'cabal coffers', 'nykthos, shrine to nyx',
@@ -264,7 +264,7 @@ const HIGH_POWER_CATALYSTS = new Set<string>([
   'culling the weak', 'carpet of flowers', 'birds of paradise', 'delighted halfling', 'bloom tender',
 ]);
 
-function matchesThemeOnCard(theme: SynergyThemeDef, oracleLow: string): { matched: boolean; isPayoff: boolean } {
+export function matchesThemeOnCard(theme: SynergyThemeDef, oracleLow: string): { matched: boolean; isPayoff: boolean } {
   // Prevent removal/counter spells that give the opponent/target's controller a compensation token
   // (e.g., Swan Song, Pongify, Rapid Hybridization, Beast Within, Generous Gift) from matching Tokens!
   if (
@@ -321,7 +321,7 @@ function pluralizeTribe(tribe: string): string {
 }
 
 // High-impact Commander staples that lift deck consistency in any matching colors
-const COMMANDER_STAPLES = new Set<string>([
+export const COMMANDER_STAPLES = new Set<string>([
   'sol ring', 'arcane signet', 'command tower', 'exotic orchard', 'fabled passage',
   'swords to plowshares', 'path to exile', 'generous gift', 'teferi\'s protection', 'smothering tithe',
   'rhystic study', 'mystic remora', 'cyclonic rift', 'counterspell', 'swan song', 'arcane denial', 'pongify', 'rapid hybridization', 'fierce guardianship', 'an offer you can\'t refuse',

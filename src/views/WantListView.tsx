@@ -484,7 +484,7 @@ export const WantListView: React.FC<WantListViewProps> = ({
                 className="rounded-[3px] bg-[#1f130a]/90 border border-[#6e5018] hover:border-[#f3dc8f] p-2 flex flex-col gap-1.5"
               >
                 <div
-                  onClick={() => onInspectCard(c, 'printings')}
+                  onClick={() => onInspectCard(c, 'details')}
                   className="aspect-[488/680] rounded overflow-hidden cursor-pointer"
                 >
                   {c.imageNormal && (
@@ -590,7 +590,7 @@ export const WantListView: React.FC<WantListViewProps> = ({
               >
                 {/* Card Thumbnail */}
                 <div
-                  onClick={() => onInspectCard(c, 'printings')}
+                  onClick={() => onInspectCard(c, 'details')}
                   className={`relative w-24 shrink-0 rounded-lg overflow-hidden aspect-[488/680] border-2 border-[#5c4318] shadow cursor-pointer group ${
                     item.preferFoil ? 'foil-shimmer border-[#c9a24a]' : ''
                   }`}

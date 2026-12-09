@@ -378,7 +378,7 @@ const DeckWorkspace: React.FC<DeckWorkspaceProps> = ({
           onInspectCard={(cardToInspect) => {
             const matchingEntry = activeDeck.cards.find((e) => e.card.id === cardToInspect.id);
             if (matchingEntry) {
-              onInspectDeckCard(cardToInspect, 'printings', (newCard) =>
+              onInspectDeckCard(cardToInspect, 'details', (newCard) =>
                 onSwapPrinting(matchingEntry, newCard)
               );
             }
@@ -1079,7 +1079,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
 
   const handleInspectEntry = useCallback(
     (entry: DeckCardEntry) => {
-      onInspectDeckCard(entry.card, 'printings', (newCard) => swapDeckCardPrinting(entry, newCard));
+      onInspectDeckCard(entry.card, 'details', (newCard) => swapDeckCardPrinting(entry, newCard));
     },
     [onInspectDeckCard, activeDeck, isSandbox, collection]
   );

@@ -134,6 +134,47 @@ export interface ArchidektCardMeta {
   twoCardComboIds: string[];
 }
 
+export interface CardLiveStats {
+  ok: boolean;
+  cardId: string;
+  edhrecRank: number | null;
+  pennyRank: number | null;
+  legalities: Record<string, string>;
+  keywords: string[];
+  producedMana: string[];
+  reserved: boolean;
+  gameChanger: boolean;
+  reprint: boolean;
+  storySpotlight: boolean;
+  games: string[];
+  defense: string | null;
+  prices: {
+    usd: number | null;
+    usdFoil: number | null;
+    usdEtched: number | null;
+    eur: number | null;
+    eurFoil: number | null;
+    tix: number | null;
+    ck: number | null;
+    ckFoil: number | null;
+    tcg: number | null;
+    tcgFoil: number | null;
+  };
+  archidektMeta: ArchidektCardMeta | null;
+  rulings: {
+    source: string;
+    publishedAt: string;
+    comment: string;
+  }[];
+  links: {
+    scryfall: string | null;
+    edhrec: string | null;
+    gatherer: string | null;
+    tcgplayer: string | null;
+    cardkingdom: string | null;
+  };
+}
+
 export interface DeckComboInfo {
   id: string;
   cards: string[];

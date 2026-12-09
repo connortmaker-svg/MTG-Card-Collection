@@ -706,9 +706,9 @@ export const BulkFindModal: React.FC<BulkFindModalProps> = ({
                             {primary ? (
                               <button
                                 type="button"
-                                onClick={() => onInspectCard(primary, 'printings')}
+                                onClick={() => onInspectCard(primary, 'details')}
                                 className="shrink-0 cursor-pointer group"
-                                title="Inspect card & printings"
+                                title="Inspect card stats & printings"
                               >
                                 <img
                                   src={primary.imageSmall || primary.imageNormal}
@@ -729,7 +729,7 @@ export const BulkFindModal: React.FC<BulkFindModalProps> = ({
                                 {primary ? (
                                   <button
                                     type="button"
-                                    onClick={() => onInspectCard(primary, 'printings')}
+                                    onClick={() => onInspectCard(primary, 'details')}
                                     className="font-semibold text-sm text-[#2a1606] hover:text-[#7a5414] hover:underline text-left cursor-pointer truncate"
                                   >
                                     {primary.name}
@@ -764,7 +764,7 @@ export const BulkFindModal: React.FC<BulkFindModalProps> = ({
                                     <button
                                       key={me.card.id}
                                       type="button"
-                                      onClick={() => onInspectCard(me.card, 'printings')}
+                                      onClick={() => onInspectCard(me.card, 'details')}
                                       className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[2px] bg-[#1f130a] text-[#f3dc8f] border border-[#6e5018] hover:border-[#f3dc8f] text-[10px] font-mono-num cursor-pointer"
                                       title={`Inspect ${me.card.name} (${me.card.setName})`}
                                     >

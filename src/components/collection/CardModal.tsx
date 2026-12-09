@@ -17,11 +17,27 @@ import {
   Trash2,
   Lock,
   ChevronDown,
+  Flame,
+  Shield,
+  Crown,
+  Gauge,
+  TrendingUp,
+  Scale,
+  BookOpen,
+  Compass,
+  Coins,
 } from 'lucide-react';
 import { api } from '../../api';
-import type { CardData, CollectionEntry, CommanderDeck } from '../../types';
+import type {
+  ArchidektCardMeta,
+  CardData,
+  CardLiveStats,
+  CollectionEntry,
+  CommanderDeck,
+} from '../../types';
 import { ManaCost, OracleText } from '../common/ManaCost';
 import { PaidCostDialog } from '../common/PaidCostDialog';
+import { computeCardStats } from '../../utils/cardStats';
 import {
   allowsMultipleCopies,
   formatUsd,
@@ -31,14 +47,54 @@ import {
   getEntryTotalPaid,
   getExactOwnedCount,
   getOwnershipSummary,
+  MANA_COLORS,
   RARITY_COLORS,
 } from '../../utils/mtg';
+
+const liveStatsClientCache = new Map<string, CardLiveStats>();
+
+const FORMAT_LEGALITY_LIST: { key: string; label: string }[] = [
+  { key: 'commander', label: 'Commander' },
+  { key: 'standard', label: 'Standard' },
+  { key: 'pioneer', label: 'Pioneer' },
+  { key: 'modern', label: 'Modern' },
+  { key: 'legacy', label: 'Legacy' },
+  { key: 'vintage', label: 'Vintage' },
+  { key: 'pauper', label: 'Pauper' },
+  { key: 'brawl', label: 'Brawl' },
+  { key: 'oathbreaker', label: 'Oathbreaker' },
+  { key: 'paupercommander', label: 'Pauper EDH' },
+  { key: 'duel', label: 'Duel' },
+];
+
+const MANA_COLOR_MAP = new Map<string, (typeof MANA_COLORS)[number]>(
+  MANA_COLORS.map((m) => [m.code, m])
+);
+
+const ManaPipChip: React.FC<{ code: string }> = ({ code }) => {
+  const info = MANA_COLOR_MAP.get(code.toUpperCase()) || MANA_COLOR_MAP.get('C')!;
+  return (
+    <span
+      title={info.name}
+      className="inline-flex items-center justify-center w-5 h-5 rounded-full text-[10px] font-arena font-bold shadow-sm border"
+      style={{
+        backgroundColor: info.bg,
+        borderColor: info.border,
+        color: info.text,
+      }}
+    >
+      {info.code}
+    </span>
+  );
+};
 
 interface CardModalProps {
   card: CardData | null;
   initialTab?: 'details' | 'printings';
   collection: Record<string, CollectionEntry>;
   decks: CommanderDeck[];
+  cardMeta?: Record<string, ArchidektCardMeta>;
+  onMergeCardMeta?: (cardId: string, meta: ArchidektCardMeta) => void;
   activeDeckId?: string | null;
   activeDeck?: CommanderDeck | null;
   onClose: () => void;
@@ -70,6 +126,8 @@ export const CardModal: React.FC<CardModalProps> = ({
   initialTab = 'details',
   collection,
   decks,
+  cardMeta,
+  onMergeCardMeta,
   activeDeckId,
   activeDeck = null,
   onClose,
@@ -88,6 +146,9 @@ export const CardModal: React.FC<CardModalProps> = ({
   const [previewFoil, setPreviewFoil] = useState(false);
   const [prints, setPrints] = useState<CardData[]>([]);
   const [loadingPrints, setLoadingPrints] = useState(false);
+  const [liveStats, setLiveStats] = useState<CardLiveStats | null>(null);
+  const [loadingLiveStats, setLoadingLiveStats] = useState(false);
+  const [rulingsOpen, setRulingsOpen] = useState(false);
   const [printsFilter, setPrintsFilter] = useState('');
   const [onlyOwnedPrints, setOnlyOwnedPrints] = useState(false);
   const [onlyInDeckPrints, setOnlyInDeckPrints] = useState(false);
@@ -176,6 +237,44 @@ export const CardModal: React.FC<CardModalProps> = ({
   }, [card?.oracleId]);
 
   useEffect(() => {
+    const id = selectedCard?.id;
+    setRulingsOpen(false);
+    if (!id) {
+      setLiveStats(null);
+      setLoadingLiveStats(false);
+      return;
+    }
+    const cached = liveStatsClientCache.get(id);
+    if (cached) {
+      setLiveStats(cached);
+      setLoadingLiveStats(false);
+      return;
+    }
+    let cancelled = false;
+    setLiveStats(null);
+    setLoadingLiveStats(true);
+    api
+      .getCardStats(id)
+      .then((res) => {
+        if (cancelled) return;
+        liveStatsClientCache.set(id, res);
+        setLiveStats(res);
+        if (res.archidektMeta && onMergeCardMeta) {
+          onMergeCardMeta(id, res.archidektMeta);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setLiveStats(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingLiveStats(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedCard?.id]);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
@@ -231,7 +330,18 @@ export const CardModal: React.FC<CardModalProps> = ({
     });
   }, [prints, printsFilter, onlyOwnedPrints, onlyInDeckPrints, collection, deckQtyByPrintingId]);
 
-  if (!card || !selectedCard) return null;
+  const cardStats = useMemo(() => {
+    if (!selectedCard) return null;
+    return computeCardStats(selectedCard, {
+      cardMeta,
+      liveStats,
+      collection,
+      decks,
+      activeDeck: targetDeck,
+    });
+  }, [selectedCard, cardMeta, liveStats, collection, decks, targetDeck]);
+
+  if (!card || !selectedCard || !cardStats) return null;
 
   const ownership = getOwnershipSummary(selectedCard, collection);
   const isMultiCopy = allowsMultipleCopies(selectedCard);
@@ -431,7 +541,7 @@ export const CardModal: React.FC<CardModalProps> = ({
                     : 'text-[#f0e4c6] hover:text-[#f3dc8f]'
                 }`}
               >
-                DETAILS
+                STATS &amp; DETAILS
               </button>
               <button
                 onClick={() => setTab('printings')}
@@ -1062,6 +1172,7 @@ export const CardModal: React.FC<CardModalProps> = ({
           <div className="lg:col-span-8 flex flex-col min-w-0">
             {tab === 'details' ? (
               <div className="space-y-4">
+                {/* 1. Oracle Text & Core Card Header */}
                 <div className="parch-inset p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
@@ -1085,73 +1196,669 @@ export const CardModal: React.FC<CardModalProps> = ({
                     </p>
                   )}
 
-                  {(activeFace?.power || selectedCard.power || activeFace?.loyalty || selectedCard.loyalty) && (
-                    <div className="flex items-center gap-3 pt-1">
-                      {(activeFace?.power ?? selectedCard.power) !== undefined && (
-                        <span className="plaque-gilt px-2.5 py-0.5 text-xs font-bold">
-                          P/T: {activeFace?.power ?? selectedCard.power} / {activeFace?.toughness ?? selectedCard.toughness}
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {(activeFace?.power ?? selectedCard.power) !== undefined && (
+                      <span className="plaque-gilt px-2.5 py-0.5 text-xs font-bold">
+                        P/T: {activeFace?.power ?? selectedCard.power} / {activeFace?.toughness ?? selectedCard.toughness}
+                      </span>
+                    )}
+                    {(activeFace?.loyalty ?? selectedCard.loyalty) !== undefined && (
+                      <span className="px-2.5 py-0.5 rounded-[2px] bg-[#2b5276] border border-[#1d3c5c] text-xs font-arena font-bold text-white">
+                        Loyalty: {activeFace?.loyalty ?? selectedCard.loyalty}
+                      </span>
+                    )}
+                    {cardStats.defense && (
+                      <span className="px-2.5 py-0.5 rounded-[2px] bg-[#6e3b20] border border-[#3d1f0e] text-xs font-arena font-bold text-white">
+                        Defense: {cardStats.defense}
+                      </span>
+                    )}
+                    {cardStats.canBeCommander && (
+                      <span className="px-2 py-0.5 rounded-[2px] bg-[#c9a24a]/30 border border-[#8a6518] text-[11px] font-arena font-bold text-[#4a2c0c] inline-flex items-center gap-1">
+                        <Crown className="w-3 h-3 text-[#8a6518]" />
+                        Can Be Commander
+                      </span>
+                    )}
+                    {cardStats.isGameChanger && (
+                      <span className="px-2 py-0.5 rounded-[2px] bg-[#752718] border border-[#d9957d] text-[11px] font-arena font-bold text-[#ffece6] inline-flex items-center gap-1">
+                        <Sparkles className="w-3 h-3" />
+                        Game Changer
+                      </span>
+                    )}
+                    {liveStats?.reserved && (
+                      <span className="px-2 py-0.5 rounded-[2px] bg-[#2a1c0d] border border-[#c9a24a] text-[11px] font-arena font-bold text-[#f3dc8f]">
+                        Reserved List
+                      </span>
+                    )}
+                    {liveStats?.storySpotlight && (
+                      <span className="px-2 py-0.5 rounded-[2px] bg-[#1d3c5c] border border-[#9cc7ea] text-[11px] font-arena font-bold text-[#e8f4ff]">
+                        Story Spotlight
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* 2. Commander Ratings & Power KPI Row */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  {/* Card Power / Impact */}
+                  <div className="parch-inset p-3 space-y-1">
+                    <div className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325] flex items-center gap-1">
+                      <Gauge className="w-3 h-3 text-[#2b5276]" />
+                      Power Impact
+                    </div>
+                    <div className="flex items-baseline gap-1.5">
+                      <span className="text-lg font-mono-num font-extrabold text-[#1d3c5c]">
+                        {cardStats.powerScore}
+                      </span>
+                      <span className="text-[11px] font-mono-num text-[#5a4325]">/ 100</span>
+                    </div>
+                    <div className="w-full h-1.5 rounded-full bg-[#dec792] overflow-hidden">
+                      <div
+                        className="h-full rounded-full transition-all"
+                        style={{
+                          width: `${cardStats.powerScore}%`,
+                          backgroundColor:
+                            cardStats.powerScore >= 85
+                              ? '#8a2b1d'
+                              : cardStats.powerScore >= 70
+                                ? '#2b5276'
+                                : cardStats.powerScore >= 55
+                                  ? '#2f6e3a'
+                                  : '#8a6518',
+                        }}
+                      />
+                    </div>
+                    <div className="text-[11px] font-semibold text-[#4a2c0c]">
+                      {cardStats.powerTier}
+                    </div>
+                  </div>
+
+                  {/* Salt Score */}
+                  <div className="parch-inset p-3 space-y-1">
+                    <div className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325] flex items-center gap-1">
+                      <Flame className="w-3 h-3 text-[#9e2a1e]" />
+                      Salt Score
+                    </div>
+                    <div className="flex items-baseline gap-1.5">
+                      <span className="text-lg font-mono-num font-extrabold text-[#2a1c0d]">
+                        {cardStats.salt.toFixed(2)}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.2 rounded-[2px] text-[10px] font-arena font-bold uppercase ${
+                          cardStats.saltRating === 'Extra Salty'
+                            ? 'bg-[#752718] text-white'
+                            : cardStats.saltRating === 'Salty'
+                              ? 'bg-[#c9602a] text-white'
+                              : cardStats.saltRating === 'Spicy'
+                                ? 'bg-[#c9a24a] text-[#2a1c0d]'
+                                : 'bg-[#dcecd8] text-[#1e4d26]'
+                        }`}
+                      >
+                        {cardStats.saltRating}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[#5a4325]">
+                      {loadingLiveStats && cardStats.saltSource === 'Estimated'
+                        ? 'Syncing EDHREC…'
+                        : cardStats.saltSource}
+                    </div>
+                  </div>
+
+                  {/* EDHREC Rank */}
+                  <div className="parch-inset p-3 space-y-1">
+                    <div className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325] flex items-center gap-1">
+                      <TrendingUp className="w-3 h-3 text-[#2f6e3a]" />
+                      EDHREC Rank
+                    </div>
+                    {loadingLiveStats && cardStats.edhrecRank === null ? (
+                      <div className="flex items-center gap-1.5 pt-1 text-xs text-[#5a4325]">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[#8a6518]" />
+                        Loading…
+                      </div>
+                    ) : cardStats.edhrecRank !== null ? (
+                      <>
+                        <div className="text-lg font-mono-num font-extrabold text-[#2a1c0d]">
+                          #{cardStats.edhrecRank.toLocaleString()}
+                        </div>
+                        <div className="text-[11px] font-semibold text-[#2f6e3a] truncate">
+                          {cardStats.edhrecTier}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="text-base font-mono-num font-bold text-[#7c623d]">—</div>
+                        <div className="text-[11px] text-[#5a4325]">Unranked</div>
+                      </>
+                    )}
+                  </div>
+
+                  {/* Bracket Impact */}
+                  <div className="parch-inset p-3 space-y-1">
+                    <div className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325] flex items-center gap-1">
+                      <Shield className="w-3 h-3 text-[#8a6518]" />
+                      Bracket Floor
+                    </div>
+                    <div className="text-base font-arena font-extrabold text-[#2a1c0d]">
+                      {cardStats.minBracket === 1
+                        ? 'Bracket 1–2'
+                        : `Bracket ${cardStats.minBracket}+`}
+                    </div>
+                    <div className="text-[11px] text-[#5a4325] leading-snug">
+                      {cardStats.minBracketLabel}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 3. Roles, Synergy Archetypes, Bracket Flags & Keywords */}
+                <div className="parch-inset p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2 border-b border-[#a9874f]/50 pb-1.5">
+                    <span className="font-arena text-xs font-bold uppercase tracking-wider text-[#4a2c0c] flex items-center gap-1.5">
+                      <Compass className="w-3.5 h-3.5 text-[#7a5428]" />
+                      ROLES, SYNERGY &amp; COMMANDER FLAGS
+                    </span>
+                    {cardStats.twoCardComboCount > 0 && (
+                      <span className="px-2 py-0.5 rounded-[2px] bg-[#4e266d] text-[#f5e8ff] text-[10px] font-arena font-bold">
+                        {cardStats.twoCardComboCount} Known 2-Card Combo{cardStats.twoCardComboCount === 1 ? '' : 's'}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Active Deck Synergy Callout */}
+                  {cardStats.activeDeckSynergy && (
+                    <div
+                      className={`rounded-[2px] px-3 py-2 border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                        !cardStats.activeDeckSynergy.fitsColorIdentity
+                          ? 'bg-[#f8e1dd] border-[#9e2a1e]/60 text-[#6e1c13]'
+                          : 'bg-[#e3edf7] border-[#2b5276]/60 text-[#1d3c5c]'
+                      }`}
+                    >
+                      <div>
+                        <span className="font-arena font-bold uppercase text-[10px] tracking-wider mr-1.5">
+                          WITH {cardStats.activeDeckSynergy.commanderName}:
+                        </span>
+                        <span className="font-semibold">
+                          {cardStats.activeDeckSynergy.synergyLabel}
+                        </span>
+                      </div>
+                      {cardStats.activeDeckSynergy.matchedThemes.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {cardStats.activeDeckSynergy.matchedThemes.map((t) => (
+                            <span
+                              key={t}
+                              className="px-1.5 py-0.5 rounded-[2px] bg-[#2b5276] text-white text-[10px] font-semibold"
+                            >
+                              {t}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Bracket & Special Rule Flags */}
+                  {(cardStats.isGameChanger ||
+                    cardStats.isExtraTurn ||
+                    cardStats.isMassLandDenial ||
+                    cardStats.isTutor ||
+                    cardStats.isFastManaOrFree) && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[10px] font-arena font-bold uppercase text-[#5a4325] mr-1">
+                        Flags:
+                      </span>
+                      {cardStats.isGameChanger && (
+                        <span className="px-2 py-0.5 rounded-[2px] bg-[#752718] text-white text-[11px] font-bold">
+                          Game Changer
                         </span>
                       )}
-                      {(activeFace?.loyalty ?? selectedCard.loyalty) !== undefined && (
-                        <span className="px-2.5 py-0.5 rounded-[2px] bg-[#2b5276] border border-[#1d3c5c] text-xs font-arena font-bold text-white">
-                          Loyalty: {activeFace?.loyalty ?? selectedCard.loyalty}
+                      {cardStats.isMassLandDenial && (
+                        <span className="px-2 py-0.5 rounded-[2px] bg-[#9e2a1e] text-white text-[11px] font-bold">
+                          Mass Land Denial
+                        </span>
+                      )}
+                      {cardStats.isExtraTurn && (
+                        <span className="px-2 py-0.5 rounded-[2px] bg-[#2b5276] text-white text-[11px] font-bold">
+                          Extra Turn
+                        </span>
+                      )}
+                      {cardStats.isTutor && (
+                        <span className="px-2 py-0.5 rounded-[2px] bg-[#4e266d] text-white text-[11px] font-bold">
+                          Non-Land Tutor
+                        </span>
+                      )}
+                      {cardStats.isFastManaOrFree && (
+                        <span className="px-2 py-0.5 rounded-[2px] bg-[#8a6518] text-[#fff8e0] text-[11px] font-bold">
+                          Fast Mana / Free Interaction
                         </span>
                       )}
                     </div>
                   )}
+
+                  {/* Detected Roles */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] font-arena font-bold uppercase text-[#5a4325] mr-1">
+                      Roles:
+                    </span>
+                    {cardStats.roles.length > 0 ? (
+                      cardStats.roles.map((role) => {
+                        const cls =
+                          role.tone === 'gold'
+                            ? 'bg-[#f4e0a6] border-[#a9874f] text-[#4a2c0c]'
+                            : role.tone === 'green'
+                              ? 'bg-[#dcecd8] border-[#2f6e3a]/60 text-[#1e4d26]'
+                              : role.tone === 'blue'
+                                ? 'bg-[#dce8f5] border-[#2b5276]/60 text-[#1d3c5c]'
+                                : role.tone === 'red'
+                                  ? 'bg-[#f8e1dd] border-[#9e2a1e]/60 text-[#752718]'
+                                  : role.tone === 'purple'
+                                    ? 'bg-[#eee1f8] border-[#66368a]/60 text-[#451d63]'
+                                    : 'bg-[#ead9b1] border-[#a9874f] text-[#4a2c0c]';
+                        return (
+                          <span
+                            key={role.id}
+                            className={`px-2 py-0.5 rounded-[2px] border text-[11px] font-semibold ${cls}`}
+                          >
+                            {role.label}
+                          </span>
+                        );
+                      })
+                    ) : (
+                      <span className="text-xs italic text-[#7c623d]">General / Theme Slot</span>
+                    )}
+                  </div>
+
+                  {/* Synergy Archetypes */}
+                  {cardStats.synergyThemes.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[10px] font-arena font-bold uppercase text-[#5a4325] mr-1">
+                        Synergy Themes:
+                      </span>
+                      {cardStats.synergyThemes.map((t) => (
+                        <span
+                          key={t.id}
+                          title={t.isPayoff ? 'Primary Payoff / Engine' : 'Theme Support'}
+                          className={`px-2 py-0.5 rounded-[2px] border text-[11px] font-semibold ${
+                            t.isPayoff
+                              ? 'bg-[#1d3c5c] border-[#9cc7ea] text-[#eef6ff]'
+                              : 'bg-[#fbf3dc] border-[#a9874f] text-[#4a2c0c]'
+                          }`}
+                        >
+                          {t.isPayoff ? '★ ' : ''}
+                          {t.label}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Official Scryfall Keywords */}
+                  {liveStats && liveStats.keywords.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[10px] font-arena font-bold uppercase text-[#5a4325] mr-1">
+                        Keywords:
+                      </span>
+                      {liveStats.keywords.map((kw) => (
+                        <span
+                          key={kw}
+                          className="px-2 py-0.5 rounded-[2px] bg-[#ead9b1] border border-[#a9874f]/80 text-[11px] font-medium text-[#2a1c0d]"
+                        >
+                          {kw}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
-                {/* Metadata Grid */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                {/* 4. Mana, Combat & Print Specs Grid */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                   <div className="parch-inset p-3">
-                    <div className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325]">Set &amp; Printing</div>
-                    <div className="text-sm font-semibold text-[#2a1c0d] mt-1 truncate" title={selectedCard.setName}>
-                      {selectedCard.setName}
+                    <div className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325]">
+                      Mana Value &amp; Pips
                     </div>
-                    <div className="text-xs font-mono-num text-[#7a5414] font-semibold mt-0.5">
-                      {selectedCard.setCode} #{selectedCard.collectorNumber} • {selectedCard.releasedAt?.slice(0, 4)}
+                    <div className="text-sm font-mono-num font-bold text-[#2a1c0d] mt-1">
+                      CMC {cardStats.cmc}
+                    </div>
+                    <div className="text-[11px] text-[#5a4325] mt-0.5">
+                      {cardStats.primaryType === 'Lands'
+                        ? 'Land (0 Mana)'
+                        : `${cardStats.pips.coloredPips} colored${cardStats.pips.generic > 0 ? ` • ${cardStats.pips.generic} generic` : ''}${cardStats.pips.xCount > 0 ? ` • ${cardStats.pips.xCount}X` : ''}`}
                     </div>
                   </div>
 
                   <div className="parch-inset p-3">
-                    <div className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325]">Rarity</div>
-                    <div
-                      className="inline-block mt-1.5 px-2 py-0.5 rounded-[2px] text-xs font-arena font-bold capitalize"
-                      style={{
-                        color: rarityInfo.color,
-                        backgroundColor: '#2a1c0d',
-                        border: `1px solid ${rarityInfo.border}`,
-                      }}
-                    >
-                      {rarityInfo.label}
+                    <div className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325]">
+                      Color Identity
                     </div>
+                    <div className="flex items-center gap-1 mt-1.5 flex-wrap">
+                      {cardStats.colorIdentity.length > 0 ? (
+                        cardStats.colorIdentity.map((c) => <ManaPipChip key={c} code={c} />)
+                      ) : (
+                        <ManaPipChip code="C" />
+                      )}
+                    </div>
+                    {cardStats.producedMana.length > 0 && (
+                      <div className="flex items-center gap-1 mt-1.5 text-[10px] text-[#5a4325]">
+                        <span className="font-semibold">Taps:</span>
+                        {cardStats.producedMana.map((c) => (
+                          <ManaPipChip key={`p-${c}`} code={c} />
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   <div className="parch-inset p-3">
-                    <div className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325]">Commander Legal</div>
-                    <div
-                      className={`text-xs font-arena font-bold uppercase mt-1.5 ${
-                        selectedCard.commanderLegal === 'legal' ? 'text-[#2f6e3a]' : 'text-[#9e2a1e]'
-                      }`}
-                    >
-                      {selectedCard.commanderLegal === 'legal'
-                        ? 'Legal in Commander'
-                        : selectedCard.commanderLegal.replace('_', ' ')}
+                    <div className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325]">
+                      {cardStats.totalPT !== null
+                        ? 'Combat Efficiency'
+                        : cardStats.loyalty
+                          ? 'Planeswalker'
+                          : 'Card Category'}
                     </div>
+                    {cardStats.totalPT !== null ? (
+                      <>
+                        <div className="text-sm font-mono-num font-bold text-[#2a1c0d] mt-1">
+                          {cardStats.powerNum}/{cardStats.toughnessNum} (Total {cardStats.totalPT})
+                        </div>
+                        <div className="text-[11px] font-mono-num text-[#2f6e3a] font-semibold mt-0.5">
+                          {cardStats.statsPerMana !== null
+                            ? `${cardStats.statsPerMana.toFixed(2)} stats / mana`
+                            : '0-cost body'}
+                        </div>
+                      </>
+                    ) : cardStats.loyalty ? (
+                      <>
+                        <div className="text-sm font-mono-num font-bold text-[#1d3c5c] mt-1">
+                          Starting Loyalty {cardStats.loyalty}
+                        </div>
+                        <div className="text-[11px] text-[#5a4325] mt-0.5">
+                          {cardStats.cmc > 0 && Number.isFinite(Number(cardStats.loyalty))
+                            ? `${(Number(cardStats.loyalty) / cardStats.cmc).toFixed(2)} loyalty / mana`
+                            : 'Planeswalker'}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="text-sm font-semibold text-[#2a1c0d] mt-1">
+                          {cardStats.primaryType}
+                        </div>
+                        <div className="text-[11px] text-[#5a4325] mt-0.5 truncate">
+                          {cardStats.subtypes.length > 0
+                            ? cardStats.subtypes.join(' • ')
+                            : selectedCard.layout.replace('_', ' ')}
+                        </div>
+                      </>
+                    )}
                   </div>
 
                   <div className="parch-inset p-3">
-                    <div className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325]">Market Price</div>
-                    <div className="text-xs font-semibold text-[#2a1c0d] mt-1">
-                      Reg: <span className="font-mono-num font-bold text-[#2f6e3a]">{formatUsd(selectedCard.priceUsd)}</span>
+                    <div className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325]">
+                      Rarity &amp; Print
                     </div>
-                    <div className="text-xs font-semibold text-[#7a5414]">
-                      Foil: <span className="font-mono-num font-bold">{formatUsd(selectedCard.priceUsdFoil)}</span>
+                    <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                      <span
+                        className="inline-block px-2 py-0.5 rounded-[2px] text-[11px] font-arena font-bold capitalize"
+                        style={{
+                          color: rarityInfo.color,
+                          backgroundColor: '#2a1c0d',
+                          border: `1px solid ${rarityInfo.border}`,
+                        }}
+                      >
+                        {rarityInfo.label}
+                      </span>
+                      {liveStats && (
+                        <span className="text-[10px] font-semibold text-[#5a4325]">
+                          {liveStats.reprint ? 'Reprint' : '1st Print'}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-[#5a4325] mt-1 truncate" title={selectedCard.setName}>
+                      {selectedCard.setCode} #{selectedCard.collectorNumber} • {selectedCard.releasedAt || '—'}
                     </div>
                   </div>
                 </div>
 
-                {/* Quick Jump + Scryfall */}
+                {/* 5. Multi-Market Pricing + Collection & Deck Footprint */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {/* Market Prices */}
+                  <div className="parch-inset p-3.5 space-y-2">
+                    <div className="font-arena text-xs font-bold uppercase tracking-wider text-[#4a2c0c] flex items-center justify-between border-b border-[#a9874f]/50 pb-1">
+                      <span className="flex items-center gap-1.5">
+                        <Coins className="w-3.5 h-3.5 text-[#8a6518]" />
+                        MARKET PRICES ({selectedCard.setCode} #{selectedCard.collectorNumber})
+                      </span>
+                      <span className="text-[10px] font-normal text-[#5a4325] capitalize">
+                        {selectedCard.finishes.join(', ')}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5 text-xs">
+                      <div className="bg-[#fbf3dc] border border-[#a9874f]/70 rounded-[2px] px-2.5 py-1.5">
+                        <div className="text-[10px] font-arena font-bold uppercase text-[#5a4325]">
+                          Card Kingdom
+                        </div>
+                        <div className="font-mono-num text-[#2a1c0d] mt-0.5">
+                          Reg: <strong className="text-[#2f6e3a]">{formatUsd(liveStats?.prices.ck ?? selectedCard.priceUsd)}</strong>
+                        </div>
+                        <div className="font-mono-num text-[#7a5414]">
+                          Foil: <strong>{formatUsd(liveStats?.prices.ckFoil ?? selectedCard.priceUsdFoil)}</strong>
+                        </div>
+                      </div>
+
+                      <div className="bg-[#fbf3dc] border border-[#a9874f]/70 rounded-[2px] px-2.5 py-1.5">
+                        <div className="text-[10px] font-arena font-bold uppercase text-[#5a4325]">
+                          TCGplayer / Scryfall
+                        </div>
+                        <div className="font-mono-num text-[#2a1c0d] mt-0.5">
+                          Reg: <strong className="text-[#2f6e3a]">{formatUsd(liveStats?.prices.tcg ?? liveStats?.prices.usd ?? selectedCard.priceUsd)}</strong>
+                        </div>
+                        <div className="font-mono-num text-[#7a5414]">
+                          Foil: <strong>{formatUsd(liveStats?.prices.tcgFoil ?? liveStats?.prices.usdFoil ?? selectedCard.priceUsdFoil)}</strong>
+                        </div>
+                      </div>
+                    </div>
+
+                    {liveStats &&
+                      (liveStats.prices.usdEtched !== null ||
+                        liveStats.prices.eur !== null ||
+                        liveStats.prices.tix !== null) && (
+                        <div className="flex flex-wrap gap-3 text-[11px] font-mono-num text-[#5a4325] pt-0.5">
+                          {liveStats.prices.usdEtched !== null && (
+                            <span>
+                              Etched: <strong className="text-[#2a1c0d]">{formatUsd(liveStats.prices.usdEtched)}</strong>
+                            </span>
+                          )}
+                          {liveStats.prices.eur !== null && (
+                            <span>
+                              Cardmarket: <strong className="text-[#2a1c0d]">€{liveStats.prices.eur.toFixed(2)}</strong>
+                            </span>
+                          )}
+                          {liveStats.prices.tix !== null && (
+                            <span>
+                              MTGO: <strong className="text-[#2a1c0d]">{liveStats.prices.tix.toFixed(2)} tix</strong>
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                    <div className="text-[11px] text-[#5a4325] pt-0.5 flex flex-wrap gap-x-3 gap-y-0.5">
+                      <span>
+                        Set: <strong className="text-[#2a1c0d]">{selectedCard.setName}</strong>
+                      </span>
+                      {selectedCard.borderColor && (
+                        <span className="capitalize">Border: {selectedCard.borderColor}</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Your Collection & Deck Usage */}
+                  <div className="parch-inset p-3.5 space-y-2">
+                    <div className="font-arena text-xs font-bold uppercase tracking-wider text-[#4a2c0c] flex items-center justify-between border-b border-[#a9874f]/50 pb-1">
+                      <span className="flex items-center gap-1.5">
+                        <Layers className="w-3.5 h-3.5 text-[#7a5428]" />
+                        YOUR COLLECTION &amp; DECK USAGE
+                      </span>
+                      <span className="font-mono-num text-[11px] text-[#2a1c0d]">
+                        {cardStats.anyPrintingOwned} owned ({cardStats.ownedPrintingsCount} art{cardStats.ownedPrintingsCount === 1 ? '' : 's'})
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-1.5 text-center bg-[#fbf3dc] border border-[#a9874f]/70 rounded-[2px] px-2 py-1.5">
+                      <div>
+                        <div className="text-[9px] font-arena uppercase text-[#5a4325]">All-Art Val</div>
+                        <div className="text-xs font-mono-num font-bold text-[#2f6e3a]">
+                          {formatUsd(cardStats.allPrintingsMarketValue)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[9px] font-arena uppercase text-[#5a4325]">In Phys Decks</div>
+                        <div className="text-xs font-mono-num font-bold text-[#2b5276]">
+                          {cardStats.physicalDeckCopiesUsed}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[9px] font-arena uppercase text-[#5a4325]">Loose Free</div>
+                        <div className="text-xs font-mono-num font-bold text-[#4a2c0c]">
+                          {cardStats.unassignedOwnedCopies}
+                        </div>
+                      </div>
+                    </div>
+
+                    {cardStats.allPrintingsTotalPaid !== null && cardStats.allPrintingsProfit !== null && (
+                      <div className="flex items-center justify-between text-[11px] font-mono-num text-[#5a4325]">
+                        <span>
+                          Total Paid (all arts): <strong className="text-[#2b5276]">{formatUsd(cardStats.allPrintingsTotalPaid)}</strong>
+                        </span>
+                        <span
+                          className={`font-bold ${
+                            cardStats.allPrintingsProfit >= 0 ? 'text-[#2f6e3a]' : 'text-[#9e2a1e]'
+                          }`}
+                        >
+                          {cardStats.allPrintingsProfit >= 0 ? '+' : '-'}
+                          {formatUsd(Math.abs(cardStats.allPrintingsProfit))}
+                        </span>
+                      </div>
+                    )}
+
+                    {cardStats.usedInDecks.length > 0 ? (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {cardStats.usedInDecks.map((u) => (
+                          <span
+                            key={u.deckId}
+                            className={`px-2 py-0.5 rounded-[2px] text-[10px] font-semibold border inline-flex items-center gap-1 ${
+                              u.deckKind === 'sandbox'
+                                ? 'bg-[#e3edf7] border-[#2b5276]/60 text-[#1d3c5c]'
+                                : 'bg-[#f4e0a6] border-[#8a6518]/70 text-[#3b240c]'
+                            }`}
+                          >
+                            {u.isCommander && <Crown className="w-2.5 h-2.5 text-[#8a6518]" />}
+                            <span className="truncate max-w-[140px]">{u.deckName}</span>
+                            <span className="font-mono-num font-bold">×{u.quantity}</span>
+                            {u.isMaybeboard && <span className="opacity-75">(Maybe)</span>}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="text-xs italic text-[#7c623d]">
+                        Not currently in any Physical or What-If deck.
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* 6. Format Legalities Grid */}
+                <div className="parch-inset p-3.5 space-y-2">
+                  <div className="font-arena text-xs font-bold uppercase tracking-wider text-[#4a2c0c] flex items-center justify-between border-b border-[#a9874f]/50 pb-1">
+                    <span className="flex items-center gap-1.5">
+                      <Scale className="w-3.5 h-3.5 text-[#7a5428]" />
+                      FORMAT LEGALITIES
+                    </span>
+                    {loadingLiveStats && !liveStats && (
+                      <span className="text-[10px] font-normal text-[#5a4325] flex items-center gap-1">
+                        <Loader2 className="w-3 h-3 animate-spin" /> Loading all formats…
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-1.5">
+                    {FORMAT_LEGALITY_LIST.map(({ key, label }) => {
+                      const rawStatus =
+                        liveStats?.legalities?.[key] ??
+                        (key === 'commander' ? selectedCard.commanderLegal : undefined);
+                      const status = rawStatus || 'unknown';
+                      const badgeCls =
+                        status === 'legal'
+                          ? 'bg-[#2f6e3a] text-white'
+                          : status === 'banned'
+                            ? 'bg-[#9e2a1e] text-white'
+                            : status === 'restricted'
+                              ? 'bg-[#c9a24a] text-[#2a1c0d]'
+                              : 'bg-[#d8c7a3] text-[#5a4325]';
+                      const badgeLabel =
+                        status === 'legal'
+                          ? 'Legal'
+                          : status === 'banned'
+                            ? 'Banned'
+                            : status === 'restricted'
+                              ? 'Restr.'
+                              : status === 'not_legal'
+                                ? 'Not Legal'
+                                : '…';
+
+                      return (
+                        <div
+                          key={key}
+                          className="flex items-center justify-between gap-1 bg-[#fbf3dc] border border-[#a9874f]/60 rounded-[2px] px-2 py-1"
+                        >
+                          <span className="text-[11px] font-semibold text-[#2a1c0d] truncate">
+                            {label}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.2 rounded-[2px] text-[9px] font-arena font-bold uppercase shrink-0 ${badgeCls}`}
+                          >
+                            {badgeLabel}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 7. Official Rulings (Collapsible) */}
+                {liveStats && liveStats.rulings.length > 0 && (
+                  <div className="parch-inset p-3.5 space-y-2">
+                    <button
+                      type="button"
+                      onClick={() => setRulingsOpen((v) => !v)}
+                      aria-expanded={rulingsOpen}
+                      className="w-full flex items-center justify-between gap-2 text-left cursor-pointer"
+                    >
+                      <span className="font-arena text-xs font-bold uppercase tracking-wider text-[#4a2c0c] flex items-center gap-1.5">
+                        <BookOpen className="w-3.5 h-3.5 text-[#7a5428]" />
+                        OFFICIAL RULINGS ({liveStats.rulings.length})
+                      </span>
+                      <ChevronDown
+                        className={`w-4 h-4 text-[#5a4325] transition-transform ${
+                          rulingsOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+
+                    {rulingsOpen && (
+                      <div className="space-y-2 pt-2 border-t border-[#a9874f]/50 max-h-60 overflow-y-auto pr-1">
+                        {liveStats.rulings.map((r, idx) => (
+                          <div
+                            key={`${r.publishedAt}-${idx}`}
+                            className="bg-[#fbf3dc] border border-[#a9874f]/60 rounded-[2px] p-2.5 text-xs text-[#2a1c0d] space-y-1"
+                          >
+                            <div className="text-[10px] font-mono-num font-bold text-[#7a5414]">
+                              {r.publishedAt} • {r.source.toUpperCase()}
+                            </div>
+                            <div className="leading-relaxed">{r.comment}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Quick Jump + External Resources */}
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                   <button
                     onClick={() => setTab('printings')}
@@ -1160,16 +1867,46 @@ export const CardModal: React.FC<CardModalProps> = ({
                     BROWSE ALL {loadingPrints ? '…' : prints.length} PRINTINGS
                   </button>
 
-                  <div className="flex items-center gap-4 text-sm text-[#5a4325]">
+                  <div className="flex flex-wrap items-center gap-3 text-xs sm:text-sm text-[#5a4325]">
                     {selectedCard.artist && <span className="italic">Art by {selectedCard.artist}</span>}
-                    {selectedCard.scryfallUri && (
+                    {(liveStats?.links.scryfall || selectedCard.scryfallUri) && (
                       <a
-                        href={selectedCard.scryfallUri}
+                        href={liveStats?.links.scryfall || selectedCard.scryfallUri}
                         target="_blank"
                         rel="noreferrer"
                         className="text-[#2b5276] font-semibold hover:underline inline-flex items-center gap-1"
                       >
-                        Scryfall <ExternalLink className="w-3.5 h-3.5" />
+                        Scryfall <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                    {liveStats?.links.edhrec && (
+                      <a
+                        href={liveStats.links.edhrec}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-[#2b5276] font-semibold hover:underline inline-flex items-center gap-1"
+                      >
+                        EDHREC <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                    {liveStats?.links.tcgplayer && (
+                      <a
+                        href={liveStats.links.tcgplayer}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-[#2b5276] font-semibold hover:underline inline-flex items-center gap-1"
+                      >
+                        TCGplayer <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                    {liveStats?.links.cardkingdom && (
+                      <a
+                        href={liveStats.links.cardkingdom}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-[#2b5276] font-semibold hover:underline inline-flex items-center gap-1"
+                      >
+                        Card Kingdom <ExternalLink className="w-3 h-3" />
                       </a>
                     )}
                   </div>

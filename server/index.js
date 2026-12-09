@@ -1224,6 +1224,113 @@ app.get('/api/scryfall/prints/:oracleId', async (req, res) => {
   }
 });
 
+// Detailed live stats for a single card (Scryfall EDHREC rank, all format legalities, keywords, rulings, multi-market prices + Archidekt salt/bracket/combo meta)
+app.get('/api/scryfall/card-stats/:cardId', async (req, res) => {
+  try {
+    const cardId = String(req.params.cardId || '').trim();
+    if (!cardId) {
+      return res.status(400).json({ error: 'Missing cardId' });
+    }
+    const cacheKey = `card-stats:${cardId}`;
+    const cached = getCache(cacheKey);
+    if (cached) return res.json(cached);
+
+    const parseNum = (v) => {
+      if (v === null || v === undefined || v === '') return null;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : null;
+    };
+
+    const now = Date.now();
+    const archCached = archidektMetaCache[cardId];
+    const needsArch = !archCached || now - (archCached.fetchedAt || 0) > ARCHIDEKT_META_TTL_MS;
+
+    const [rawCard] = await Promise.all([
+      fetchScryfallJson(`https://api.scryfall.com/cards/${encodeURIComponent(cardId)}`).catch(() => null),
+      needsArch ? fetchArchidektMetaForUids([cardId]).catch(() => {}) : Promise.resolve(),
+    ]);
+
+    const archEntry = archidektMetaCache[cardId] || null;
+    const archidektMeta = archEntry
+      ? {
+          salt: Number.isFinite(Number(archEntry.salt)) ? Number(archEntry.salt) : 0,
+          gameChanger: Boolean(archEntry.gameChanger),
+          extraTurns: Boolean(archEntry.extraTurns),
+          tutor: Boolean(archEntry.tutor),
+          massLandDenial: Boolean(archEntry.massLandDenial),
+          twoCardComboIds: Array.isArray(archEntry.twoCardComboIds) ? archEntry.twoCardComboIds : [],
+        }
+      : null;
+
+    let rulings = [];
+    if (rawCard && !rawCard.notFound && rawCard.rulings_uri) {
+      try {
+        const rulingsRaw = await fetchScryfallJson(rawCard.rulings_uri);
+        if (Array.isArray(rulingsRaw?.data)) {
+          rulings = rulingsRaw.data
+            .map((r) => ({
+              source: String(r.source || 'wotc'),
+              publishedAt: String(r.published_at || ''),
+              comment: String(r.comment || ''),
+            }))
+            .filter((r) => r.comment.length > 0)
+            .sort((a, b) => b.publishedAt.localeCompare(a.publishedAt))
+            .slice(0, 30);
+        }
+      } catch {
+        // non-fatal if rulings request fails
+      }
+    }
+
+    const validRaw = rawCard && !rawCard.notFound ? rawCard : null;
+    const payload = {
+      ok: true,
+      cardId,
+      edhrecRank: validRaw && typeof validRaw.edhrec_rank === 'number' ? validRaw.edhrec_rank : null,
+      pennyRank: validRaw && typeof validRaw.penny_rank === 'number' ? validRaw.penny_rank : null,
+      legalities:
+        validRaw && validRaw.legalities && typeof validRaw.legalities === 'object'
+          ? validRaw.legalities
+          : {},
+      keywords: validRaw && Array.isArray(validRaw.keywords) ? validRaw.keywords : [],
+      producedMana: validRaw && Array.isArray(validRaw.produced_mana) ? validRaw.produced_mana : [],
+      reserved: Boolean(validRaw?.reserved),
+      gameChanger: Boolean(validRaw?.game_changer || archidektMeta?.gameChanger),
+      reprint: Boolean(validRaw?.reprint),
+      storySpotlight: Boolean(validRaw?.story_spotlight),
+      games: validRaw && Array.isArray(validRaw.games) ? validRaw.games : [],
+      defense: validRaw?.defense ?? validRaw?.card_faces?.[0]?.defense ?? null,
+      prices: {
+        usd: parseNum(validRaw?.prices?.usd),
+        usdFoil: parseNum(validRaw?.prices?.usd_foil),
+        usdEtched: parseNum(validRaw?.prices?.usd_etched),
+        eur: parseNum(validRaw?.prices?.eur),
+        eurFoil: parseNum(validRaw?.prices?.eur_foil),
+        tix: parseNum(validRaw?.prices?.tix),
+        ck: archEntry?.priceCk ?? null,
+        ckFoil: archEntry?.priceCkFoil ?? null,
+        tcg: archEntry?.priceTcg ?? null,
+        tcgFoil: archEntry?.priceTcgFoil ?? null,
+      },
+      archidektMeta,
+      rulings,
+      links: {
+        scryfall: validRaw?.scryfall_uri || null,
+        edhrec: validRaw?.related_uris?.edhrec || null,
+        gatherer: validRaw?.related_uris?.gatherer || null,
+        tcgplayer: validRaw?.purchase_uris?.tcgplayer || null,
+        cardkingdom: validRaw?.purchase_uris?.cardkingdom || null,
+      },
+    };
+
+    setCache(cacheKey, payload);
+    res.json(payload);
+  } catch (err) {
+    console.error('Card stats error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Scan all cards in a deck to discover every token / emblem / helper card they can create
 app.post('/api/scryfall/deck-tokens', async (req, res) => {
   try {

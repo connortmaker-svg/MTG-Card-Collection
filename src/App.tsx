@@ -848,7 +848,7 @@ export function App() {
               <CollectionView
                 collection={vault.collection}
                 decks={vault.decks}
-                onInspectCard={(card, tab = 'printings') => setInspected({ card, tab })}
+                onInspectCard={(card, tab = 'details') => setInspected({ card, tab })}
                 onUpdateCollection={handleUpdateCollection}
                 onCollectionReplaced={(nextCol) =>
                   setVault((prev) => ({ ...prev, collection: nextCol }))
@@ -927,7 +927,7 @@ export function App() {
               <WantListView
                 wantList={vault.wantList}
                 decks={vault.decks}
-                onInspectCard={(card, tab = 'printings') => setInspected({ card, tab })}
+                onInspectCard={(card, tab = 'details') => setInspected({ card, tab })}
                 onAddWantItem={handleAddWantItem}
                 onUpdateWantItem={handleUpdateWantItem}
                 onDeleteWantItem={handleDeleteWantItem}
@@ -961,6 +961,10 @@ export function App() {
             initialTab={inspected.tab}
             collection={vault.collection}
             decks={vault.decks}
+            cardMeta={cardMeta}
+            onMergeCardMeta={(id, meta) =>
+              setCardMeta((prev) => (prev[id] ? prev : { ...prev, [id]: meta }))
+            }
             activeDeckId={selectedDeckId}
             activeDeck={vault.decks.find((d) => d.id === selectedDeckId) || null}
             onClose={() => setInspected(null)}
