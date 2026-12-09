@@ -308,11 +308,11 @@ const SALT_STYLES: Record<'Mild' | 'Spicy' | 'Salty' | 'Extra Salty', { bg: stri
 };
 
 const BRACKET_GUIDE: { level: 1 | 2 | 3 | 4 | 5; name: string; criteria: string }[] = [
-  { level: 1, name: 'Exhibition', criteria: '0 Game Changers, 0 tutors, 0 2-card combos, low salt (<15), minimal wipes/counters' },
-  { level: 2, name: 'Core', criteria: 'Precon-level: 0 Game Changers, 0 MLD, 0 Extra Turns, 0 2-card infinite combos, <3 tutors' },
-  { level: 3, name: 'Upgraded', criteria: '1–3 Game Changers, 1–2 Extra Turns, late-game 2-card combos, or 3+ non-land tutors' },
-  { level: 4, name: 'Optimized', criteria: '4+ Game Changers, Mass Land Denial, 3+ Extra Turns (chaining), or early-game 2-card combos' },
-  { level: 5, name: 'cEDH', criteria: '6+ Game Changers with 3+ tutors (or 5+ GCs, ≤2.35 avg MV, 3+ tutors, 4+ counters)' },
+  { level: 1, name: 'Exhibition', criteria: 'Theme-first (9+ turns): 0 Game Changers, 0 MLD, 0 Extra Turns, 0 2-card combos, minimal disruption' },
+  { level: 2, name: 'Core', criteria: 'Focused fair Magic (8+ turns): 0 Game Changers, 0 MLD, 0 Extra Turns, 0 2-card infinite combos' },
+  { level: 3, name: 'Upgraded', criteria: 'Tuned (6+ turns): up to 3 Game Changers, 1–2 Extra Turns (no chaining), 0 MLD, late-game 2-card combos' },
+  { level: 4, name: 'Optimized', criteria: 'High power (4+ turns): 4+ Game Changers, Mass Land Denial, chaining Extra Turns, or early-game 2-card combos' },
+  { level: 5, name: 'cEDH', criteria: 'Competitive tournament meta: high Game Changer & tutor density, lean curve, and maximum efficiency' },
 ];
 
 const WOTC_BRACKETS_URL = 'https://magic.wizards.com/en/news/announcements/introducing-commander-brackets-beta';

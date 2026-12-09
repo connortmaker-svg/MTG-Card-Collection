@@ -1035,22 +1035,23 @@ interface BracketLimits {
 function getBracketLimits(bracketTarget: BracketTarget = 'any'): BracketLimits {
   switch (bracketTarget) {
     case 1:
-      // Matches computeDeckStats Bracket 1 (Exhibition): 0 GC, 0 ET, 0 MLD, 0 tutors, <=1 wipe, <=1 counter, <15 salt
+      // Matches updated WotC Commander Bracket 1 (Exhibition): 0 GC, 0 ET, 0 MLD, <=1 wipe, <=1 counter, <15 salt
       return {
         maxGameChangers: 0,
         maxExtraTurns: 0,
         maxMld: 0,
-        maxTutors: 0,
+        maxTutors: 999,
         maxWipes: 1,
         maxCounterspells: 1,
         maxSalt: 14.9,
       };
     case 2:
+      // Updated Oct 2025 / Feb 2026 rules: blanket tutor caps removed (top tutors are governed via Game Changers)
       return {
         maxGameChangers: 0,
         maxExtraTurns: 0,
         maxMld: 0,
-        maxTutors: 2,
+        maxTutors: 999,
         maxWipes: 999,
         maxCounterspells: 999,
         maxSalt: 999,
@@ -1470,8 +1471,6 @@ export function buildSynergisticWhatIfDeck(
     if (nextWipe > limits.maxWipes) return false;
     if (nextCounter > limits.maxCounterspells) return false;
     if (nextSalt > limits.maxSalt) return false;
-    // Per computeDeckStats: 3+ GCs combined with 4+ tutors triggers Bracket 4
-    if (bracketTarget === 3 && nextGc >= 3 && nextTutor >= 4) return false;
     return true;
   };
 

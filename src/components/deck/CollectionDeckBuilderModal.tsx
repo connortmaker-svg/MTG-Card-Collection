@@ -989,8 +989,8 @@ export const CollectionDeckBuilderModal: React.FC<CollectionDeckBuilderModalProp
               className="parch-input px-2 py-0.5 text-xs font-bold"
             >
               <option value="any">Any Bracket</option>
-              <option value="1">B1 — Exhibition (0 GC / 0 Tutors)</option>
-              <option value="2">B2 — Core (0 GC / ≤2 Tutors)</option>
+              <option value="1">B1 — Exhibition (0 GC / Low Disruption)</option>
+              <option value="2">B2 — Core (0 GC / No ET or MLD)</option>
               <option value="3">B3 — Upgraded (≤3 GC / No MLD)</option>
               <option value="4">B4 — Optimized (Unrestricted)</option>
               <option value="5">B5 — Max Power / cEDH</option>

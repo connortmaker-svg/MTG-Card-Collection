@@ -69,8 +69,17 @@ export function getExactOwnedCount(
 export function canBeCommander(card: CardData): boolean {
   const t = (card.typeLine || '').toLowerCase();
   const text = (card.oracleText || '').toLowerCase();
+  const hasPrintedPT =
+    card.power !== undefined &&
+    card.power !== null &&
+    String(card.power).trim() !== '' &&
+    card.toughness !== undefined &&
+    card.toughness !== null &&
+    String(card.toughness).trim() !== '';
   return (
-    (t.includes('legendary') && (t.includes('creature') || t.includes('vehicle') || t.includes('spacecraft'))) ||
+    (t.includes('legendary') &&
+      (t.includes('creature') ||
+        ((t.includes('vehicle') || t.includes('spacecraft')) && hasPrintedPT))) ||
     text.includes('can be your commander') ||
     t.includes('background')
   );
@@ -259,7 +268,7 @@ export function getOwnershipSummary(
   };
 }
 
-// Official WotC Commander Bracket Game Changers list (lowercased)
+// Official WotC Commander Bracket Game Changers list (53 cards — synced with Scryfall is:gamechanger, updated Feb 2026)
 const GAME_CHANGERS = new Set<string>([
   'ad nauseam',
   'ancient tomb',
@@ -272,14 +281,12 @@ const GAME_CHANGERS = new Set<string>([
   'consecrated sphinx',
   'crop rotation',
   'cyclonic rift',
-  'deflecting swat',
   'demonic tutor',
   'drannith magistrate',
   'enlightened tutor',
-  'expropriate',
+  'farewell',
   'field of the dead',
   'fierce guardianship',
-  'food chain',
   'force of will',
   'gaea\'s cradle',
   'gamble',
@@ -291,8 +298,6 @@ const GAME_CHANGERS = new Set<string>([
   'imperial seal',
   'intuition',
   'jeska\'s will',
-  'jin-gitaxias, core augur',
-  'kinnan, bonder prodigy',
   'lion\'s eye diamond',
   'mana vault',
   'mishra\'s workshop',
@@ -308,24 +313,16 @@ const GAME_CHANGERS = new Set<string>([
   'rhystic study',
   'seedborn muse',
   'serra\'s sanctum',
-  'smokestack',
   'smothering tithe',
   'survival of the fittest',
-  'sway of the stars',
   'teferi\'s protection',
-  'teferi, time raveler',
   'tergrid, god of fright',
   'thassa\'s oracle',
   'the one ring',
   'the tabernacle at pendrell vale',
-  'trouble in pairs',
   'underworld breach',
-  'urza, lord high artificer',
   'vampiric tutor',
-  'vorinclex, voice of hunger',
-  'winota, joiner of forces',
   'worldly tutor',
-  'yuriko, the tiger\'s shadow',
 ]);
 
 // Curated EDHREC-style per-card salt values (0.0 to 4.0)
@@ -994,9 +991,6 @@ export function computeDeckStats(
   } else if (lateGameCombos.length > 0) {
     bracketReasons.push(`${lateGameCombos.length} Late-Game 2-Card Combo${lateGameCombos.length === 1 ? '' : 's'}`);
   }
-  if (effectiveTutors >= 3) {
-    bracketReasons.push(`${effectiveTutors} non-land tutors`);
-  }
 
   if (
     (gcCount >= 6 && effectiveTutors >= 3) ||
@@ -1009,8 +1003,7 @@ export function computeDeckStats(
     gcCount >= 4 ||
     mldCount > 0 ||
     extraTurnsCount >= 3 ||
-    earlyGameCombosCount > 0 ||
-    (gcCount >= 3 && effectiveTutors >= 4)
+    earlyGameCombosCount > 0
   ) {
     bracketLevel = 4;
     bracketName = 'Optimized';
@@ -1019,29 +1012,27 @@ export function computeDeckStats(
     if (mldCount > 0) triggers.push(`${mldCount} Mass Land Denial effect(s)`);
     if (extraTurnsCount >= 3) triggers.push(`${extraTurnsCount} Extra Turn spells (chaining / 3+ triggers Bracket 4)`);
     if (earlyGameCombosCount > 0) triggers.push(`${earlyGameCombosCount} early-game 2-card infinite combo(s)`);
-    if (gcCount >= 3 && effectiveTutors >= 4) triggers.push(`${gcCount} Game Changers paired with ${effectiveTutors} tutors`);
     summaryExplanation = `Placed in Bracket 4 (Optimized) because it exceeds Bracket 3 limits: ${triggers.join('; ')}.`;
-  } else if (gcCount >= 1 || extraTurnsCount >= 1 || bracketCombosCount >= 1 || effectiveTutors >= 3) {
+  } else if (gcCount >= 1 || extraTurnsCount >= 1 || bracketCombosCount >= 1) {
     bracketLevel = 3;
     bracketName = 'Upgraded';
     const triggers: string[] = [];
     if (gcCount >= 1) triggers.push(`${gcCount} Game Changer${gcCount === 1 ? '' : 's'} (1–3 allowed in Bracket 3)`);
     if (extraTurnsCount >= 1) triggers.push(`${extraTurnsCount} Extra Turn effect${extraTurnsCount === 1 ? '' : 's'}`);
     if (lateGameCombos.length >= 1) triggers.push(`${lateGameCombos.length} late-game 2-card combo${lateGameCombos.length === 1 ? '' : 's'}`);
-    if (effectiveTutors >= 3) triggers.push(`${effectiveTutors} non-land tutors (3+ bumps above Bracket 2)`);
-    summaryExplanation = `Placed in Bracket 3 (Upgraded) because it includes ${triggers.join(', ')}, while staying under Bracket 4 thresholds (4+ Game Changers, Mass Land Denial, early-game 2-card combos, or 3+ Extra Turns).`;
-  } else if (effectiveTutors === 0 && roundedSalt < 15 && roles.wipes <= 1 && roles.counterspells <= 1) {
+    summaryExplanation = `Placed in Bracket 3 (Upgraded) because it includes ${triggers.join(', ')}, while staying under Bracket 4 thresholds (4+ Game Changers, Mass Land Denial, early-game 2-card combos, or chaining Extra Turns).`;
+  } else if (roundedSalt < 15 && roles.wipes <= 1 && roles.counterspells <= 1) {
     bracketLevel = 1;
     bracketName = 'Exhibition';
-    bracketReasons.push('No Game Changers, tutors, or heavy disruption');
-    summaryExplanation = `Placed in Bracket 1 (Exhibition) because it has 0 Game Changers, 0 non-land tutors, 0 two-card infinite combos, low salt (${roundedSalt.toFixed(2)}), and minimal board wipes/counterspells.`;
+    bracketReasons.push('0 Game Changers, 0 MLD, 0 Extra Turns, 0 2-Card Combos, minimal disruption');
+    summaryExplanation = `Placed in Bracket 1 (Exhibition) because it has 0 Game Changers, 0 MLD, 0 Extra Turns, 0 two-card infinite combos, low salt (${roundedSalt.toFixed(2)}), and minimal board wipes/counterspells.`;
   } else {
     bracketLevel = 2;
     bracketName = 'Core';
     if (bracketReasons.length === 0) {
       bracketReasons.push('0 Game Changers, 0 MLD, 0 Extra Turns, 0 2-Card Combos');
     }
-    summaryExplanation = `Placed in Bracket 2 (Core / Precon Level) because it has 0 Game Changers, 0 Mass Land Denial, 0 Extra Turns, 0 two-card infinite combos, and fewer than 3 non-land tutors (${effectiveTutors}), with standard casual interaction (${roles.wipes} wipes, ${roles.counterspells} counters, ${roundedSalt.toFixed(2)} salt).`;
+    summaryExplanation = `Placed in Bracket 2 (Core) because it has 0 Game Changers, 0 Mass Land Denial, 0 Extra Turns, and 0 two-card infinite combos, with standard casual interaction (${roles.wipes} wipes, ${roles.counterspells} counters, ${roundedSalt.toFixed(2)} salt).`;
   }
 
   const bracket: DeckBracketEstimate = {
