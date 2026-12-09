@@ -101,7 +101,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
   const [engineVersion, setEngineVersion] = useState('1.0.4');
   const [format, setFormat] = useState<'auto' | 'commander' | 'constructed'>('auto');
   const [startingLife, setStartingLife] = useState<string>('');
-  const [aiDelayMs, setAiDelayMs] = useState<number>(400);
+  const [aiDelayMs, setAiDelayMs] = useState<number>(120);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeMatch, setActiveMatch] = useState<ActiveMatch | null>(null);
@@ -802,10 +802,10 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                 onChange={(e) => setAiDelayMs(Number(e.target.value))}
                 className="parch-input w-full px-2.5 py-1.5 text-xs"
               >
-                <option value={0}>Instant (Full Speed)</option>
-                <option value={400}>Snappy (0.4s / move — Recommended)</option>
-                <option value={900}>Normal (0.9s / move)</option>
-                <option value={1800}>Relaxed (1.8s / move)</option>
+                <option value={0}>Instant (Full Speed — 0ms)</option>
+                <option value={120}>Fast (0.12s / move — Recommended)</option>
+                <option value={400}>Normal (0.4s / move)</option>
+                <option value={900}>Relaxed (0.9s / move)</option>
               </select>
             </div>
 

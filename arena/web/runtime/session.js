@@ -22,7 +22,7 @@ const b64 = (b) => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export const DEFAULT_AI_DELAY_MS = 400, MAX_AI_DELAY_MS = 30000;
+export const DEFAULT_AI_DELAY_MS = 120, MAX_AI_DELAY_MS = 30000;
 export const KIND = { AGENT: "agent", HUMAN: "human", BOT: "builtin_ai" };
 export const kindOf = (s) => {
   const c = String(s || "agent").toLowerCase();
@@ -36,7 +36,7 @@ export class Seat {
     this.nameFixed = false; this.joined = kind === KIND.BOT; this.lastSeen = 0;
     this.engineIndex = index;
     this.ownStops = new Set(["main1", "main2"]);
-    this.oppStops = new Set(["declare_attackers", "declare_blockers", "end_step"]);
+    this.oppStops = new Set(kind === KIND.BOT ? ["declare_blockers", "end_step"] : ["declare_attackers", "declare_blockers", "end_step"]);
     this.respondToOwnStack = false; this.autoPayMana = true; this.respondToOpponentTriggers = false;
     this.passUntilTurn = -1; this.passUntilMyTurn = false; this.passUntilTurnStarted = -1;
     this.concedeRequested = false; this.conceded = false;
@@ -425,14 +425,14 @@ export class Session {
         this.record.event("refused", { seat: seat.index, output, error: r.error });
       } else seat.manualPayOnce = false;
       this.noteAutoPay(before);
-      await this.afterStep();
+      const boardChanged = await this.afterStep();
       const gv = this.lastPublic;
       if (gv.turn !== lastTurn) {
         lastTurn = gv.turn;
         const active = this.seatOfEngine(parseInt(String(gv.activePlayerId).split("-")[1], 10));
-        if (active?.kind === KIND.BOT && gv.turn > 0) await this.pace();
+        if (active?.kind === KIND.BOT && gv.turn > 0 && this.aiDelayMs > 0) await this.pace();
       }
-      if (seat.kind === KIND.BOT && this.paceAfter(output)) await this.pace();
+      if (seat.kind === KIND.BOT && boardChanged && this.paceAfter(output) && this.aiDelayMs > 0) await this.pace();
       await tick();
     }
     this.finish();
@@ -549,6 +549,7 @@ export class Session {
       this.timeline.capture();
     }
     if (pub.gameOver) this.wakeAll();
+    return boardChanged;
   }
 
   wakeAll() { for (const s of this.seats) s.wake(); }

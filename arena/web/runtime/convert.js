@@ -189,9 +189,14 @@ async function priority(ctx, seat, prompt, view, ask) {
   const oppOnStack = !!top && top.controllerId !== me;
   const oppTrigger = oppOnStack && ctx.isTrigger(top);
   let failed = null;
+  const curSig = boardSig(view);
+  if (!seat.failedOnBoard || seat.failedOnBoard.sig !== curSig) {
+    seat.failedOnBoard = { sig: curSig, ids: new Set() };
+  }
   if (seat.lastTry) {
-    if (seat.lastTry.sig === boardSig(view)) {
+    if (seat.lastTry.sig === curSig) {
       failed = seat.lastTry.option;
+      seat.failedOnBoard.ids.add(failed);
       seat.pendingErrors.push(`“${seat.lastTry.text}” didn't happen: it was cancelled, or its cost or targets couldn't be paid or chosen right now.`);
     }
     seat.lastTry = null;
@@ -215,7 +220,7 @@ async function priority(ctx, seat, prompt, view, ask) {
   if (!wanted) { ctx.autoPass(seat, why); return autoPassOutput(); }
 
   const actions = (prompt.input.actions || []).filter((a) => a.type !== "undoMana" && !(a.type === "activateAbility" && a.isManaAbility));
-  if (!actions.length && ctx.autoPassWhenNoActions) { ctx.autoPass(seat, "no playable actions"); return stackEmpty ? pass : autoPassOutput(); }
+  if (!actions.length && ctx.autoPassWhenNoActions) { ctx.autoPass(seat, "no playable actions"); return autoPassOutput(); }
 
   const turnOf = vi.player(gv.activePlayerId)?.name || "?";
   const d = new Decision("priority", `You have priority. Turn ${gv.turn} (${myTurn ? "your turn" : turnOf + "'s turn"}), ${phase}. `
@@ -230,7 +235,7 @@ async function priority(ctx, seat, prompt, view, ask) {
     let oid = b;
     if (baseCount.get(b) > 1) { const k = (used.get(b) || 0) + 1; used.set(b, k); oid = `${b}-${k}`; }
     const o = d.addOption(oid, x.text, x.a, ctx.ids.card(x.a.cardId));
-    if (oid === failed) o.extra.disabled = true;
+    if (oid === failed || seat.failedOnBoard.ids.has(oid)) o.extra.disabled = true;
     if (x.kind === "cast_spell" && x.effect) o.extra.effect = truncate(x.effect.replace(/\n/g, " "), 300);
     o.extra.kind = x.kind;
     o.extra.from_zone = vi.cards.get(x.a.cardId)?.zone || null;
@@ -259,10 +264,12 @@ async function priority(ctx, seat, prompt, view, ask) {
     if (pu === "end_of_turn") seat.passUntilTurn = gv.turn;
     if (pu === "my_turn") { seat.passUntilMyTurn = true; seat.passUntilTurnStarted = gv.turn; }
     d.answerSummary = "pass" + (pu === "end_of_turn" ? " (until end of turn)" : "");
+    // Yield straight to next stop on empty stack so the engine skips empty intermediate steps in Rust
+    if (stackEmpty && (seat.kind === "builtin_ai" || pu === "end_of_turn")) return autoPassOutput();
     return pass;
   }
   d.answerSummary = o.text;
-  seat.lastTry = { option: o.id, text: o.text.replace(/\s*\(c\d+\)/g, ""), sig: boardSig(view) };
+  seat.lastTry = { option: o.id, text: o.text.replace(/\s*\(c\d+\)/g, ""), sig: curSig };
   if (o.extra.kind === "activate_ability") ctx.noteActivation(seat, o.value);
   return { type: "chooseAction", output: { type: "act", actionId: o.value.id } };
 }
@@ -550,7 +557,19 @@ async function payMana(ctx, seat, prompt, view, ask) {
     ctx.expectAutoPay(seat, inp, vi);
     return { type: "payManaCost", output: { type: "pay", auto: true } };
   }
-  if (again) seat.pendingErrors.push("Automatic payment couldn't pay this cost with your untapped mana sources: tap sources yourself, or press Cancel to back out.");
+  if (again) {
+    // For built-in AI: if auto-pay failed and there is no Phyrexian payLife option, cancel immediately without
+    // building a full stateFor() snapshot or extra decision round-trip!
+    const payLifeAct = (inp.actions || []).find((a) => a.type === "payLife");
+    if (seat.kind === "builtin_ai") {
+      const myLife = vi.player(me)?.life ?? 0;
+      if (payLifeAct && myLife > (payLifeAct.amount || 2) + 2) {
+        return { type: "payManaCost", output: { type: "act", actionId: payLifeAct.id } };
+      }
+      return { type: "payManaCost", output: { type: "cancel" } };
+    }
+    seat.pendingErrors.push("Automatic payment couldn't pay this cost with your untapped mana sources: tap sources yourself, or press Cancel to back out.");
+  }
   // the mana already in the pool covers the cost (e.g. after tapping lands by hand): the payment is done
   if (inp.canConfirmFromPool) return { type: "payManaCost", output: { type: "pay", auto: false } };
   const what = `${inp.cardName} (${ctx.ids.card(inp.cardId)})`;

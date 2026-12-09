@@ -11,6 +11,42 @@ const manaValue = (cost) => {
   return n;
 };
 
+/** Minimum mana needed to cast a cost (discounting Phyrexian {X/P} pips when life is healthy). */
+const minManaNeeded = (cost, canPayLife) => {
+  if (!cost) return 0;
+  let n = 0;
+  for (const m of String(cost).matchAll(/\{([^}]+)\}/g)) {
+    const s = m[1].toUpperCase();
+    if (/^\d+$/.test(s)) n += +s;
+    else if (s === "X") continue;
+    else if (canPayLife && /\/P$/.test(s)) continue;
+    else n += 1;
+  }
+  return n;
+};
+
+/** Estimate maximum mana a player can produce right now so the bot skips obviously unpayable budget-overflow offers. */
+function maxAvailableMana(state, m) {
+  let total = Object.values(m?.mana_pool || {}).reduce((a, b) => a + (b || 0), 0);
+  let hasReducer = false;
+  for (const c of m?.battlefield || []) {
+    const txt = c.text || "";
+    if (/spells? you cast cost .* less/i.test(txt)) hasReducer = true;
+    if (c.tapped) continue;
+    const isLand = /\bLand\b/.test(c.type || "");
+    const tapsForMana = /\{T\}[^.\n]*Add /i.test(txt);
+    if (!isLand && !tapsForMana) continue;
+    // Summoning-sick creatures can't tap for mana unless they have haste
+    if (!isLand && /\bCreature\b/.test(c.type || "") && c.summoning_sick && !/haste/i.test(c.keywords || "")) continue;
+    if (/Add \{[WUBRGC]\}\{[WUBRGC]\}\{[WUBRGC]\}|three mana/i.test(txt)) total += 3;
+    else if (/Add \{[WUBRGC]\}\{[WUBRGC]\}|two mana/i.test(txt)) total += 2;
+    else total += 1;
+  }
+  return { total, hasReducer };
+}
+
+const HAS_COST_REDUCTION = /affinity|convoke|delve|improvise|emerge|undergrowth|less to cast|without paying|alternative cost|evoke|dash|blitz|plot|foretell|prototype|ninjutsu|freerunning|overload|flashback|escape|disturb|warp|cascade|discover|suspend/i;
+
 function me(state) { return state?.players.find((p) => p.is_you) || null; }
 function opponents(state) { return (state?.players || []).filter((p) => !p.is_you && !p.has_lost); }
 const creatures = (p) => (p?.battlefield || []).filter((c) => c.power != null && /Creature/.test(c.type || ""));
@@ -64,8 +100,12 @@ export function botAnswer(d, state, seat) {
   const text = (o) => (o.text || "").toLowerCase();
   if (buttons.some((o) => /'keep'/.test(text(o)))) return { choices: [keepOrMulligan(state, p.prompt) ? "ok" : "cancel"] };
   if (buttons.some((o) => /'play'/.test(text(o)))) return { choices: ["ok"] };
-  // a cost automatic payment couldn't pay: back out of the spell
-  if (/pay mana cost/i.test(p.prompt)) return { choices: [p.error && /couldn't pay/.test(p.error) ? "cancel" : "ok"] };
+  // a cost automatic payment couldn't pay: pay Phyrexian life if safe, else back out of the spell
+  if (/pay mana cost/i.test(p.prompt)) {
+    const lifeOpt = opts.find((o) => o.id === "life");
+    if (lifeOpt && (me(state)?.life ?? 0) > 4) return { choices: ["life"] };
+    return { choices: [p.error && /couldn't pay/.test(p.error) ? "cancel" : "ok"] };
+  }
   const ents = opts.filter((o) => !buttons.includes(o));
   const min = p.min ?? 0, max = p.max ?? ents.length;
   if (/bottom of your library/i.test(p.prompt) && /mulligan/i.test(p.prompt)) return { choices: ids(putBack(ents, state, min)) };
@@ -157,7 +197,11 @@ function priority(d, state, seat) {
   const myTurn = state && m && state.active_player === m.id;
   const main = /^main/.test(state?.phase || "");
   const stack = state?.stack || [];
-  const usable = d.options.filter((o) => o.id !== "pass" && !o.extra.disabled && (mem.used.get(o.id) || 0) < 2);
+  const usable = d.options.filter((o) => {
+    if (o.id === "pass" || o.extra.disabled) return false;
+    const limit = o.extra.kind === "activate_ability" ? 2 : 1;
+    return (mem.used.get(o.id) || 0) < limit;
+  });
   const pick = (o) => { mem.used.set(o.id, (mem.used.get(o.id) || 0) + 1); return { choice: o.id }; };
   const card = (o) => cardById(state, o.ref)?.c || {};
   if (stack.length) {
@@ -172,7 +216,19 @@ function priority(d, state, seat) {
   if (myTurn && main) {
     const lands = usable.filter((o) => o.extra.kind === "play_land");
     if (lands.length && (m?.lands_played_this_turn || 0) === 0) return pick(bestLand(lands, state, card));
-    const spells = usable.filter((o) => o.extra.kind === "cast_spell" && !/counter target/i.test(o.extra.effect || ""));
+    const { total: availMana, hasReducer } = maxAvailableMana(state, m);
+    const canPayLife = (m?.life ?? 0) > 4;
+    const spells = usable.filter((o) => {
+      if (o.extra.kind !== "cast_spell" || /counter target/i.test(o.extra.effect || "")) return false;
+      const c = card(o);
+      const t = o.extra.effect || c.text || "";
+      // Skip spells whose printed cost clearly exceeds our untapped mana (unless cost-reduction/alt-cost applies),
+      // avoiding expensive payManaCost -> cancel loops when Ironsmith's payment search hits its budget.
+      if (!hasReducer && c.mana_cost && !HAS_COST_REDUCTION.test(t) && o.extra.from_zone === "hand") {
+        if (minManaNeeded(c.mana_cost, canPayLife) > availMana) return false;
+      }
+      return true;
+    });
     const useful = spells.filter((o) => {
       const t = o.extra.effect || card(o).text || "";
       if (/Instant/.test(card(o).type || "") && hostileText(t) && !opponents(state).some((op) => creatures(op).length)) return /deals? \d+ damage to (any target|target player|each opponent)/i.test(t);

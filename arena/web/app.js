@@ -305,7 +305,7 @@ async function poll() {
   } catch (e) {
     $("#turnmark").textContent = "Cannot load game: " + e.message;
   }
-  S.timer = setTimeout(poll, 220);
+  S.timer = setTimeout(poll, 100);
 }
 
 const seatOf = (i) => S.seats[i];

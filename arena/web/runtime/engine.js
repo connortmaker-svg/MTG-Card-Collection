@@ -143,6 +143,7 @@ export class Engine {
   constructor(mod, existingGame = null, registeredNames = null) {
     this.mod = mod;
     this.g = existingGame || new mod.WasmGame();
+    this.fromWarmPool = Boolean(existingGame);
     this.registeredNames = registeredNames || new Set();
     this.ids = new IdMap();
     this.players = 0;
@@ -192,7 +193,11 @@ export class Engine {
     if (fresh.length === 0) return { loaded: 0, failed: [] };
     const res = this.g.registerManabrewDeckSources([{ name: "cards", cards: fresh }]);
     const failedSet = new Set((res?.failed || []).map((f) => f?.name));
-    for (const c of fresh) if (!failedSet.has(c.name)) this.registeredNames.add(c.name);
+    for (const c of fresh) {
+      if (!failedSet.has(c.name) && !(c.card_faces && c.card_faces.length >= 2)) {
+        this.registeredNames.add(c.name);
+      }
+    }
     return res || { loaded: fresh.length, failed: [] };
   }
 
@@ -218,7 +223,11 @@ export class Engine {
       const r = this.g.registerManabrewDeckSources([{ name: "cards", cards: batch }]);
       const batchFailed = new Set((r?.failed || []).map((f) => f?.name));
       if (r?.failed?.length) failed.push(...r.failed);
-      for (const c of batch) if (!batchFailed.has(c.name)) this.registeredNames.add(c.name);
+      for (const c of batch) {
+        if (!batchFailed.has(c.name) && !(c.card_faces && c.card_faces.length >= 2)) {
+          this.registeredNames.add(c.name);
+        }
+      }
       if (onProgress) onProgress(Math.min(cards.length, k + size), cards.length);
       await pause();
     }
@@ -242,7 +251,21 @@ export class Engine {
       this.mode = "match";
       return { mode: "match" };
     } catch (e) {
-      const msg = String(e?.message || e);
+      let msg = String(e?.message || e);
+      // If a recycled warm-pool WasmGame hits a stale split/prepare face lookup, retry cleanly on a fresh instance
+      if (this.fromWarmPool && /unknown card name/i.test(msg)) {
+        try { this.g.free(); } catch { /* ignore */ }
+        this.g = new this.mod.WasmGame();
+        this.fromWarmPool = false;
+        this.registeredNames.clear();
+        try {
+          this.g.startManabrewMatch(conf);
+          this.mode = "match";
+          return { mode: "match" };
+        } catch (e2) {
+          msg = String(e2?.message || e2);
+        }
+      }
       if (!isDeckLegalityError(msg)) throw new Error(msg);
       this.startPuzzle(cfg);
       this.mode = "puzzle";
