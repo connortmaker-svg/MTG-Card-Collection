@@ -9,6 +9,7 @@ import type {
   CommanderDeck,
   DeckCardEntry,
   DeckKind,
+  PreconDeconstructPlan,
   VaultData,
   WantListItem,
 } from './types';
@@ -346,6 +347,55 @@ export function App() {
     setActiveTab('decks');
     flashToast(`Created synergistic What-If deck "${res.deck.name}"!`);
     return res.deck;
+  };
+
+  const handleSavePreconDeconstructDeck = async (payload: {
+    existingDeckId?: string | null;
+    name: string;
+    description: string;
+    coverArt: string;
+    cards: DeckCardEntry[];
+    preconDeconstruct: PreconDeconstructPlan;
+  }) => {
+    if (payload.existingDeckId) {
+      const res = await api.updateDeck(payload.existingDeckId, {
+        name: payload.name,
+        description: payload.description,
+        coverArt: payload.coverArt,
+        cards: payload.cards,
+        preconDeconstruct: payload.preconDeconstruct,
+      });
+      setVault((prev) => ({ ...prev, decks: res.decks }));
+      setSelectedDeckId(res.deck.id);
+      setActiveTab('decks');
+      flashToast(`Updated Precon Giveaway What-If deck "${res.deck.name}"!`);
+      return res.deck;
+    }
+    const res = await api.createDeck({
+      name: payload.name,
+      kind: 'sandbox',
+      description: payload.description,
+      coverArt: payload.coverArt,
+      cards: payload.cards,
+      preconDeconstruct: payload.preconDeconstruct,
+    });
+    setVault((prev) => ({ ...prev, decks: res.decks }));
+    setSelectedDeckId(res.deck.id);
+    setActiveTab('decks');
+    flashToast(`Saved Precon Giveaway What-If deck "${res.deck.name}"!`);
+    return res.deck;
+  };
+
+  const handleFinalizedPreconVault = (
+    nextVault: VaultData,
+    summaryText: string,
+    deletedDeckId?: string | null
+  ) => {
+    setVault(nextVault);
+    if (deletedDeckId && selectedDeckId === deletedDeckId) {
+      setSelectedDeckId(null);
+    }
+    flashToast(summaryText);
   };
 
   const handleSaveScannedPhysicalDeck = async (payload: {
@@ -882,6 +932,8 @@ export function App() {
                 onCreateDeck={handleCreateDeck}
                 onCreateWhatIfDeck={handleCreateWhatIfDeck}
                 onSaveBuiltWhatIfDeck={handleSaveBuiltWhatIfDeck}
+                onSavePreconDeconstructDeck={handleSavePreconDeconstructDeck}
+                onFinalizedPreconVault={handleFinalizedPreconVault}
                 onUpdateDeck={handleUpdateDeck}
                 onDeleteDeck={handleDeleteDeck}
                 onOpenArchidektImport={() => setArchidektOpen(true)}

@@ -26,6 +26,8 @@ import {
   Wand2,
   Camera,
   Swords,
+  Gift,
+  Copy,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
@@ -37,7 +39,10 @@ import type {
   DeckComboAnalysis,
   DeckKind,
   DeckTokenEntry,
+  PreconDeconstructPlan,
+  VaultData,
 } from '../types';
+import { formatGiveawayDecklistText } from '../utils/preconDeconstruct';
 import { ColorIdentityPips } from '../components/common/ManaCost';
 import { DeckCardPreviewPanel, DeckStatsTopBar } from '../components/deck/DeckStatsPanel';
 import { DeckGallery } from '../components/deck/DeckGallery';
@@ -60,6 +65,11 @@ const DeckOptimizerModal = lazy(() =>
 const CollectionDeckBuilderModal = lazy(() =>
   import('../components/deck/CollectionDeckBuilderModal').then((m) => ({
     default: m.CollectionDeckBuilderModal,
+  }))
+);
+const PreconDeconstructModal = lazy(() =>
+  import('../components/deck/PreconDeconstructModal').then((m) => ({
+    default: m.PreconDeconstructModal,
   }))
 );
 import {
@@ -90,6 +100,19 @@ interface DecksViewProps {
     coverArt: string;
     cards: DeckCardEntry[];
   }) => Promise<CommanderDeck>;
+  onSavePreconDeconstructDeck: (payload: {
+    existingDeckId?: string | null;
+    name: string;
+    description: string;
+    coverArt: string;
+    cards: DeckCardEntry[];
+    preconDeconstruct: PreconDeconstructPlan;
+  }) => Promise<CommanderDeck>;
+  onFinalizedPreconVault: (
+    nextVault: VaultData,
+    summaryText: string,
+    deletedDeckId?: string | null
+  ) => void;
   onUpdateDeck: (deckId: string, patch: Partial<CommanderDeck>) => Promise<void>;
   onDeleteDeck: (deckId: string) => Promise<void>;
   onOpenArchidektImport: () => void;
@@ -410,6 +433,8 @@ export const DecksView: React.FC<DecksViewProps> = ({
   onCreateDeck,
   onCreateWhatIfDeck,
   onSaveBuiltWhatIfDeck,
+  onSavePreconDeconstructDeck,
+  onFinalizedPreconVault,
   onUpdateDeck,
   onDeleteDeck,
   onOpenArchidektImport,
@@ -423,6 +448,10 @@ export const DecksView: React.FC<DecksViewProps> = ({
 }) => {
   const [galleryTab, setGalleryTab] = useState<DeckKind>('collection');
   const [synergyBuilderOpen, setSynergyBuilderOpen] = useState(false);
+  const [preconDeconstructState, setPreconDeconstructState] = useState<{
+    open: boolean;
+    initialDeck: CommanderDeck | null;
+  }>({ open: false, initialDeck: null });
 
   // Inside Deck Builder state
   const [ownershipFilter, setOwnershipFilter] = useState<'all' | 'owned' | 'missing'>('all');
@@ -1105,6 +1134,9 @@ export const DecksView: React.FC<DecksViewProps> = ({
           onDeleteDeck={onDeleteDeck}
           onOpenArchidektImport={onOpenArchidektImport}
           onOpenSynergyBuilder={() => setSynergyBuilderOpen(true)}
+          onOpenPreconDeconstruct={() =>
+            setPreconDeconstructState({ open: true, initialDeck: null })
+          }
           onOpenScanPhysicalDeck={() => onOpenScanPhysicalDeck?.(null)}
           onOpenBattleArena={() => onOpenBattleArena?.(null)}
         />
@@ -1120,6 +1152,26 @@ export const DecksView: React.FC<DecksViewProps> = ({
               onSaveWhatIfDeck={async (payload) => {
                 await onSaveBuiltWhatIfDeck(payload);
                 setGalleryTab('sandbox');
+              }}
+            />
+          </Suspense>
+        )}
+        {preconDeconstructState.open && (
+          <Suspense fallback={null}>
+            <PreconDeconstructModal
+              open={preconDeconstructState.open}
+              collection={collection}
+              decks={decks}
+              cardMeta={cardMeta}
+              initialWhatIfDeck={preconDeconstructState.initialDeck}
+              onClose={() => setPreconDeconstructState({ open: false, initialDeck: null })}
+              onInspectCard={(card) => onInspectCard(card, 'details')}
+              onSaveWhatIfDeck={async (payload) => {
+                await onSavePreconDeconstructDeck(payload);
+                setGalleryTab('sandbox');
+              }}
+              onFinalizedVault={(nextVault, summaryText, deletedDeckId) => {
+                onFinalizedPreconVault(nextVault, summaryText, deletedDeckId);
               }}
             />
           </Suspense>
@@ -1142,6 +1194,59 @@ export const DecksView: React.FC<DecksViewProps> = ({
 
       {/* Top Deck Command Bar */}
       <div className="arena-panel-gold p-4 space-y-3">
+        {activeDeck.preconDeconstruct && (
+          <div className="rounded-[3px] bg-[#e5f3e2] border border-[#2f6e3a]/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 min-w-0 text-xs text-[#1e4d26]">
+              <Gift className="w-4 h-4 text-[#2f6e3a] shrink-0" />
+              <div className="min-w-0">
+                <span className="font-arena font-bold uppercase tracking-wider mr-1.5">
+                  PRECON GIVEAWAY PLAN:
+                </span>
+                <span className="font-semibold">{activeDeck.preconDeconstruct.preconName}</span>
+                <span className="ml-2 text-[#2f6e3a]">
+                  (Keeping {activeDeck.preconDeconstruct.keptCards.reduce((s, c) => s + c.quantity, 0)} •{' '}
+                  {activeDeck.preconDeconstruct.collectionReplacements.reduce((s, c) => s + c.quantity, 0)} collection replacements)
+                </span>
+                {activeDeck.preconDeconstruct.finalizedAt && (
+                  <span className="ml-2 px-1.5 py-0.5 rounded-[2px] bg-[#2f6e3a] text-white text-[10px] font-arena font-bold">
+                    FINALIZED ✓
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(
+                      formatGiveawayDecklistText(activeDeck.name, activeDeck.cards)
+                    );
+                    showToast('Copied 100-card Giveaway Decklist to clipboard!');
+                  } catch {
+                    showToast('Could not access clipboard.');
+                  }
+                }}
+                className="arena-btn-secondary px-2.5 py-1 text-[11px] flex items-center gap-1 cursor-pointer"
+              >
+                <Copy className="w-3 h-3" />
+                COPY GIFT LIST
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setPreconDeconstructState({ open: true, initialDeck: activeDeck })
+                }
+                className="arena-btn-primary px-3 py-1 text-[11px] flex items-center gap-1 cursor-pointer"
+              >
+                <Gift className="w-3 h-3" />
+                {activeDeck.preconDeconstruct.finalizedAt
+                  ? 'VIEW DECONSTRUCT PLAN'
+                  : 'REOPEN / FINALIZE GIVEAWAY'}
+              </button>
+            </div>
+          </div>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -2233,6 +2338,27 @@ export const DecksView: React.FC<DecksViewProps> = ({
                 /* preview from optimizer modal */
               })
             }
+          />
+        </Suspense>
+      )}
+
+      {preconDeconstructState.open && (
+        <Suspense fallback={null}>
+          <PreconDeconstructModal
+            open={preconDeconstructState.open}
+            collection={collection}
+            decks={decks}
+            cardMeta={cardMeta}
+            initialWhatIfDeck={preconDeconstructState.initialDeck}
+            onClose={() => setPreconDeconstructState({ open: false, initialDeck: null })}
+            onInspectCard={(card) => onInspectCard(card, 'details')}
+            onSaveWhatIfDeck={async (payload) => {
+              await onSavePreconDeconstructDeck(payload);
+              setGalleryTab('sandbox');
+            }}
+            onFinalizedVault={(nextVault, summaryText, deletedDeckId) => {
+              onFinalizedPreconVault(nextVault, summaryText, deletedDeckId);
+            }}
           />
         </Suspense>
       )}

@@ -941,6 +941,7 @@ app.post('/api/vault/decks', (req, res) => {
     kind,
     derivedFromDeckId,
     derivedFromDeckName,
+    preconDeconstruct,
     description,
     sourceUrl,
     archidektId,
@@ -955,6 +956,7 @@ app.post('/api/vault/decks', (req, res) => {
     kind: kind === 'sandbox' ? 'sandbox' : 'collection',
     derivedFromDeckId: derivedFromDeckId || undefined,
     derivedFromDeckName: derivedFromDeckName || undefined,
+    preconDeconstruct: preconDeconstruct || undefined,
     description: description || '',
     sourceUrl: sourceUrl || undefined,
     archidektId: archidektId || undefined,
@@ -2546,6 +2548,354 @@ app.get('/api/precons', async (_req, res) => {
     const decks = await getPreconList();
     res.json({ ok: true, decks });
   } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+function getPrimaryTypeLabel(typeLine) {
+  const front = String(typeLine || '').split(' // ')[0].toLowerCase();
+  if (front.includes('land')) return 'Lands';
+  if (front.includes('creature')) return 'Creatures';
+  if (front.includes('planeswalker')) return 'Planeswalkers';
+  if (front.includes('instant')) return 'Instants';
+  if (front.includes('sorcery')) return 'Sorceries';
+  if (front.includes('artifact')) return 'Artifacts';
+  if (front.includes('enchantment')) return 'Enchantments';
+  if (front.includes('battle')) return 'Battles';
+  return 'Other';
+}
+
+// Load a full Commander precon decklist with normalized Scryfall CardData + Archidekt cardMeta (for Precon Deconstruct What-If flow)
+app.get('/api/precons/:fileName/cards', async (req, res) => {
+  try {
+    const safeName = String(req.params.fileName || '').replace(/[^A-Za-z0-9_\-]/g, '');
+    if (!safeName) return res.status(400).json({ error: 'Invalid precon file name' });
+
+    const cacheKey = `precon-cards:${safeName}`;
+    const cached = getCache(cacheKey);
+    if (cached) return res.json(cached);
+
+    const data = await getPreconDeckData(safeName);
+    const commanderRaw = Array.isArray(data.commander) ? data.commander : [];
+    const mainRaw = Array.isArray(data.mainBoard) ? data.mainBoard : [];
+    const allRaw = [
+      ...commanderRaw.map((c) => ({ ...c, _isCommander: true })),
+      ...mainRaw.map((c) => ({ ...c, _isCommander: false })),
+    ];
+
+    const uniqueIds = [
+      ...new Set(allRaw.map((c) => c.identifiers?.scryfallId).filter(Boolean)),
+    ];
+    const scryfallById = new Map();
+    const scryfallByName = new Map();
+
+    for (let i = 0; i < uniqueIds.length; i += 75) {
+      const chunk = uniqueIds.slice(i, i + 75).map((id) => ({ id }));
+      const sfRes = await fetch('https://api.scryfall.com/cards/collection', {
+        method: 'POST',
+        headers: { ...SCRYFALL_HEADERS, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifiers: chunk }),
+      });
+      if (sfRes.ok) {
+        const sfData = await sfRes.json();
+        for (const rawCard of sfData.data || []) {
+          const norm = normalizeScryfallCard(rawCard);
+          if (!norm) continue;
+          scryfallById.set(norm.id, norm);
+          scryfallByName.set(norm.name.toLowerCase(), norm);
+          const front = norm.name.split(' // ')[0].trim().toLowerCase();
+          if (front && !scryfallByName.has(front)) scryfallByName.set(front, norm);
+        }
+      }
+      if (i + 75 < uniqueIds.length) await delay(85);
+    }
+
+    // Fallback by card name for any entry whose Scryfall UUID wasn't found
+    const missingNames = [];
+    for (const item of allRaw) {
+      const sfId = item.identifiers?.scryfallId;
+      const nLow = (item.name || '').toLowerCase();
+      const frontLow = nLow.split(' // ')[0].trim();
+      if ((!sfId || !scryfallById.has(sfId)) && nLow && !scryfallByName.has(nLow) && !scryfallByName.has(frontLow)) {
+        missingNames.push(item.name);
+      }
+    }
+    const uniqueMissing = [...new Set(missingNames)];
+    for (let i = 0; i < uniqueMissing.length; i += 75) {
+      const chunk = uniqueMissing.slice(i, i + 75).map((name) => ({ name }));
+      const sfRes = await fetch('https://api.scryfall.com/cards/collection', {
+        method: 'POST',
+        headers: { ...SCRYFALL_HEADERS, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifiers: chunk }),
+      });
+      if (sfRes.ok) {
+        const sfData = await sfRes.json();
+        for (const rawCard of sfData.data || []) {
+          const norm = normalizeScryfallCard(rawCard);
+          if (!norm) continue;
+          scryfallById.set(norm.id, norm);
+          scryfallByName.set(norm.name.toLowerCase(), norm);
+          const front = norm.name.split(' // ')[0].trim().toLowerCase();
+          if (front && !scryfallByName.has(front)) scryfallByName.set(front, norm);
+        }
+      }
+      if (i + 75 < uniqueMissing.length) await delay(85);
+    }
+
+    // Fetch Archidekt prices & salt/bracket metadata for all resolved printings
+    const resolvedIds = [...scryfallById.keys()];
+    const now = Date.now();
+    const missingMeta = resolvedIds.filter((uid) => {
+      const c = archidektMetaCache[uid];
+      return !c || now - (c.fetchedAt || 0) > ARCHIDEKT_META_TTL_MS;
+    });
+    if (missingMeta.length > 0) {
+      await fetchArchidektMetaForUids(missingMeta).catch(() => {});
+    }
+
+    const cardMeta = {};
+    for (const [uid, cardObj] of scryfallById.entries()) {
+      const cachedMeta = archidektMetaCache[uid];
+      if (cachedMeta) {
+        applyArchidektPriceToCard(cardObj, cachedMeta);
+        const { fetchedAt: _ts, priceFetchedAt: _pts, ...clean } = cachedMeta;
+        cardMeta[uid] = clean;
+      }
+    }
+
+    const cards = [];
+    const unresolved = [];
+    const mergedByKey = new Map();
+
+    for (const item of allRaw) {
+      const sfId = item.identifiers?.scryfallId || '';
+      const nLow = (item.name || '').toLowerCase();
+      const frontLow = nLow.split(' // ')[0].trim();
+      const resolved =
+        (sfId && scryfallById.get(sfId)) ||
+        scryfallByName.get(nLow) ||
+        scryfallByName.get(frontLow) ||
+        null;
+
+      if (!resolved) {
+        unresolved.push(item.name || sfId || 'Unknown Card');
+        continue;
+      }
+
+      const qty = Math.max(1, Number(item.count) || 1);
+      const isCmdr = Boolean(item._isCommander);
+      const isFoil = Boolean(item.isFoil);
+      const mergeKey = `${resolved.id}:${isCmdr ? 'cmdr' : 'main'}:${isFoil ? 'foil' : 'reg'}`;
+      const existing = mergedByKey.get(mergeKey);
+      if (existing) {
+        existing.quantity += qty;
+      } else {
+        const entry = {
+          card: resolved,
+          quantity: qty,
+          isFoil,
+          category: isCmdr ? 'Commander' : getPrimaryTypeLabel(resolved.typeLine),
+          isCommander: isCmdr,
+          isMaybeboard: false,
+        };
+        mergedByKey.set(mergeKey, entry);
+        cards.push(entry);
+      }
+    }
+
+    const firstCmdr = cards.find((c) => c.isCommander)?.card || cards[0]?.card || null;
+    const payload = {
+      ok: true,
+      fileName: safeName,
+      name: data.name || safeName,
+      code: (data.code || '').toUpperCase(),
+      releaseDate: data.releaseDate || '',
+      coverArt: firstCmdr?.artCrop || firstCmdr?.imageNormal || '',
+      cards,
+      cardMeta,
+      unresolved,
+    };
+
+    setCache(cacheKey, payload, 30 * 60 * 1000);
+    res.json(payload);
+  } catch (err) {
+    console.error('Precon cards load error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Atomically finalize a Precon Deconstruct & Giveaway:
+// 1. Add kept precon cards into Collection (with optional per-card paid cost)
+// 2. Deduct any replacement cards pulled from Collection for the giveaway deck
+// 3. Optionally delete or mark-finalized the associated What-If deck
+app.post('/api/vault/precon-deconstruct/finalize', (req, res) => {
+  try {
+    const {
+      keptItems = [],
+      removedCollectionItems = [],
+      whatIfDeckId = null,
+      deleteWhatIfDeck = false,
+      archiveDeckPayload = null,
+    } = req.body || {};
+
+    const now = new Date().toISOString();
+    let addedKeptCount = 0;
+    let deductedReplacementCount = 0;
+
+    // 1. Add kept precon cards into collection
+    if (Array.isArray(keptItems)) {
+      for (const item of keptItems) {
+        if (!item?.card?.id) continue;
+        const addNorm = Math.max(0, Math.floor(Number(item.quantity) || 0));
+        const addFoil = Math.max(0, Math.floor(Number(item.foilQuantity) || 0));
+        const totalAdd = addNorm + addFoil;
+        if (totalAdd <= 0) continue;
+
+        const unitPaid =
+          item.purchasePriceUsd !== undefined &&
+          item.purchasePriceUsd !== null &&
+          Number.isFinite(Number(item.purchasePriceUsd)) &&
+          Number(item.purchasePriceUsd) >= 0
+            ? Math.round(Number(item.purchasePriceUsd) * 100) / 100
+            : null;
+
+        const existing = vault.collection[item.card.id];
+        if (existing) {
+          const prevNorm = Math.max(0, Number(existing.quantity) || 0);
+          const prevFoil = Math.max(0, Number(existing.foilQuantity) || 0);
+          const prevPrices = getExistingCopyPrices(existing);
+          const normPrices = prevPrices.slice(0, prevNorm);
+          const foilPrices = prevPrices.slice(prevNorm, prevNorm + prevFoil);
+
+          for (let i = 0; i < addNorm; i++) normPrices.push(unitPaid);
+          for (let i = 0; i < addFoil; i++) foilPrices.push(unitPaid);
+
+          const nextCopyPrices = [...normPrices, ...foilPrices];
+          const avg = computeAvgPurchasePrice(nextCopyPrices);
+
+          vault.collection[item.card.id] = {
+            ...existing,
+            card: item.card,
+            quantity: prevNorm + addNorm,
+            foilQuantity: prevFoil + addFoil,
+            copyPrices: nextCopyPrices,
+            purchasePriceUsd: avg,
+            updatedAt: now,
+          };
+        } else {
+          const nextCopyPrices = Array.from({ length: totalAdd }, () => unitPaid);
+          vault.collection[item.card.id] = {
+            card: item.card,
+            quantity: addNorm,
+            foilQuantity: addFoil,
+            copyPrices: nextCopyPrices,
+            purchasePriceUsd: unitPaid,
+            addedAt: now,
+            updatedAt: now,
+          };
+        }
+        addedKeptCount += totalAdd;
+      }
+    }
+
+    // 2. Deduct replacement cards taken from the user's collection for the giveaway deck
+    if (Array.isArray(removedCollectionItems)) {
+      for (const rem of removedCollectionItems) {
+        const cardId = String(rem?.cardId || '').trim();
+        if (!cardId) continue;
+        const existing = vault.collection[cardId];
+        if (!existing) continue;
+
+        let prevNorm = Math.max(0, Number(existing.quantity) || 0);
+        let prevFoil = Math.max(0, Number(existing.foilQuantity) || 0);
+        let needNorm = Math.max(0, Math.floor(Number(rem.quantity) || 0));
+        let needFoil = Math.max(0, Math.floor(Number(rem.foilQuantity) || 0));
+
+        // If requested normal copies exceed normal stock, overflow to foil (and vice-versa)
+        let takeNorm = Math.min(prevNorm, needNorm);
+        let takeFoil = Math.min(prevFoil, needFoil);
+        const remNorm = needNorm - takeNorm;
+        const remFoil = needFoil - takeFoil;
+        if (remNorm > 0) {
+          const extraFoil = Math.min(prevFoil - takeFoil, remNorm);
+          takeFoil += extraFoil;
+        }
+        if (remFoil > 0) {
+          const extraNorm = Math.min(prevNorm - takeNorm, remFoil);
+          takeNorm += extraNorm;
+        }
+
+        const totalTaken = takeNorm + takeFoil;
+        if (totalTaken <= 0) continue;
+
+        const prevPrices = getExistingCopyPrices(existing);
+        const normPrices = prevPrices.slice(0, prevNorm);
+        const foilPrices = prevPrices.slice(prevNorm, prevNorm + prevFoil);
+        const nextNormPrices = normPrices.slice(0, Math.max(0, prevNorm - takeNorm));
+        const nextFoilPrices = foilPrices.slice(0, Math.max(0, prevFoil - takeFoil));
+        const nextNorm = prevNorm - takeNorm;
+        const nextFoil = prevFoil - takeFoil;
+
+        if (nextNorm + nextFoil <= 0) {
+          delete vault.collection[cardId];
+        } else {
+          const nextCopyPrices = [...nextNormPrices, ...nextFoilPrices];
+          vault.collection[cardId] = {
+            ...existing,
+            quantity: nextNorm,
+            foilQuantity: nextFoil,
+            copyPrices: nextCopyPrices,
+            purchasePriceUsd: computeAvgPurchasePrice(nextCopyPrices),
+            updatedAt: now,
+          };
+        }
+        deductedReplacementCount += totalTaken;
+      }
+    }
+
+    // 3. Optionally update/delete or archive the What-If giveaway deck
+    if (whatIfDeckId) {
+      const idx = vault.decks.findIndex((d) => d.id === whatIfDeckId);
+      if (idx !== -1) {
+        if (deleteWhatIfDeck) {
+          vault.decks.splice(idx, 1);
+        } else {
+          const target = vault.decks[idx];
+          vault.decks[idx] = {
+            ...target,
+            preconDeconstruct: target.preconDeconstruct
+              ? { ...target.preconDeconstruct, finalizedAt: now }
+              : undefined,
+            updatedAt: now,
+          };
+        }
+      }
+    } else if (archiveDeckPayload && !deleteWhatIfDeck && Array.isArray(archiveDeckPayload.cards)) {
+      const newDeck = {
+        id: crypto.randomUUID(),
+        name: archiveDeckPayload.name || 'Precon Giveaway Deck',
+        kind: 'sandbox',
+        description: archiveDeckPayload.description || '',
+        coverArt: archiveDeckPayload.coverArt || '',
+        cards: archiveDeckPayload.cards,
+        preconDeconstruct: archiveDeckPayload.preconDeconstruct
+          ? { ...archiveDeckPayload.preconDeconstruct, finalizedAt: now }
+          : undefined,
+        createdAt: now,
+        updatedAt: now,
+      };
+      vault.decks.unshift(newDeck);
+    }
+
+    saveVault(vault);
+    res.json({
+      ok: true,
+      addedKeptCount,
+      deductedReplacementCount,
+      vault,
+    });
+  } catch (err) {
+    console.error('Finalize precon deconstruct error:', err);
     res.status(500).json({ error: err.message });
   }
 });

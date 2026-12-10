@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Swords, Plus, Link2, Trash2, Crown, X, FlaskConical, GitBranch, Wand2, Camera } from 'lucide-react';
+import { Swords, Plus, Link2, Trash2, Crown, X, FlaskConical, GitBranch, Wand2, Camera, Gift } from 'lucide-react';
 import type { ArchidektCardMeta, CollectionEntry, CommanderDeck, DeckKind } from '../../types';
 import { ColorIdentityPips } from '../common/ManaCost';
 import { buildDeckOwnershipPools, computeDeckStats, formatUsd, getDeckKind } from '../../utils/mtg';
@@ -16,6 +16,7 @@ interface DeckGalleryProps {
   onDeleteDeck: (deckId: string) => Promise<void>;
   onOpenArchidektImport: () => void;
   onOpenSynergyBuilder: () => void;
+  onOpenPreconDeconstruct: () => void;
   onOpenScanPhysicalDeck: () => void;
   onOpenBattleArena: () => void;
 }
@@ -42,6 +43,7 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
   onDeleteDeck,
   onOpenArchidektImport,
   onOpenSynergyBuilder,
+  onOpenPreconDeconstruct,
   onOpenScanPhysicalDeck,
   onOpenBattleArena,
 }) => {
@@ -112,6 +114,14 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
           >
             <Wand2 className="w-4 h-4" />
             AUTO-BUILD WHAT-IF
+          </button>
+          <button
+            onClick={onOpenPreconDeconstruct}
+            title="Pick a Commander precon, pull cards to keep for your collection, and rebuild the rest into a giveaway Commander deck"
+            className="arena-btn-primary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+          >
+            <Gift className="w-4 h-4" />
+            PRECON DECONSTRUCT
           </button>
           <button
             onClick={onOpenScanPhysicalDeck}
@@ -227,13 +237,22 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
               </button>
             )}
             {galleryTab === 'sandbox' && (
-              <button
-                onClick={onOpenSynergyBuilder}
-                className="arena-btn-pink px-5 py-2.5 text-xs flex items-center gap-2 cursor-pointer"
-              >
-                <Wand2 className="w-4 h-4" />
-                AUTO-BUILD FROM MY PHYSICAL CARDS
-              </button>
+              <>
+                <button
+                  onClick={onOpenSynergyBuilder}
+                  className="arena-btn-pink px-5 py-2.5 text-xs flex items-center gap-2 cursor-pointer"
+                >
+                  <Wand2 className="w-4 h-4" />
+                  AUTO-BUILD FROM MY PHYSICAL CARDS
+                </button>
+                <button
+                  onClick={onOpenPreconDeconstruct}
+                  className="arena-btn-cyan px-5 py-2.5 text-xs flex items-center gap-2 cursor-pointer"
+                >
+                  <Gift className="w-4 h-4" />
+                  DECONSTRUCT A PRECON FOR GIVEAWAY
+                </button>
+              </>
             )}
             <button
               onClick={() => {
@@ -313,16 +332,22 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
                     </div>
                     <span
                       className={`px-2 py-0.5 rounded-[2px] font-arena text-[9px] font-bold uppercase tracking-wider border ${
-                        kind === 'sandbox'
-                          ? 'bg-[#2b5276] text-[#f3f7fc] border-[#9cc7ea]'
-                          : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
+                        deck.preconDeconstruct
+                          ? 'bg-[#2f6e3a] text-[#ecffef] border-[#9fe0a8]'
+                          : kind === 'sandbox'
+                            ? 'bg-[#2b5276] text-[#f3f7fc] border-[#9cc7ea]'
+                            : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
                       }`}
                     >
-                      {kind === 'sandbox'
-                        ? deck.derivedFromDeckId
-                          ? 'What-If'
-                          : 'Playground'
-                        : 'Physical'}
+                      {deck.preconDeconstruct
+                        ? deck.preconDeconstruct.finalizedAt
+                          ? 'Precon Gift ✓'
+                          : 'Precon Giveaway'
+                        : kind === 'sandbox'
+                          ? deck.derivedFromDeckId
+                            ? 'What-If'
+                            : 'Playground'
+                          : 'Physical'}
                     </span>
                   </div>
 

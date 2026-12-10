@@ -287,6 +287,45 @@ export const api = {
       decks: { code: string; fileName: string; name: string; releaseDate: string; type: string }[];
     }>('/api/precons'),
 
+  getPreconCards: (fileName: string) =>
+    apiJson<{
+      ok: boolean;
+      fileName: string;
+      name: string;
+      code: string;
+      releaseDate: string;
+      coverArt: string;
+      cards: import('./types').DeckCardEntry[];
+      cardMeta: Record<string, ArchidektCardMeta>;
+      unresolved: string[];
+    }>(`/api/precons/${encodeURIComponent(fileName)}/cards`),
+
+  finalizePreconDeconstruct: (payload: {
+    keptItems: {
+      card: CardData;
+      quantity: number;
+      foilQuantity: number;
+      purchasePriceUsd?: number | null;
+    }[];
+    removedCollectionItems: {
+      cardId: string;
+      quantity: number;
+      foilQuantity: number;
+    }[];
+    whatIfDeckId?: string | null;
+    deleteWhatIfDeck?: boolean;
+    archiveDeckPayload?: Partial<CommanderDeck> | null;
+  }) =>
+    apiJson<{
+      ok: boolean;
+      addedKeptCount: number;
+      deductedReplacementCount: number;
+      vault: VaultData;
+    }>('/api/vault/precon-deconstruct/finalize', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   matchPrecon: (fileName: string) =>
     apiJson<{
       ok: boolean;

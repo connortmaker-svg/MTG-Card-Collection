@@ -87,12 +87,33 @@ export interface DiscoveredDeckToken {
 
 export type DeckKind = 'collection' | 'sandbox';
 
+export interface PreconDeconstructPlan {
+  preconFileName: string;
+  preconName: string;
+  preconCode: string;
+  preconReleaseDate?: string;
+  preconPaidUsd?: number | null;
+  keptCards: {
+    card: CardData;
+    quantity: number;
+    isFoil?: boolean;
+  }[];
+  collectionReplacements: {
+    cardId: string;
+    name: string;
+    quantity: number;
+    isFoil?: boolean;
+  }[];
+  finalizedAt?: string;
+}
+
 export interface CommanderDeck {
   id: string;
   name: string;
   kind?: DeckKind; // 'collection' = physical Commander deck from owned collection; 'sandbox' = Playground / What-If deck
   derivedFromDeckId?: string;
   derivedFromDeckName?: string;
+  preconDeconstruct?: PreconDeconstructPlan;
   description?: string;
   sourceUrl?: string;
   archidektId?: string;
