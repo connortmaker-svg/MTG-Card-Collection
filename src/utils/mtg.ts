@@ -1126,6 +1126,133 @@ export function computeUsedInRealDecks(decks: CommanderDeck[]) {
   return { byPrintingId, byOracleId, byNameLower };
 }
 
+export interface LooseCardItem {
+  card: CardData;
+  ownedNormal: number;
+  ownedFoil: number;
+  ownedTotal: number;
+  usedInDecks: number;
+  looseNormal: number;
+  looseFoil: number;
+  looseTotal: number;
+  unitPrice: number;
+  looseValue: number;
+}
+
+/**
+ * Computes exact spare (not-in-deck) copies for every collection printing using two-pass deduction:
+ * 1) Deduct exact printing matches first (so specific art in a deck doesn't unfairly deduct other arts).
+ * 2) Deduct any remaining oracle/name-level usage once across remaining printings.
+ */
+export function computeLooseCollectionItems(
+  collection: Record<string, CollectionEntry>,
+  decks: CommanderDeck[],
+  includeWhatIfDecks = false
+): {
+  items: LooseCardItem[];
+  looseByCardId: Map<string, number>;
+  usedByCardId: Map<string, number>;
+} {
+  const targetDecks = includeWhatIfDecks
+    ? decks.map((d) => ({ ...d, kind: 'collection' as const }))
+    : decks.filter((d) => getDeckKind(d) === 'collection');
+  const used = computeUsedInRealDecks(targetDecks);
+
+  interface PendingRow {
+    entry: CollectionEntry;
+    ownedNormal: number;
+    ownedFoil: number;
+    ownedTotal: number;
+    deducted: number;
+    oracleKey: string;
+  }
+
+  const pending: PendingRow[] = [];
+  const exactDeductedByKey = new Map<string, number>();
+
+  for (const entry of Object.values(collection)) {
+    const ownedNormal = Math.max(0, entry.quantity || 0);
+    const ownedFoil = Math.max(0, entry.foilQuantity || 0);
+    const ownedTotal = ownedNormal + ownedFoil;
+    if (ownedTotal <= 0 || !entry.card?.id) continue;
+
+    const oracleKey = entry.card.oracleId || (entry.card.name || '').split(' // ')[0].trim().toLowerCase();
+    const exactUsed = used.byPrintingId.get(entry.card.id) || 0;
+    const deductedExact = Math.min(ownedTotal, exactUsed);
+    if (deductedExact > 0) {
+      exactDeductedByKey.set(oracleKey, (exactDeductedByKey.get(oracleKey) || 0) + deductedExact);
+    }
+
+    pending.push({
+      entry,
+      ownedNormal,
+      ownedFoil,
+      ownedTotal,
+      deducted: deductedExact,
+      oracleKey,
+    });
+  }
+
+  const remainingOracleDebt = new Map<string, number>();
+  for (const row of pending) {
+    if (remainingOracleDebt.has(row.oracleKey)) continue;
+    const totalOracleUsed =
+      (row.entry.card.oracleId ? used.byOracleId.get(row.entry.card.oracleId) : undefined) ??
+      used.byNameLower.get((row.entry.card.name || '').toLowerCase()) ??
+      0;
+    const already = exactDeductedByKey.get(row.oracleKey) || 0;
+    remainingOracleDebt.set(row.oracleKey, Math.max(0, totalOracleUsed - already));
+  }
+
+  const items: LooseCardItem[] = [];
+  const looseByCardId = new Map<string, number>();
+  const usedByCardId = new Map<string, number>();
+
+  for (const row of pending) {
+    let totalDeducted = row.deducted;
+    const availAfterExact = row.ownedTotal - totalDeducted;
+    if (availAfterExact > 0) {
+      const debt = remainingOracleDebt.get(row.oracleKey) || 0;
+      if (debt > 0) {
+        const take = Math.min(availAfterExact, debt);
+        totalDeducted += take;
+        remainingOracleDebt.set(row.oracleKey, debt - take);
+      }
+    }
+
+    const looseTotal = Math.max(0, row.ownedTotal - totalDeducted);
+    looseByCardId.set(row.entry.card.id, looseTotal);
+    usedByCardId.set(row.entry.card.id, totalDeducted);
+
+    if (looseTotal <= 0) continue;
+
+    const usedFromNormal = Math.min(row.ownedNormal, totalDeducted);
+    const usedFromFoil = Math.min(row.ownedFoil, Math.max(0, totalDeducted - usedFromNormal));
+    const looseNormal = Math.max(0, row.ownedNormal - usedFromNormal);
+    const looseFoil = Math.max(0, row.ownedFoil - usedFromFoil);
+
+    const regPrice = row.entry.card.priceUsd ?? row.entry.card.priceUsdFoil ?? 0;
+    const foilPrice = row.entry.card.priceUsdFoil ?? row.entry.card.priceUsd ?? 0;
+    const looseValue = Math.round((looseNormal * regPrice + looseFoil * foilPrice) * 100) / 100;
+    const unitPrice = looseNormal === 0 && looseFoil > 0 ? foilPrice : regPrice;
+
+    items.push({
+      card: row.entry.card,
+      ownedNormal: row.ownedNormal,
+      ownedFoil: row.ownedFoil,
+      ownedTotal: row.ownedTotal,
+      usedInDecks: totalDeducted,
+      looseNormal,
+      looseFoil,
+      looseTotal,
+      unitPrice,
+      looseValue,
+    });
+  }
+
+  return { items, looseByCardId, usedByCardId };
+}
+
 export function getCardSpecialTag(card: CardData): string | null {
   const effects = card.frameEffects || [];
   const promos = card.promoTypes || [];

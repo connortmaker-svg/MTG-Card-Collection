@@ -21,6 +21,7 @@ import {
   FolderInput,
   ChevronDown,
   Link2,
+  FileText,
 } from 'lucide-react';
 import { api } from '../api';
 import type { CardData, CollectionEntry, CommanderDeck } from '../types';
@@ -28,7 +29,7 @@ import { ArenaFilterBar, type FilterState } from '../components/common/ArenaFilt
 import { ManaCost } from '../components/common/ManaCost';
 import { PaidCostDialog } from '../components/common/PaidCostDialog';
 import {
-  computeUsedInRealDecks,
+  computeLooseCollectionItems,
   formatUsd,
   getCardSpecialTag,
   getEntryAvgPaid,
@@ -44,6 +45,9 @@ const PreconCostModal = lazy(() =>
 );
 const BulkFindModal = lazy(() =>
   import('../components/collection/BulkFindModal').then((m) => ({ default: m.BulkFindModal }))
+);
+const LooseCardsModal = lazy(() =>
+  import('../components/collection/LooseCardsModal').then((m) => ({ default: m.LooseCardsModal }))
 );
 
 interface CollectionViewProps {
@@ -132,17 +136,12 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
     };
   }, [importMenuOpen]);
 
-  const usedInRealDecks = useMemo(() => computeUsedInRealDecks(decks), [decks]);
+  const { looseByCardId } = useMemo(
+    () => computeLooseCollectionItems(collection, decks, false),
+    [collection, decks]
+  );
 
-  const getSpareCount = (entry: CollectionEntry) => {
-    const owned = (entry.quantity || 0) + (entry.foilQuantity || 0);
-    const usedExact = usedInRealDecks.byPrintingId.get(entry.card.id) || 0;
-    const usedName =
-      (entry.card.oracleId ? usedInRealDecks.byOracleId.get(entry.card.oracleId) : undefined) ??
-      usedInRealDecks.byNameLower.get(entry.card.name.toLowerCase()) ??
-      0;
-    return Math.max(0, owned - Math.max(usedExact, usedName));
-  };
+  const getSpareCount = (entry: CollectionEntry) => looseByCardId.get(entry.card.id) || 0;
 
   const toggleSellSelect = (cardId: string) => {
     setSellSelectedIds((prev) => {
@@ -171,6 +170,8 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
   const [bulkFindOpen, setBulkFindOpen] = useState(false);
   const [bulkFindText, setBulkFindText] = useState('');
   const [bulkFindIds, setBulkFindIds] = useState<Set<string> | null>(null);
+  // Loose (Not-in-Deck) Cards List Modal
+  const [looseListOpen, setLooseListOpen] = useState(false);
 
   useEffect(() => {
     if (!quickAddOpen) return;
@@ -329,7 +330,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
           return (b.updatedAt || '').localeCompare(a.updatedAt || '');
       }
     });
-  }, [searchableEntries, deferredFilters, foilOnly, notInDecksOnly, bulkFindIds, usedInRealDecks]);
+  }, [searchableEntries, deferredFilters, foilOnly, notInDecksOnly, bulkFindIds, looseByCardId]);
 
   const visibleEntries = useMemo(
     () => filteredEntries.slice(0, visibleCount),
@@ -675,25 +676,47 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
                 </button>
 
                 {entries.length > 0 && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setImportMenuOpen(false);
-                      exportCsv();
-                    }}
-                    className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
-                  >
-                    <Download className="w-4 h-4 text-[#2b5276] mt-0.5 shrink-0" />
-                    <div>
-                      <div className="font-arena text-xs font-bold text-[#2a1606]">
-                        Export Collection CSV
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setImportMenuOpen(false);
+                        setLooseListOpen(true);
+                      }}
+                      className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                    >
+                      <FileText className="w-4 h-4 text-[#2f6e3a] mt-0.5 shrink-0" />
+                      <div>
+                        <div className="font-arena text-xs font-bold text-[#2a1606]">
+                          Loose Cards List (Not in Decks)
+                        </div>
+                        <div className="text-[11px] text-[#5a4325]">
+                          View, copy, or export all spare cards
+                        </div>
                       </div>
-                      <div className="text-[11px] text-[#5a4325]">
-                        Download spreadsheet with Market &amp; Paid
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setImportMenuOpen(false);
+                        exportCsv();
+                      }}
+                      className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                    >
+                      <Download className="w-4 h-4 text-[#2b5276] mt-0.5 shrink-0" />
+                      <div>
+                        <div className="font-arena text-xs font-bold text-[#2a1606]">
+                          Export Collection CSV
+                        </div>
+                        <div className="text-[11px] text-[#5a4325]">
+                          Download spreadsheet with Market &amp; Paid
+                        </div>
                       </div>
-                    </div>
-                  </button>
+                    </button>
+                  </>
                 )}
               </div>
               </>
@@ -724,6 +747,16 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
               >
                 <Search className="w-3.5 h-3.5" />
                 BULK FIND{bulkFindIds ? ` (${bulkFindIds.size})` : ''}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setLooseListOpen(true)}
+                className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+                title="Get a full copyable & exportable list of all cards in your collection not currently in a deck"
+              >
+                <FileText className="w-3.5 h-3.5 text-[#f3dc8f]" />
+                NOT IN DECKS LIST
               </button>
 
               <button
@@ -965,6 +998,17 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
               <DollarSign className="w-3.5 h-3.5" />
               Not in Decks
             </button>
+            {notInDecksOnly && (
+              <button
+                type="button"
+                onClick={() => setLooseListOpen(true)}
+                className="arena-btn-cyan px-2.5 py-1.5 text-xs flex items-center gap-1 cursor-pointer"
+                title="Open copyable & exportable list of your loose cards"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                Get List
+              </button>
+            )}
             <button
               onClick={() => setFoilOnly((v) => !v)}
               className={`px-3 py-1.5 text-xs flex items-center gap-1 cursor-pointer ${
@@ -1620,6 +1664,19 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
           </div>
         );
       })()}
+
+      {/* Loose (Not-in-Deck) Cards List Modal */}
+      {looseListOpen && (
+        <Suspense fallback={null}>
+          <LooseCardsModal
+            open={looseListOpen}
+            collection={collection}
+            decks={decks}
+            onClose={() => setLooseListOpen(false)}
+            onInspectCard={(card) => onInspectCard(card, 'details')}
+          />
+        </Suspense>
+      )}
 
       {/* Bulk Find Modal */}
       {bulkFindOpen && (
