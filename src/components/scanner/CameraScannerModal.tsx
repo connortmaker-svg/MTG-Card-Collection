@@ -62,6 +62,7 @@ import {
   saveCameraCalibration,
   scaleCardBox,
   scoreCardFrameColorDelta,
+  smoothCardBox,
   type CameraCalibration,
   type CameraDiagnostics,
   type CardColorProfile,
@@ -273,6 +274,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   );
   const [liveDiag, setLiveDiag] = useState<CameraDiagnostics | null>(null);
   const [liveBox, setLiveBox] = useState<DetectedCardBox | null>(null);
+  const liveBoxRef = useRef<DetectedCardBox | null>(null);
+  const [uploadAutoCrop, setUploadAutoCrop] = useState(true);
   const [liveColorProfile, setLiveColorProfile] = useState<CardColorProfile | null>(null);
   const [calibPreviews, setCalibPreviews] = useState<{
     cardUrl: string;
@@ -1185,6 +1188,89 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     }
   };
 
+  // Real-time smoothed Auto-Crop Card Tracking loop (~5fps lightweight integral-image detector)
+  // Tracks any MTG card anywhere in frame and draws the live green auto-crop rectangle over the camera feed!
+  useEffect(() => {
+    if (
+      !open ||
+      mode !== 'camera' ||
+      !cameraReady ||
+      !calibration.autoDetectCard ||
+      calibration.customCardBox ||
+      cropEditMode
+    ) {
+      if (calibration.customCardBox || !calibration.autoDetectCard) {
+        liveBoxRef.current = null;
+        setLiveBox(null);
+      }
+      return;
+    }
+
+    let missedFrames = 0;
+    const tick = () => {
+      const video = videoRef.current;
+      if (
+        !video ||
+        !video.videoWidth ||
+        !video.videoHeight ||
+        isBusyRef.current ||
+        awaitingConfirmRef.current
+      ) {
+        return;
+      }
+
+      if (!videoDrawRect) {
+        recomputeVideoDrawRect();
+      }
+
+      const raw = detectCardBounds(video, false, calibRef.current);
+      const isLocked =
+        raw.method === 'auto-lock' ||
+        raw.method === 'auto-edge' ||
+        raw.method === 'auto-dark-border';
+
+      if (isLocked) {
+        missedFrames = 0;
+        const smoothed = smoothCardBox(liveBoxRef.current, raw);
+        liveBoxRef.current = smoothed;
+        setLiveBox(smoothed);
+      } else {
+        missedFrames++;
+        // Hold last locked auto-crop box for 2 missed ticks (~420ms) to avoid flicker from brief hand shadows
+        if (missedFrames >= 3) {
+          liveBoxRef.current = raw;
+          setLiveBox(raw);
+        }
+      }
+    };
+
+    tick();
+    const id = window.setInterval(tick, 210);
+    return () => window.clearInterval(id);
+  }, [
+    open,
+    mode,
+    cameraReady,
+    calibration.autoDetectCard,
+    calibration.customCardBox,
+    cropEditMode,
+    videoDrawRect,
+    recomputeVideoDrawRect,
+  ]);
+
+  const lockCurrentAutoCrop = useCallback(() => {
+    const lb = liveBoxRef.current || liveBox;
+    if (!lb || !lb.srcW || !lb.srcH) return;
+    const norm: NormalizedCropBox = {
+      x: Math.max(0, Math.min(0.88, lb.cardX / lb.srcW)),
+      y: Math.max(0, Math.min(0.85, lb.cardY / lb.srcH)),
+      w: Math.max(0.12, Math.min(1, lb.cardW / lb.srcW)),
+      h: Math.max(0.15, Math.min(1, lb.cardH / lb.srcH)),
+    };
+    updateCalibration({ customCardBox: norm });
+    recomputeVideoDrawRect();
+  }, [liveBox, updateCalibration, recomputeVideoDrawRect]);
+
   // Live Calibration Check loop: updates focus/exposure/glare diagnostics + live crop previews every 600ms
   useEffect(() => {
     if (!open || mode !== 'camera' || !cameraReady || !calibOpen) return;
@@ -1645,9 +1731,30 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       if (!fromAuto) setScanFeedback(null);
       try {
         // Automatic card-boundary detection (or user's locked Touch Custom Crop!)
-        const baseBox = detectCardBounds(source, fullImageMode, calibration);
+        const rawBaseBox = detectCardBounds(source, fullImageMode, calibration);
+        const isRawAuto =
+          rawBaseBox.method === 'auto-lock' ||
+          rawBaseBox.method === 'auto-edge' ||
+          rawBaseBox.method === 'auto-dark-border';
+        const prevLive = liveBoxRef.current;
+        const isPrevAuto =
+          prevLive &&
+          prevLive.srcW === rawBaseBox.srcW &&
+          prevLive.srcH === rawBaseBox.srcH &&
+          (prevLive.method === 'auto-lock' ||
+            prevLive.method === 'auto-edge' ||
+            prevLive.method === 'auto-dark-border');
+        const baseBox =
+          !fullImageMode && !calibration.customCardBox && calibration.autoDetectCard
+            ? isRawAuto
+              ? smoothCardBox(prevLive, rawBaseBox)
+              : isPrevAuto
+                ? prevLive
+                : rawBaseBox
+            : rawBaseBox;
         const activeScale = fullImageMode ? 1.0 : stackScaleRef.current;
         const box = scaleCardBox(baseBox, activeScale);
+        liveBoxRef.current = box;
         setLiveBox(box);
         const { cardX, cardY, cardW, cardH } = box;
 
@@ -2128,7 +2235,16 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       tickCount++;
       const calib = calibRef.current;
       // Only run full edge detection every 4 ticks (~440ms) when custom crop is off to keep iOS CPU/battery ice-cold
-      if (calib.customCardBox || !cachedBaseBox || tickCount % 4 === 1) {
+      if (calib.customCardBox) {
+        cachedBaseBox = detectCardBounds(video, false, calib);
+      } else if (
+        liveBoxRef.current &&
+        (liveBoxRef.current.method === 'auto-lock' ||
+          liveBoxRef.current.method === 'auto-edge' ||
+          liveBoxRef.current.method === 'auto-dark-border')
+      ) {
+        cachedBaseBox = liveBoxRef.current;
+      } else if (!cachedBaseBox || tickCount % 4 === 1) {
         cachedBaseBox = detectCardBounds(video, false, calib);
       }
       const box = scaleCardBox(cachedBaseBox, stackScaleRef.current);
@@ -2851,22 +2967,37 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                         className={`w-full h-full object-contain ${mirrorPreview ? '-scale-x-100' : ''}`}
                       />
 
-                      {/* Auto-Detected / Custom Crop Lock Badge + Live Stack-Height Zoom Indicator */}
+                      {/* Auto-Detected / Custom Crop Lock Badge + 1-Tap Lock + Live Stack-Height Zoom Indicator */}
                       <div className="absolute top-2.5 right-2.5 flex flex-col items-end gap-1 z-10">
                         {calibration.customCardBox ? (
                           <div className="pointer-events-none px-2 py-0.5 rounded-[2px] bg-[#2b5276]/95 border border-[#9cc7ea] text-[10px] font-mono-num font-bold text-[#e8f4ff] flex items-center gap-1">
                             <Crop className="w-3 h-3" />
-                            {cropEditMode ? 'Drag Corners to Crop' : 'Custom Crop Active'}
+                            {cropEditMode ? 'Drag Corners to Crop' : 'Locked Crop Active'}
                           </div>
-                        ) : (
-                          liveBox &&
-                          (liveBox.method === 'auto-edge' || liveBox.method === 'auto-dark-border') && (
-                            <div className="pointer-events-none px-2 py-0.5 rounded-[2px] bg-[#1d4a25]/90 border border-[#9fe0a8] text-[10px] font-mono-num font-bold text-[#dff2e1] flex items-center gap-1">
+                        ) : liveBox &&
+                          (liveBox.method === 'auto-lock' ||
+                            liveBox.method === 'auto-edge' ||
+                            liveBox.method === 'auto-dark-border') ? (
+                          <div className="flex items-center gap-1">
+                            <div className="pointer-events-none px-2 py-0.5 rounded-[2px] bg-[#1d4a25]/92 border border-[#9fe0a8] text-[10px] font-mono-num font-bold text-[#dff2e1] flex items-center gap-1 shadow">
                               <Target className="w-3 h-3" />
-                              Card Locked ({liveBox.cardW}×{liveBox.cardH})
+                              Auto-Crop Locked
                             </div>
-                          )
-                        )}
+                            <button
+                              type="button"
+                              onClick={lockCurrentAutoCrop}
+                              title="Pin this auto-cropped rectangle for stationary jig scanning"
+                              className="px-1.5 py-0.5 rounded-[2px] bg-[#1f130a]/90 hover:bg-[#3b2413] border border-[#f3dc8f] text-[10px] font-arena font-bold text-[#f3dc8f] cursor-pointer shadow"
+                            >
+                              Pin
+                            </button>
+                          </div>
+                        ) : calibration.autoDetectCard ? (
+                          <div className="pointer-events-none px-2 py-0.5 rounded-[2px] bg-[#1f130a]/80 border border-[#c9a24a]/70 text-[10px] font-mono-num font-bold text-[#f3dc8f] flex items-center gap-1">
+                            <Target className="w-3 h-3 opacity-80" />
+                            Auto-Crop Searching…
+                          </div>
+                        ) : null}
                         {!cropEditMode && Math.abs(stackScale - 1) >= 0.04 && (
                           <button
                             type="button"
@@ -2879,7 +3010,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                         )}
                       </div>
 
-                      {/* Interactive Touch Custom Crop Box (when Custom Crop is set) OR Clean Default Alignment Frame */}
+                      {/* Interactive Touch Custom Crop Box OR Live Animated Auto-Crop Bounding Box OR Center Guide */}
                       {calibration.customCardBox && videoDrawRect ? (
                         (() => {
                           const cb = calibration.customCardBox;
@@ -2969,9 +3100,66 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                             </div>
                           );
                         })()
+                      ) : calibration.autoDetectCard &&
+                        liveBox &&
+                        videoDrawRect &&
+                        liveBox.srcW > 0 &&
+                        liveBox.srcH > 0 &&
+                        (liveBox.method === 'auto-lock' ||
+                          liveBox.method === 'auto-edge' ||
+                          liveBox.method === 'auto-dark-border') ? (
+                        (() => {
+                          const nx = liveBox.cardX / liveBox.srcW;
+                          const ny = liveBox.cardY / liveBox.srcH;
+                          const nw = liveBox.cardW / liveBox.srcW;
+                          const nh = liveBox.cardH / liveBox.srcH;
+                          const drawLeft =
+                            videoDrawRect.left +
+                            (mirrorPreview ? 1 - nx - nw : nx) * videoDrawRect.width;
+                          const drawTop = videoDrawRect.top + ny * videoDrawRect.height;
+                          const drawWidth = nw * videoDrawRect.width;
+                          const drawHeight = nh * videoDrawRect.height;
+                          return (
+                            <div
+                              style={{
+                                left: `${drawLeft}px`,
+                                top: `${drawTop}px`,
+                                width: `${drawWidth}px`,
+                                height: `${drawHeight}px`,
+                              }}
+                              className="pointer-events-none absolute rounded-lg border-2 border-[#7ef29a] shadow-[0_0_0_9999px_rgba(0,0,0,0.30),0_0_14px_rgba(126,242,154,0.55)] transition-[left,top,width,height] duration-150 ease-out"
+                            >
+                              {/* Crisp Auto-Crop Corner Brackets */}
+                              <span className="absolute -top-0.5 -left-0.5 w-4 h-4 border-t-[3px] border-l-[3px] border-[#c8ffd5] rounded-tl-md" />
+                              <span className="absolute -top-0.5 -right-0.5 w-4 h-4 border-t-[3px] border-r-[3px] border-[#c8ffd5] rounded-tr-md" />
+                              <span className="absolute -bottom-0.5 -left-0.5 w-4 h-4 border-b-[3px] border-l-[3px] border-[#c8ffd5] rounded-bl-md" />
+                              <span className="absolute -bottom-0.5 -right-0.5 w-4 h-4 border-b-[3px] border-r-[3px] border-[#c8ffd5] rounded-br-md" />
+                              {calibOpen && (
+                                <>
+                                  <div className="absolute left-[4%] right-[12%] top-[2.5%] h-[13.5%] rounded border border-dashed border-[#f3dc8f] bg-[#f3dc8f]/15 flex items-center justify-center">
+                                    <span className="text-[8px] font-arena font-bold uppercase text-[#f3dc8f] bg-black/75 px-1 rounded">
+                                      Title
+                                    </span>
+                                  </div>
+                                  <div className="absolute left-[3%] w-[60%] bottom-[1%] h-[10%] rounded border border-dashed border-[#9cc7ea] bg-[#9cc7ea]/20 flex items-center justify-center">
+                                    <span className="text-[8px] font-arena font-bold uppercase text-[#9cc7ea] bg-black/75 px-1 rounded">
+                                      Set / #
+                                    </span>
+                                  </div>
+                                </>
+                              )}
+                            </div>
+                          );
+                        })()
                       ) : (
                         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                          <div className="relative h-[84%] aspect-[488/680] rounded-xl border-2 border-[#f3dc8f]/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.18)]">
+                          <div
+                            className={`relative h-[84%] aspect-[488/680] rounded-xl border-2 shadow-[0_0_0_9999px_rgba(0,0,0,0.18)] ${
+                              calibration.autoDetectCard
+                                ? 'border-dashed border-[#f3dc8f]/65'
+                                : 'border-[#f3dc8f]/90'
+                            }`}
+                          >
                             {calibOpen && (
                               <>
                                 <div className="absolute left-[4%] right-[12%] top-[2.5%] h-[13.5%] rounded border border-dashed border-[#f3dc8f] bg-[#f3dc8f]/10 flex items-center justify-center">
@@ -3239,12 +3427,35 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
                   <button
                     type="button"
+                    onClick={() => {
+                      if (calibration.customCardBox) {
+                        clearCustomCrop();
+                        updateCalibration({ autoDetectCard: true });
+                      } else {
+                        updateCalibration({ autoDetectCard: !calibration.autoDetectCard });
+                      }
+                    }}
+                    className={`px-2.5 py-1.5 sm:py-1 rounded-[3px] text-[11px] font-arena font-bold flex items-center gap-1 border cursor-pointer transition-colors shrink-0 ${
+                      !calibration.customCardBox && calibration.autoDetectCard
+                        ? 'bg-[#1d4a25] text-white border-[#9fe0a8]'
+                        : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f] hover:bg-[#fff7df]'
+                    }`}
+                    title="Automatically locate and crop around the card anywhere in the camera view"
+                  >
+                    <Target className="w-3.5 h-3.5" />
+                    <span>
+                      Auto-Crop: {!calibration.customCardBox && calibration.autoDetectCard ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => (cropEditMode ? setCropEditMode(false) : startCustomCrop())}
                     className={`px-2.5 py-1.5 sm:py-1 rounded-[3px] text-[11px] font-arena font-bold flex items-center gap-1 border cursor-pointer transition-colors shrink-0 ${
                       cropEditMode
                         ? 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
                         : calibration.customCardBox
-                          ? 'bg-[#1d4a25] text-white border-[#9fe0a8]'
+                          ? 'bg-[#2b5276] text-white border-[#9cc7ea]'
                           : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f] hover:bg-[#fff7df]'
                     }`}
                     title="Drag 4 touch handles directly on the camera preview to lock an exact custom crop for your jig"
@@ -3255,7 +3466,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                         ? 'Done Crop ✓'
                         : calibration.customCardBox
                           ? 'Edit Crop'
-                          : 'Crop'}
+                          : 'Manual Crop'}
                     </span>
                   </button>
 
@@ -3768,17 +3979,26 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                         alt="Uploaded card"
                         onLoad={() => {
                           if (uploadedImgRef.current && ocrReady) {
-                            scanSourceElement(uploadedImgRef.current, true);
+                            scanSourceElement(uploadedImgRef.current, !uploadAutoCrop);
                           }
                         }}
                         className="max-h-[340px] w-auto object-contain"
                       />
                     </div>
-                    <div className="flex items-center justify-end gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="flex items-center gap-1.5 text-xs font-semibold text-[#4a2c0c] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={uploadAutoCrop}
+                          onChange={(e) => setUploadAutoCrop(e.target.checked)}
+                        />
+                        Auto-crop card from photo
+                      </label>
                       <button
                         type="button"
                         onClick={() =>
-                          uploadedImgRef.current && scanSourceElement(uploadedImgRef.current, true)
+                          uploadedImgRef.current &&
+                          scanSourceElement(uploadedImgRef.current, !uploadAutoCrop)
                         }
                         disabled={!ocrReady || scanning}
                         className="arena-btn-primary px-4 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer"
