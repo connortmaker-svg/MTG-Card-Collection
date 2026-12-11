@@ -300,9 +300,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const [scanning, setScanning] = useState(false);
   const [artMatching, setArtMatching] = useState(false);
   const [autoScan, setAutoScan] = useState(false);
-  const [quickSling, setQuickSling] = useState(true);
+  const [quickSling, setQuickSling] = useState(false);
+  const [awaitingConfirm, setAwaitingConfirm] = useState(false);
+  const awaitingConfirmRef = useRef(false);
+  const lastAutoQueuedRef = useRef<{ id: string; at: number }>({ id: '', at: 0 });
+  const [indexDrawerOpen, setIndexDrawerOpen] = useState(false);
+  const bulkQueueSectionRef = useRef<HTMLDivElement>(null);
   const [slingerState, setSlingerState] = useState<
-    'idle' | 'empty' | 'moving' | 'settling' | 'scanning' | 'waiting-next' | 'unclear'
+    'idle' | 'empty' | 'moving' | 'settling' | 'scanning' | 'awaiting-confirm' | 'waiting-next' | 'unclear'
   >('idle');
   // Adaptive stack-height zoom factor (1.00 = bottom of tray; grows smoothly to ~1.45x as sleeved cards pile up!)
   const [stackScale, setStackScale] = useState(1.0);
@@ -548,6 +553,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       autoScanTimerRef.current = null;
     }
     setAutoScan(false);
+    awaitingConfirmRef.current = false;
+    setAwaitingConfirm(false);
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) {
         try {
@@ -1701,8 +1708,25 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           if (isDeckValidateMode) {
             recordDeckScanMatch(card, fromAuto);
           } else if (fromAuto && scanWorkflow === 'bulk' && quickSling) {
+            // Strict 2.5s same-card cooldown so autofocus jitter NEVER double-counts even in Hands-Free mode
+            const nowMs = Date.now();
+            if (
+              lastAutoQueuedRef.current.id === card.id &&
+              nowMs - lastAutoQueuedRef.current.at < 2500
+            ) {
+              return 'matched';
+            }
+            lastAutoQueuedRef.current = { id: card.id, at: nowMs };
             const res = queueBulkCard(card, false, 1);
             playAuditPing(res === 'duplicate' ? 'already-checked' : 'exact');
+          } else if (!isDeckValidateMode) {
+            // Default Confirm-Before-Add mode: lock on the scanned card & pause auto-scan until user clicks Add & Next or Skip!
+            awaitingConfirmRef.current = true;
+            setAwaitingConfirm(true);
+            setSlingerState('awaiting-confirm');
+            if (fromAuto) {
+              playAuditPing('exact');
+            }
           }
 
           // Remember manual scan thumb so toggling Slinger ON won't immediately duplicate-scan the same card
@@ -2043,6 +2067,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const canScanRef = useRef(canScanVisualOrOcr);
   canScanRef.current = canScanVisualOrOcr;
 
+  // Auto-enable automatic card scanning as soon as the camera opens in intake mode
+  // (it automatically pauses on each detected card until the user clicks Add & Next or Skip!)
+  useEffect(() => {
+    if (open && mode === 'camera' && cameraReady && !isDeckValidateMode) {
+      setAutoScan(true);
+    }
+  }, [open, mode, cameraReady, isDeckValidateMode]);
+
   // Card Slinger 3.0 Motion-Gated Auto-Scan Loop (~9fps lightweight thumbnail diff, scans ONLY when a new card settles!)
   useEffect(() => {
     if (autoScanTimerRef.current) {
@@ -2055,7 +2087,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       return;
     }
 
-    // Reset motion gate when toggling Slinger Auto ON
+    // Reset motion gate when toggling Auto-Scan ON
     slingerMotionRef.current = {
       prevThumb: null,
       lastScannedThumb: null,
@@ -2068,7 +2100,9 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       nextAllowedAt: 0,
     };
     pendingUnexpectedRef.current = null;
-    setSlingerState('empty');
+    if (!awaitingConfirmRef.current) {
+      setSlingerState('empty');
+    }
 
     let tickCount = 0;
     let emptyTicks = 0;
@@ -2083,6 +2117,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         cropEditModeRef.current ||
         !canScanRef.current
       ) {
+        return;
+      }
+
+      // Pause completely while waiting for the user to confirm Add & Next or Skip (guarantees zero double-counting!)
+      if (awaitingConfirmRef.current) {
         return;
       }
 
@@ -2135,7 +2174,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           m.peakDiffDuringMotion = diffFromLast;
         }
         // Detect a physical card drop/swap even when two identical basic lands stack back-to-back!
-        if (m.motionCount >= 2 && m.peakDiffDuringMotion >= 13.0) {
+        if (m.motionCount >= 3 && m.peakDiffDuringMotion >= 18.0) {
           m.sawCardTransition = true;
           m.retryCount = 0;
         }
@@ -2153,8 +2192,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       const now = Date.now();
       if (now < m.nextAllowedAt) return;
 
-      const isNewCardVisual = !m.lastScannedThumb || diffFromLast >= 10.5;
-      const isSameArtDropped = m.sawCardTransition && now - m.lastScanAt >= 900;
+      const isNewCardVisual = !m.lastScannedThumb || diffFromLast >= 12.0;
+      const isSameArtDropped = m.sawCardTransition && now - m.lastScanAt >= 1300;
 
       if (!isNewCardVisual && !isSameArtDropped) {
         m.motionCount = 0;
@@ -2174,8 +2213,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           m.sawCardTransition = false;
           m.retryCount = 0;
           m.lastScanAt = Date.now();
-          m.nextAllowedAt = m.lastScanAt + 350;
-          setSlingerState('waiting-next');
+          m.nextAllowedAt = m.lastScanAt + 450;
+          setSlingerState(awaitingConfirmRef.current ? 'awaiting-confirm' : 'waiting-next');
         } else {
           m.retryCount++;
           if (m.retryCount >= 2) {
@@ -2219,6 +2258,17 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
   const bulkTotalCards = useMemo(
     () => bulkQueue.reduce((sum, it) => sum + it.quantity, 0),
+    [bulkQueue]
+  );
+
+  const bulkMarketTotal = useMemo(
+    () =>
+      bulkQueue.reduce((sum, it) => {
+        const unit = it.isFoil
+          ? (it.card.priceUsdFoil ?? it.card.priceUsd ?? 0)
+          : (it.card.priceUsd ?? it.card.priceUsdFoil ?? 0);
+        return sum + unit * it.quantity;
+      }, 0),
     [bulkQueue]
   );
 
@@ -2364,13 +2414,62 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       ...prev.slice(0, 19),
     ]);
     window.setTimeout(() => setJustAddedId(null), 1000);
+    return true;
   };
+
+  // Unlock scanner after user confirms Add & Next or Skip/Rescan
+  const advanceToNextCard = useCallback(
+    (waitForNewCard: boolean) => {
+      awaitingConfirmRef.current = false;
+      setAwaitingConfirm(false);
+      setBestMatch(null);
+      setBestReason(null);
+      setCandidates([]);
+      setIsLandMode(false);
+      setHasMultiPrints(false);
+      setScanFeedback(null);
+      setBulkQtyInput('1');
+
+      const m = slingerMotionRef.current;
+      m.stableCount = 0;
+      m.motionCount = 0;
+      m.peakDiffDuringMotion = 0;
+      m.sawCardTransition = false;
+      m.retryCount = 0;
+
+      if (waitForNewCard) {
+        // Snapshot the current card frame so Auto-Scan waits for the user to slide the next card in
+        const video = videoRef.current;
+        if (video && video.videoWidth && video.videoHeight) {
+          const baseBox = detectCardBounds(video, false, calibRef.current);
+          const box = scaleCardBox(baseBox, stackScaleRef.current);
+          const snap = sampleCardMotionThumb(video, box.cardX, box.cardY, box.cardW, box.cardH);
+          if (snap) {
+            m.lastScannedThumb = snap;
+          }
+        }
+        m.lastScanAt = Date.now();
+        m.nextAllowedAt = m.lastScanAt + 450;
+        setSlingerState(autoScan ? 'waiting-next' : 'idle');
+      } else {
+        // Skip / Rescan: clear lastScannedThumb so camera immediately scans whatever is underneath
+        m.lastScannedThumb = null;
+        m.nextAllowedAt = Date.now() + 300;
+        setSlingerState(autoScan ? 'empty' : 'idle');
+      }
+    },
+    [autoScan]
+  );
 
   const handleCardAction = (card: CardData, isFoil: boolean, qtyOverride?: number) => {
     if (scanWorkflow === 'bulk') {
       queueBulkCard(card, isFoil, qtyOverride ?? parsedBulkQty);
+      playAuditPing('exact');
+      advanceToNextCard(true);
     } else {
-      void handleSingleQuickAdd(card, isFoil);
+      void handleSingleQuickAdd(card, isFoil).then((ok) => {
+        if (ok) advanceToNextCard(true);
+      });
     }
   };
 
@@ -2440,15 +2539,18 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         document.activeElement?.tagName === 'SELECT';
       if (e.code === 'Space' && mode === 'camera' && cameraReady && canScanVisualOrOcr && !inInput) {
         e.preventDefault();
+        if (awaitingConfirmRef.current) {
+          advanceToNextCard(false);
+        }
         if (videoRef.current) void scanSourceElement(videoRef.current, false);
       } else if (e.key === 'Enter' && scanWorkflow === 'bulk' && bestMatch && !inInput) {
         e.preventDefault();
-        queueBulkCard(bestMatch, false, parsedBulkQty);
+        handleCardAction(bestMatch, false);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, mode, cameraReady, canScanVisualOrOcr, scanSourceElement, scanWorkflow, bestMatch, queueBulkCard, parsedBulkQty]);
+  }, [open, mode, cameraReady, canScanVisualOrOcr, scanSourceElement, scanWorkflow, bestMatch, advanceToNextCard, handleCardAction]);
 
   // Manual search / tweak (also supports typing "Forest BLB" or "BLB 278"!)
   const handleManualSearch = async (e: React.FormEvent) => {
@@ -2722,10 +2824,10 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           <div className="order-1 lg:order-none lg:col-span-6 lg:col-start-1 lg:row-start-1 flex flex-col gap-2.5">
             {mode === 'camera' ? (
               <>
-                {/* Live Video Stage (sized cleanly for iPhone 15 so Scan + Detected Card stay right below!) */}
+                {/* Live Video Stage (compact on mobile so Scan + Index + Detected Card + Add & Next all stay visible!) */}
                 <div
                   ref={videoStageRef}
-                  className="relative rounded-[6px] overflow-hidden bg-[#0c1b13] border-2 border-[#6e5018] h-[38dvh] min-h-[220px] max-h-[340px] sm:h-auto sm:max-h-none sm:aspect-video flex items-center justify-center shadow-inner select-none"
+                  className="relative rounded-[6px] overflow-hidden bg-[#0c1b13] border-2 border-[#6e5018] h-[30dvh] min-h-[185px] max-h-[255px] sm:h-auto sm:max-h-none sm:aspect-video flex items-center justify-center shadow-inner select-none"
                 >
                   {cameraError ? (
                     <div className="p-6 text-center space-y-3 max-w-md">
@@ -2905,6 +3007,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                             ? 'Matching art, frame & set symbol...'
                             : 'Matching card...'}
                         </div>
+                      ) : awaitingConfirm && bestMatch ? (
+                        <div className="pointer-events-none absolute top-2.5 left-2.5 px-2.5 py-1 rounded-[2px] border text-[11px] font-arena font-bold flex items-center gap-1.5 shadow bg-[#c9a24a] border-[#fff0b8] text-[#2a1c0d]">
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Card Ready — Tap Add &amp; Next</span>
+                        </div>
                       ) : autoScan && slingerState !== 'idle' ? (
                         <div
                           className={`pointer-events-none absolute top-2.5 left-2.5 px-2.5 py-1 rounded-[2px] border text-[11px] font-arena font-bold flex items-center gap-1.5 shadow ${
@@ -2920,16 +3027,16 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                           {slingerState === 'waiting-next' ? (
                             <>
                               <Check className="w-3.5 h-3.5" />
-                              <span>Locked ✓ — slide next card</span>
+                              <span>Ready — slide next card</span>
                             </>
                           ) : slingerState === 'moving' ? (
-                            <span>Card sliding…</span>
+                            <span>Card moving…</span>
                           ) : slingerState === 'settling' ? (
                             <span>Focusing…</span>
                           ) : slingerState === 'unclear' ? (
                             <span>Glare / unclear — nudge or tap SCAN</span>
                           ) : (
-                            <span>Slide card into tray…</span>
+                            <span>Auto-scan ready — show card…</span>
                           )}
                         </div>
                       ) : null}
@@ -2937,16 +3044,19 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                   )}
                 </div>
 
-                {/* Big Thumb-Friendly Primary Scan Bar RIGHT below the viewfinder */}
-                <div className="flex items-center gap-2">
+                {/* Big Thumb-Friendly Primary Action Bar: SCAN + AUTO + DEDICATED INDEX + LIGHT */}
+                <div className="flex items-center gap-1.5 sm:gap-2">
                   <button
                     type="button"
                     onClick={() => {
                       unlockAudio();
+                      if (awaitingConfirmRef.current) {
+                        advanceToNextCard(false);
+                      }
                       if (videoRef.current) void scanSourceElement(videoRef.current, false);
                     }}
                     disabled={!cameraReady || !canScanVisualOrOcr || scanning}
-                    className="flex-1 arena-btn-primary py-3 sm:py-2.5 px-4 text-sm sm:text-xs flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45"
+                    className="flex-1 arena-btn-primary py-3 sm:py-2.5 px-3 text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
                   >
                     {scanning ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
@@ -2954,8 +3064,45 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                       <ScanLine className="w-4 h-4" />
                     )}
                     <span>
-                      {scanning ? 'SCANNING...' : 'SCAN CARD'}
-                      <span className="hidden sm:inline"> (SPACE)</span>
+                      {scanning ? 'SCANNING…' : awaitingConfirm ? 'RESCAN' : 'SCAN'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      unlockAudio();
+                      setAutoScan((v) => !v);
+                    }}
+                    disabled={!cameraReady || !canScanVisualOrOcr}
+                    title="Auto-detect each card automatically, then pause until you tap Add & Next"
+                    className={`px-3 py-3 sm:py-2.5 text-xs flex items-center justify-center gap-1 cursor-pointer shrink-0 disabled:opacity-40 ${
+                      autoScan ? 'arena-btn-pink' : 'arena-btn-secondary'
+                    }`}
+                  >
+                    {autoScan ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                    <span>{autoScan ? 'Auto: ON' : 'Auto: OFF'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setIndexDrawerOpen((v) => !v)}
+                    title="Index a Magic set locally for instant exact-printing visual matching"
+                    className={`px-3 py-3 sm:py-2.5 text-xs flex items-center justify-center gap-1.5 cursor-pointer shrink-0 ${
+                      indexingState || indexDrawerOpen ? 'arena-btn-cyan' : 'arena-btn-secondary'
+                    }`}
+                  >
+                    {indexingState ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Database className="w-3.5 h-3.5 text-[#f3dc8f]" />
+                    )}
+                    <span>
+                      {indexingState
+                        ? `${indexingState.setCode} ${indexingState.done}/${indexingState.total || '…'}`
+                        : mossStats.totalCards > 0
+                          ? `Index (${mossStats.totalCards})`
+                          : 'Index'}
                     </span>
                   </button>
 
@@ -2965,117 +3112,218 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                       onClick={() => void toggleTorch()}
                       disabled={!cameraReady}
                       title={torchOn ? 'Turn phone flashlight OFF' : 'Turn phone flashlight ON for clearer jig scans'}
-                      className={`px-3 py-3 sm:py-2.5 text-xs flex items-center justify-center gap-1 cursor-pointer shrink-0 disabled:opacity-40 ${
+                      className={`px-2.5 py-3 sm:py-2.5 text-xs flex items-center justify-center gap-1 cursor-pointer shrink-0 disabled:opacity-40 ${
                         torchOn ? 'arena-btn-cyan' : 'arena-btn-secondary'
                       }`}
                     >
                       <Flashlight className="w-4 h-4" />
-                      <span className="hidden sm:inline">{torchOn ? 'Light On' : 'Light'}</span>
+                      <span className="hidden sm:inline">{torchOn ? 'On' : 'Light'}</span>
+                    </button>
+                  )}
+                </div>
+
+                {/* Dedicated Mobile-Friendly Visual Set Indexing Panel (1 tap from primary bar!) */}
+                {(indexDrawerOpen || Boolean(indexingState)) && (
+                  <div className="parch-inset p-3 space-y-2 border-2 border-[#2b5276]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-arena text-[11px] font-bold uppercase tracking-wider text-[#1d3c5c] flex items-center gap-1.5">
+                        <Database className="w-3.5 h-3.5 text-[#2b5276]" />
+                        VISUAL SET INDEX ({mossStats.totalCards} cards cached)
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {mossStats.totalCards > 0 && !indexingState && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await clearMossHashDb();
+                              await refreshMossStats();
+                            }}
+                            className="text-[11px] font-bold text-[#9e2a1e] hover:underline cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setIndexDrawerOpen(false)}
+                          className="p-0.5 text-[#5a4325] hover:text-black cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={indexSetInput}
+                        onChange={(e) => {
+                          setIndexSetInput(e.target.value.toUpperCase().slice(0, 6));
+                          setIndexError(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleIndexSetIntoMossDb();
+                          }
+                        }}
+                        placeholder={
+                          preferredSet || lastDetectedSet
+                            ? `Set code (e.g. ${preferredSet || lastDetectedSet})`
+                            : 'Set code (e.g. BLB, EOC, FDN, MH3)'
+                        }
+                        className="parch-input flex-1 px-2.5 py-2 text-xs font-mono-num font-bold uppercase"
+                        disabled={Boolean(indexingState)}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleIndexSetIntoMossDb()}
+                        disabled={Boolean(indexingState)}
+                        className="arena-btn-cyan px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-50"
+                      >
+                        {indexingState ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Database className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {indexingState
+                            ? `${indexingState.done}/${indexingState.total || '…'}`
+                            : 'INDEX SET'}
+                        </span>
+                      </button>
+                    </div>
+
+                    {lastDetectedSet && !indexingState && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span className="text-[#5a4325]">Quick index:</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIndexSetInput(lastDetectedSet);
+                            void handleIndexSetIntoMossDb(lastDetectedSet);
+                          }}
+                          className="px-2 py-0.5 rounded-[2px] bg-[#dce8f5] hover:bg-[#c5dcf2] border border-[#2b5276] text-[#1d3c5c] font-mono-num font-bold cursor-pointer"
+                        >
+                          Index {lastDetectedSet}
+                        </button>
+                        {mossStats.sets.length > 0 && (
+                          <span className="text-[#5a4325] font-mono-num truncate">
+                            Cached:{' '}
+                            {mossStats.sets
+                              .slice(0, 5)
+                              .map((s) => `${s.code}(${s.count})`)
+                              .join(', ')}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {indexingState && indexingState.total > 0 && (
+                      <div className="w-full h-2 rounded-full bg-[#dec792] overflow-hidden">
+                        <div
+                          className="h-full bg-[#2f6e3a] transition-all duration-150"
+                          style={{
+                            width: `${Math.min(100, Math.round((indexingState.done / indexingState.total) * 100))}%`,
+                          }}
+                        />
+                      </div>
+                    )}
+                    {indexError && (
+                      <div className="text-[11px] font-semibold text-[#9e2a1e]">{indexError}</div>
+                    )}
+                  </div>
+                )}
+
+                {/* Compact Single-Row Scrollable Quick Toggles (mobile friendly, zero clutter) */}
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                  <button
+                    type="button"
+                    onClick={() => (cropEditMode ? setCropEditMode(false) : startCustomCrop())}
+                    className={`px-2.5 py-1.5 sm:py-1 rounded-[3px] text-[11px] font-arena font-bold flex items-center gap-1 border cursor-pointer transition-colors shrink-0 ${
+                      cropEditMode
+                        ? 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
+                        : calibration.customCardBox
+                          ? 'bg-[#1d4a25] text-white border-[#9fe0a8]'
+                          : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f] hover:bg-[#fff7df]'
+                    }`}
+                    title="Drag 4 touch handles directly on the camera preview to lock an exact custom crop for your jig"
+                  >
+                    <Crop className="w-3.5 h-3.5" />
+                    <span>
+                      {cropEditMode
+                        ? 'Done Crop ✓'
+                        : calibration.customCardBox
+                          ? 'Edit Crop'
+                          : 'Crop'}
+                    </span>
+                  </button>
+
+                  {calibration.customCardBox && (
+                    <button
+                      type="button"
+                      onClick={clearCustomCrop}
+                      className="px-2 py-1.5 sm:py-1 rounded-[3px] text-[10px] font-bold text-[#9e2a1e] bg-[#f8d7d0] border border-[#9e2a1e]/50 cursor-pointer shrink-0"
+                      title="Clear custom touch crop and return to Auto-Detect"
+                    >
+                      Auto
                     </button>
                   )}
 
                   <button
                     type="button"
-                    onClick={() => {
-                      unlockAudio();
-                      setAutoScan((v) => !v);
-                    }}
-                    disabled={!cameraReady || !canScanVisualOrOcr}
-                    title="Motion-gated Card Slinger mode: waits for each card to stop moving, scans once, pings, then waits for the next card"
-                    className={`px-3.5 py-3 sm:py-2.5 text-xs flex items-center justify-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-40 ${
-                      autoScan ? 'arena-btn-pink' : 'arena-btn-secondary'
+                    onClick={() => updateCalibration({ sleeveMode: !calibration.sleeveMode })}
+                    className={`px-2.5 py-1.5 sm:py-1 rounded-[3px] text-[11px] font-arena font-bold flex items-center gap-1 border cursor-pointer transition-colors shrink-0 ${
+                      calibration.sleeveMode
+                        ? 'bg-[#2b5276] text-white border-[#9cc7ea]'
+                        : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f] hover:bg-[#fff7df]'
+                    }`}
+                    title="Compensate for card sleeves (inward rim trim + anti-glare OCR processing)"
+                  >
+                    <Shield className="w-3.5 h-3.5" />
+                    <span>Sleeved: {calibration.sleeveMode ? 'ON' : 'OFF'}</span>
+                  </button>
+
+                  {!isDeckValidateMode && scanWorkflow === 'bulk' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        unlockAudio();
+                        setQuickSling((v) => {
+                          const next = !v;
+                          if (next && awaitingConfirmRef.current) {
+                            advanceToNextCard(false);
+                          }
+                          return next;
+                        });
+                      }}
+                      className={`px-2.5 py-1.5 sm:py-1 rounded-[3px] text-[11px] font-arena font-bold flex items-center gap-1 border cursor-pointer transition-colors shrink-0 ${
+                        quickSling
+                          ? 'bg-[#2f6e3a] text-white border-[#9fe0a8]'
+                          : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f] hover:bg-[#fff7df]'
+                      }`}
+                      title="OFF (Recommended): Scan automatically and wait for your tap before adding 1 card at a time. ON: Hands-free auto-add."
+                    >
+                      <Zap className="w-3.5 h-3.5" />
+                      <span>{quickSling ? 'Hands-Free: ON' : 'Tap-to-Add ✓'}</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setCalibOpen((v) => !v)}
+                    className={`px-2.5 py-1.5 sm:py-1 rounded-[3px] text-[11px] font-arena font-bold flex items-center gap-1 border cursor-pointer transition-colors shrink-0 ${
+                      calibOpen
+                        ? 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
+                        : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f] hover:bg-[#fff7df]'
                     }`}
                   >
-                    {autoScan ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                    <span>{autoScan ? 'Stop' : 'Slinger'}</span>
+                    <Sliders className="w-3.5 h-3.5" />
+                    <span>{calibration.calibratedAt ? 'Calibrated ✓' : 'Calibrate'}</span>
                   </button>
-                </div>
-
-                {/* Quick Jig Toggles: Custom Touch Crop + Sleeved Cards + Quick Sling + Calibrate */}
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => (cropEditMode ? setCropEditMode(false) : startCustomCrop())}
-                      className={`px-2.5 py-1 rounded-[3px] text-[11px] font-arena font-bold flex items-center gap-1 border cursor-pointer transition-colors ${
-                        cropEditMode
-                          ? 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
-                          : calibration.customCardBox
-                            ? 'bg-[#1d4a25] text-white border-[#9fe0a8]'
-                            : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f] hover:bg-[#fff7df]'
-                      }`}
-                      title="Drag 4 touch handles directly on the camera preview to lock an exact custom crop for your jig"
-                    >
-                      <Crop className="w-3.5 h-3.5" />
-                      <span>
-                        {cropEditMode
-                          ? 'Done Cropping ✓'
-                          : calibration.customCardBox
-                            ? 'Edit Crop'
-                            : 'Touch Crop'}
-                      </span>
-                    </button>
-
-                    {calibration.customCardBox && (
-                      <button
-                        type="button"
-                        onClick={clearCustomCrop}
-                        className="px-2 py-1 rounded-[3px] text-[10px] font-bold text-[#9e2a1e] bg-[#f8d7d0] border border-[#9e2a1e]/50 cursor-pointer"
-                        title="Clear custom touch crop and return to Auto-Detect"
-                      >
-                        Auto
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() => updateCalibration({ sleeveMode: !calibration.sleeveMode })}
-                      className={`px-2.5 py-1 rounded-[3px] text-[11px] font-arena font-bold flex items-center gap-1 border cursor-pointer transition-colors ${
-                        calibration.sleeveMode
-                          ? 'bg-[#2b5276] text-white border-[#9cc7ea]'
-                          : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f] hover:bg-[#fff7df]'
-                      }`}
-                      title="Compensate for card sleeves (inward rim trim + anti-glare OCR processing)"
-                    >
-                      <Shield className="w-3.5 h-3.5" />
-                      <span>Sleeved: {calibration.sleeveMode ? 'ON' : 'OFF'}</span>
-                    </button>
-
-                    {!isDeckValidateMode && scanWorkflow === 'bulk' && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          unlockAudio();
-                          setQuickSling((v) => !v);
-                        }}
-                        className={`px-2.5 py-1 rounded-[3px] text-[11px] font-arena font-bold flex items-center gap-1 border cursor-pointer transition-colors ${
-                          quickSling
-                            ? 'bg-[#2f6e3a] text-white border-[#9fe0a8]'
-                            : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f] hover:bg-[#fff7df]'
-                        }`}
-                        title="In Slinger mode, automatically add verified cards +1 to Bulk Queue with a ping sound"
-                      >
-                        <Zap className="w-3.5 h-3.5" />
-                        <span>Auto-Queue: {quickSling ? 'ON' : 'OFF'}</span>
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() => setCalibOpen((v) => !v)}
-                      className={`px-2.5 py-1 rounded-[3px] text-[11px] font-arena font-bold flex items-center gap-1 border cursor-pointer transition-colors ${
-                        calibOpen
-                          ? 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
-                          : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f] hover:bg-[#fff7df]'
-                      }`}
-                    >
-                      <Sliders className="w-3.5 h-3.5" />
-                      <span>{calibration.calibratedAt ? 'Calibrated ✓' : 'Calibrate'}</span>
-                    </button>
-                  </div>
 
                   {!ocrReady && !canScanVisualOrOcr && (
-                    <span className="text-[11px] text-[#8a5a14] font-semibold">{ocrStatus}</span>
+                    <span className="text-[11px] text-[#8a5a14] font-semibold shrink-0">{ocrStatus}</span>
                   )}
                 </div>
 
@@ -4236,11 +4484,17 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               );
             })()}
 
-            {/* Best Match Panel */}
-            <div className="parch-inset p-3.5 space-y-3 border-2 border-[#a9874f]">
+            {/* Best Match Panel (Mobile-First Horizontal Card + Huge Thumb Confirm & Next Buttons) */}
+            <div
+              className={`parch-inset p-3 sm:p-3.5 space-y-2.5 border-2 transition-colors ${
+                awaitingConfirm && bestMatch
+                  ? 'border-[#2f6e3a] ring-2 ring-[#2f6e3a]/35 bg-[#f9f4df]'
+                  : 'border-[#a9874f]'
+              }`}
+            >
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#a9874f]/60 pb-1.5">
                 <span className="font-arena text-xs font-bold tracking-wider text-[#4a2c0c] flex items-center gap-1.5">
-                  DETECTED CARD
+                  {awaitingConfirm && bestMatch ? 'READY TO ADD' : 'DETECTED CARD'}
                   {isLandMode && (
                     <span className="px-1.5 py-0.5 rounded-[2px] text-[9px] bg-[#2f6e3a] text-white">
                       BASIC LAND
@@ -4248,7 +4502,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                   )}
                 </span>
                 {bestReason && (
-                  <span className="text-[10px] sm:text-[11px] px-2 py-0.5 rounded-[2px] bg-[#e3edf7] border border-[#2b5276] text-[#1d3c5c] font-semibold truncate max-w-[210px] sm:max-w-[260px]">
+                  <span className="text-[10px] sm:text-[11px] px-2 py-0.5 rounded-[2px] bg-[#e3edf7] border border-[#2b5276] text-[#1d3c5c] font-semibold truncate max-w-[180px] sm:max-w-[260px]">
                     {bestReason}
                   </span>
                 )}
@@ -4262,11 +4516,12 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               )}
 
               {bestMatch ? (
-                <div className="flex flex-col sm:flex-row gap-3.5">
-                  <div className="flex flex-col items-center sm:items-start shrink-0">
+                <div className="space-y-2.5">
+                  {/* Compact Horizontal Card Header (stays sleek & thumb-friendly on phones!) */}
+                  <div className="flex flex-row items-start gap-3">
                     <div
-                      onClick={() => onInspectCard(bestMatch, 'printings')}
-                      className="w-44 sm:w-32 rounded-xl overflow-hidden aspect-[488/680] border-2 border-[#5c4318] shadow-md cursor-pointer hover:border-[#c9a24a] transition-colors"
+                      onClick={() => onInspectCard(bestMatch, 'details')}
+                      className="w-20 sm:w-28 rounded-lg overflow-hidden aspect-[488/680] border-2 border-[#5c4318] shadow-md cursor-pointer hover:border-[#c9a24a] transition-colors shrink-0"
                     >
                       {bestMatch.imageNormal ? (
                         <img
@@ -4275,183 +4530,190 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                           className="w-full h-full object-cover"
                         />
                       ) : (
-                        <div className="w-full h-full bg-[#1f130a] text-[#f3dc8f] flex items-center justify-center p-2 text-center text-xs font-bold">
+                        <div className="w-full h-full bg-[#1f130a] text-[#f3dc8f] flex items-center justify-center p-1.5 text-center text-[10px] font-bold">
                           {bestMatch.name}
                         </div>
                       )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => onInspectCard(bestMatch, 'printings')}
-                      className="mt-1 text-[11px] font-semibold text-[#2b5276] hover:underline cursor-pointer"
-                    >
-                      Tap to inspect / printings
-                    </button>
-                  </div>
 
-                  <div className="flex-1 min-w-0 flex flex-col justify-between gap-2.5">
-                    <div className="text-center sm:text-left">
-                      <div className="font-arena font-black text-lg sm:text-base text-[#2a1606] leading-snug">
+                    <div className="flex-1 min-w-0 space-y-1.5">
+                      <div className="font-arena font-black text-base sm:text-lg text-[#2a1606] leading-tight">
                         {bestMatch.name}
                       </div>
-                      <div className="flex flex-wrap items-center justify-center sm:justify-start gap-1.5 mt-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="plaque-gilt px-2 py-0.5 text-[11px] font-mono-num font-bold uppercase">
                           {bestMatch.setCode} #{bestMatch.collectorNumber}
                         </span>
                         <span className="px-2 py-0.5 rounded-[2px] bg-[#dff2e1] border border-[#2f6e3a] text-[#1d4a25] text-xs font-mono-num font-bold">
                           {formatUsd(bestMatch.priceUsd ?? bestMatch.priceUsdFoil)}
                         </span>
-                        <span className="px-2 py-0.5 rounded-[2px] bg-[#fbf3dc] border border-[#a9874f] text-[#4a2c0c] text-xs font-mono-num">
-                          Owned: <strong>{getOwnershipSummary(bestMatch, collection).anyPrintingTotal}</strong>
+                        <span className="px-2 py-0.5 rounded-[2px] bg-[#fbf3dc] border border-[#a9874f] text-[#4a2c0c] text-[11px] font-mono-num">
+                          Own: <strong>{getOwnershipSummary(bestMatch, collection).anyPrintingTotal}</strong>
                         </span>
                       </div>
-                      <div className="text-xs text-[#5a4325] mt-1 truncate">
+                      <div className="text-[11px] text-[#5a4325] truncate">
                         {bestMatch.setName}
                         {bestMatch.artist ? ` • ${bestMatch.artist}` : ''}
                       </div>
+
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => onInspectCard(bestMatch, 'printings')}
+                          className="text-[11px] font-semibold text-[#2b5276] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Eye className="w-3 h-3" />
+                          Switch Printing
+                        </button>
+                      </div>
                     </div>
+                  </div>
 
-                    <div className="space-y-1.5">
-                      {/* In Single Card Mode: per-card Paid Cost input (resets for each new card!) */}
-                      {scanWorkflow === 'single' && (
-                        <>
-                          <div className="flex items-center gap-1">
-                            <div className="relative flex-1">
-                              <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] font-mono-num font-bold text-[#5a4325]">
-                                $
-                              </span>
-                              <input
-                                type="number"
-                                min="0"
-                                step="0.01"
-                                disabled={scanUseMarket}
-                                value={scanUseMarket ? '' : scanPaidInput}
-                                onChange={(e) => {
-                                  setScanPaidInput(e.target.value);
-                                  setScanPaidError(null);
-                                }}
-                                placeholder={scanUseMarket ? 'Auto: Market' : 'Paid for this card *'}
-                                className={`parch-input w-full pl-5 pr-1.5 py-1 text-xs font-mono-num font-bold ${
-                                  scanPaidError ? 'ring-2 ring-[#9e2a1e]' : ''
-                                }`}
-                              />
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setScanUseMarket(false);
-                                setScanPaidInput('0');
-                                setScanPaidError(null);
-                              }}
-                              className="px-1.5 py-1 rounded-[2px] border border-[#a9874f] bg-[#ead9b1] hover:bg-[#dec792] text-[10px] font-bold text-[#2a1c0d] cursor-pointer shrink-0"
-                            >
-                              $0
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setScanUseMarket((v) => !v);
-                                setScanPaidError(null);
-                              }}
-                              className={`px-1.5 py-1 rounded-[2px] border text-[10px] font-bold cursor-pointer shrink-0 ${
-                                scanUseMarket
-                                  ? 'bg-[#2b5276] border-[#1d3c5c] text-white'
-                                  : 'bg-[#dce8f5] border-[#2b5276] text-[#1d3c5c]'
-                              }`}
-                            >
-                              Mkt
-                            </button>
-                          </div>
-                          {scanPaidError && (
-                            <div className="text-[10px] font-semibold text-[#9e2a1e]">{scanPaidError}</div>
-                          )}
-                        </>
-                      )}
-
-                      {/* In Bulk Lot Mode: Queue X copies at once (great for stacks of identical Basic Lands!) */}
-                      {scanWorkflow === 'bulk' && (
-                        <div className="flex flex-wrap items-center gap-1">
-                          <span className="text-[10px] font-arena font-bold uppercase tracking-wider text-[#4a2c0c] mr-0.5">
-                            QTY:
+                  {/* Single Card Mode Paid Input */}
+                  {scanWorkflow === 'single' && (
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-1.5">
+                        <div className="relative flex-1">
+                          <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs font-mono-num font-bold text-[#5a4325]">
+                            $
                           </span>
                           <input
                             type="number"
-                            min="1"
-                            max="999"
-                            value={bulkQtyInput}
-                            onChange={(e) => setBulkQtyInput(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && bestMatch) {
-                                e.preventDefault();
-                                handleCardAction(bestMatch, false);
-                              }
+                            min="0"
+                            step="0.01"
+                            disabled={scanUseMarket}
+                            value={scanUseMarket ? '' : scanPaidInput}
+                            onChange={(e) => {
+                              setScanPaidInput(e.target.value);
+                              setScanPaidError(null);
                             }}
-                            className="parch-input w-14 px-1.5 py-0.5 text-xs font-mono-num font-bold text-center"
-                            title="How many copies of this exact printing to queue at once"
+                            placeholder={scanUseMarket ? 'Auto: Market' : 'Paid for this card *'}
+                            className={`parch-input w-full pl-6 pr-2 py-2 sm:py-1 text-xs font-mono-num font-bold ${
+                              scanPaidError ? 'ring-2 ring-[#9e2a1e]' : ''
+                            }`}
                           />
-                          {[1, 4, 5, 10, 20].map((preset) => (
-                            <button
-                              key={preset}
-                              type="button"
-                              onClick={() => setBulkQtyInput(String(preset))}
-                              className={`px-1.5 py-0.5 rounded-[2px] border text-[10px] font-mono-num font-bold cursor-pointer ${
-                                parsedBulkQty === preset
-                                  ? 'bg-[#c9a24a] border-[#5a4012] text-[#2a1c0d]'
-                                  : 'bg-[#ead9b1] hover:bg-[#dec792] border-[#a9874f] text-[#4a2c0c]'
-                              }`}
-                            >
-                              ×{preset}
-                            </button>
-                          ))}
                         </div>
-                      )}
-
-                      <div className="flex gap-2">
                         <button
                           type="button"
-                          onClick={() => handleCardAction(bestMatch, false)}
-                          className="flex-1 arena-btn-primary py-3 sm:py-2 text-sm sm:text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                          onClick={() => {
+                            setScanUseMarket(false);
+                            setScanPaidInput('0');
+                            setScanPaidError(null);
+                          }}
+                          className="px-2.5 py-2 sm:py-1 rounded-[2px] border border-[#a9874f] bg-[#ead9b1] hover:bg-[#dec792] text-xs font-bold text-[#2a1c0d] cursor-pointer shrink-0"
                         >
-                          {justAddedId === `${bestMatch.id}-n` ? (
-                            <Check className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                          ) : (
-                            <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                          )}
-                          {isDeckBuildMode
-                            ? `ADD TO DECK (+${parsedBulkQty})`
-                            : scanWorkflow === 'bulk'
-                              ? `ADD TO STACK (+${parsedBulkQty})`
-                              : 'ADD TO COLLECTION'}
+                          $0
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleCardAction(bestMatch, true)}
-                          className="arena-btn-secondary px-4 sm:px-3 py-3 sm:py-2 text-sm sm:text-xs flex items-center justify-center gap-1 cursor-pointer shrink-0"
+                          onClick={() => {
+                            setScanUseMarket((v) => !v);
+                            setScanPaidError(null);
+                          }}
+                          className={`px-2.5 py-2 sm:py-1 rounded-[2px] border text-xs font-bold cursor-pointer shrink-0 ${
+                            scanUseMarket
+                              ? 'bg-[#2b5276] border-[#1d3c5c] text-white'
+                              : 'bg-[#dce8f5] border-[#2b5276] text-[#1d3c5c]'
+                          }`}
                         >
-                          <Sparkles className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-[#f3dc8f]" />
-                          {scanWorkflow === 'bulk' && parsedBulkQty > 1 ? `FOIL +${parsedBulkQty}` : 'FOIL'}
+                          Mkt
                         </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => onInspectCard(bestMatch, 'printings')}
-                        className="w-full arena-btn-cyan py-1 text-[11px] flex items-center justify-center gap-1.5 cursor-pointer"
-                      >
-                        <Eye className="w-3.5 h-3.5" />
-                        Open Full Printings Gallery
-                      </button>
+                      {scanPaidError && (
+                        <div className="text-[11px] font-semibold text-[#9e2a1e]">{scanPaidError}</div>
+                      )}
                     </div>
+                  )}
+
+                  {/* BIG THUMB-FRIENDLY ONE-AT-A-TIME CONFIRM & NEXT BAR */}
+                  <div className="flex items-stretch gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleCardAction(bestMatch, false)}
+                      className="flex-1 arena-btn-primary py-3.5 sm:py-2.5 px-3 text-sm sm:text-xs flex items-center justify-center gap-1.5 cursor-pointer shadow-md"
+                    >
+                      {justAddedId === `${bestMatch.id}-n` ? (
+                        <Check className="w-4 h-4" />
+                      ) : (
+                        <Plus className="w-4 h-4" />
+                      )}
+                      <span>
+                        {isDeckBuildMode
+                          ? `ADD TO DECK & NEXT${parsedBulkQty > 1 ? ` (+${parsedBulkQty})` : ''}`
+                          : scanWorkflow === 'bulk'
+                            ? `ADD & NEXT (+${parsedBulkQty})`
+                            : 'ADD & NEXT'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleCardAction(bestMatch, true)}
+                      title="Add Foil copy and move to next card"
+                      className="arena-btn-secondary px-3.5 sm:px-3 py-3.5 sm:py-2.5 text-xs flex items-center justify-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <Sparkles className="w-4 h-4 text-[#f3dc8f]" />
+                      <span>{scanWorkflow === 'bulk' && parsedBulkQty > 1 ? `★+${parsedBulkQty}` : 'FOIL'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => advanceToNextCard(false)}
+                      title="Skip this card without adding and scan next card"
+                      className="px-3 py-3.5 sm:py-2.5 rounded-[3px] border border-[#9e2a1e]/60 bg-[#f8e1dd] hover:bg-[#f2cbc4] text-[#752718] font-arena text-xs font-bold flex items-center justify-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                      <span>SKIP</span>
+                    </button>
                   </div>
+
+                  {/* Compact Bulk Qty Presets (for stacking multiples like Basic Lands) */}
+                  {scanWorkflow === 'bulk' && (
+                    <div className="flex items-center gap-1.5 pt-0.5 overflow-x-auto no-scrollbar">
+                      <span className="text-[10px] font-arena font-bold uppercase tracking-wider text-[#5a4325] shrink-0">
+                        Qty:
+                      </span>
+                      <input
+                        type="number"
+                        min="1"
+                        max="999"
+                        value={bulkQtyInput}
+                        onChange={(e) => setBulkQtyInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && bestMatch) {
+                            e.preventDefault();
+                            handleCardAction(bestMatch, false);
+                          }
+                        }}
+                        className="parch-input w-12 px-1.5 py-0.5 text-xs font-mono-num font-bold text-center shrink-0"
+                      />
+                      {[1, 2, 4, 10].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setBulkQtyInput(String(preset))}
+                          className={`px-2 py-0.5 rounded-[2px] border text-[11px] font-mono-num font-bold cursor-pointer shrink-0 ${
+                            parsedBulkQty === preset
+                              ? 'bg-[#c9a24a] border-[#5a4012] text-[#2a1c0d]'
+                              : 'bg-[#ead9b1] hover:bg-[#dec792] border-[#a9874f] text-[#4a2c0c]'
+                          }`}
+                        >
+                          ×{preset}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ) : (
-                <div className="py-7 text-center text-sm text-[#5a4325] space-y-1">
-                  <ScanLine className="w-7 h-7 mx-auto text-[#8a6518]/60" />
-                  <div>
-                    Point a card at your camera and press <strong className="text-[#2a1c0d]">Space</strong> or click{' '}
-                    <strong className="text-[#2a1c0d]">Scan</strong>.
+                <div className="py-5 sm:py-7 text-center text-sm text-[#5a4325] space-y-1">
+                  <ScanLine className="w-6 h-6 mx-auto text-[#8a6518]/70" />
+                  <div className="font-semibold text-[#2a1c0d]">
+                    {autoScan
+                      ? 'Hold a card in the frame — it will scan automatically!'
+                      : 'Hold a card in frame and tap SCAN.'}
                   </div>
                   <div className="text-xs italic">
-                    Reads title, set code, collector #, artist, and visually matches Basic Land art.
+                    Nothing is added until you tap <strong>ADD &amp; NEXT</strong> (zero double-counting).
                   </div>
                 </div>
               )}
@@ -4611,7 +4873,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
             {/* PHYSICAL DECK BUILD QUEUE (in Deck Build Mode) OR BULK LOT QUEUE (in Bulk Mode) OR SESSION HISTORY (in Single Mode) */}
             {isDeckBuildMode ? (
-              <div className="parch-inset p-3.5 space-y-2.5 flex-1 flex flex-col">
+              <div ref={bulkQueueSectionRef} className="parch-inset p-3.5 space-y-2.5 flex-1 flex flex-col">
                 <div className="flex items-center justify-between gap-2 border-b border-[#a9874f]/60 pb-1.5">
                   <span className="text-[11px] font-arena font-bold uppercase tracking-wider text-[#4a2c0c] flex items-center gap-1.5">
                     <Layers className="w-3.5 h-3.5 text-[#7a5428]" />
@@ -4931,7 +5193,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 </div>
               </div>
             ) : scanWorkflow === 'bulk' ? (
-              <div className="parch-inset p-3.5 space-y-2.5 flex-1 flex flex-col">
+              <div ref={bulkQueueSectionRef} className="parch-inset p-3.5 space-y-2.5 flex-1 flex flex-col">
                 <div className="flex items-center justify-between gap-2 border-b border-[#a9874f]/60 pb-1.5">
                   <span className="text-[11px] font-arena font-bold uppercase tracking-wider text-[#4a2c0c] flex items-center gap-1.5">
                     <Layers className="w-3.5 h-3.5 text-[#7a5428]" />
@@ -5146,6 +5408,32 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             )}
           </div>
         </div>
+
+        {/* Sticky Mobile Bottom Queue Bar (always reachable with thumb when cards are in bulk/deck stack!) */}
+        {!isDeckValidateMode && scanWorkflow === 'bulk' && bulkTotalCards > 0 && (
+          <div className="lg:hidden px-3 py-2.5 bg-[#1f130a] border-t-2 border-[#c9a24a] pb-safe flex items-center justify-between gap-2 shrink-0">
+            <div className="min-w-0 text-xs text-[#f0e4c6]">
+              <div className="font-arena font-bold text-[#f3dc8f] truncate">
+                {isDeckBuildMode
+                  ? `Deck Queue: ${existingTargetDeckCount + bulkTotalCards}/100`
+                  : `Bulk Stack: ${bulkTotalCards} card${bulkTotalCards === 1 ? '' : 's'}`}
+              </div>
+              <div className="text-[11px] font-mono-num text-[#a3f0ae]">
+                Market {formatUsd(bulkMarketTotal)}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                bulkQueueSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              }}
+              className="arena-btn-primary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              REVIEW &amp; SAVE ({bulkTotalCards})
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
