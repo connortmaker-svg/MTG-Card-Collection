@@ -815,7 +815,11 @@ export function App() {
     }));
     setSelectedDeckId(newDeck.id);
     setActiveTab('decks');
-    flashToast(`Imported "${newDeck.name}" from Archidekt!`);
+    flashToast(
+      preview.sourceUrl
+        ? `Imported "${newDeck.name}" from Archidekt!`
+        : `Imported "${newDeck.name}" from decklist!`
+    );
   };
 
   // Backup export/import

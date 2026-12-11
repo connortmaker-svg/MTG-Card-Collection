@@ -2279,6 +2279,364 @@ app.post('/api/import/archidekt', async (req, res) => {
   }
 });
 
+// ========================
+// DECKLIST TEXT IMPORTER (Moxfield, Archidekt, Arena, MTGO, ManaBox, Plain)
+// ========================
+function parseDecklistText(rawText) {
+  const lines = String(rawText || '').replace(/\r\n/g, '\n').split('\n');
+  let section = 'main'; // 'commander' | 'main' | 'maybeboard'
+  let detectedDeckName = '';
+  const parsed = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    // Comment or section header line (e.g. "// Commander", "Commander:", "SIDEBOARD:", "About", "Name ...")
+    if (/^(?:\/\/|#)\s*/.test(trimmed)) {
+      const heading = trimmed.replace(/^(?:\/\/|#)\s*/, '').trim();
+      const hLow = heading.toLowerCase();
+      if (/^commander\b|^command zone\b/.test(hLow)) {
+        section = 'commander';
+      } else if (/^maybeboard\b|^sideboard\b|^considering\b/.test(hLow)) {
+        section = 'maybeboard';
+      } else if (/^deck\b|^mainboard\b|^main\b|^creatures\b|^instants\b|^sorceries\b|^artifacts\b|^enchantments\b|^planeswalkers\b|^lands\b/.test(hLow)) {
+        section = 'main';
+      } else if (!detectedDeckName && parsed.length === 0 && heading.length > 0 && heading.length <= 80 && !/^name\b/i.test(heading)) {
+        detectedDeckName = heading;
+      }
+      continue;
+    }
+
+    const bareHeader = trimmed.replace(/:$/, '').trim().toLowerCase();
+    if (bareHeader === 'commander' || bareHeader === 'commanders' || bareHeader === 'command zone') {
+      section = 'commander';
+      continue;
+    }
+    if (bareHeader === 'sideboard' || bareHeader === 'maybeboard' || bareHeader === 'considering') {
+      section = 'maybeboard';
+      continue;
+    }
+    if (bareHeader === 'deck' || bareHeader === 'mainboard' || bareHeader === 'main' || bareHeader === 'companion') {
+      section = 'main';
+      continue;
+    }
+    if (/^about$/i.test(bareHeader)) continue;
+    const namePrefix = trimmed.match(/^name\s+(.+)$/i);
+    if (namePrefix && parsed.length === 0 && !detectedDeckName) {
+      detectedDeckName = namePrefix[1].trim();
+      continue;
+    }
+
+    let work = trimmed;
+    let isCommander = section === 'commander';
+    let isMaybeboard = section === 'maybeboard';
+    let isFoil = false;
+    let customCategory = '';
+
+    // Quantity prefix (e.g. "1 ", "1x ", "4X ")
+    let quantity = 1;
+    const qtyMatch = work.match(/^(\d+)\s*[xX]?\s+(.+)$/);
+    if (qtyMatch) {
+      quantity = Math.max(1, Math.min(99, parseInt(qtyMatch[1], 10) || 1));
+      work = qtyMatch[2].trim();
+    }
+
+    // Detect commander markers (*CMDR*, #Commander, [Commander{top}], [Commander])
+    if (/\*cmdr\*|#commander\b|\[commander(?:\{[^}]*\})?\]/i.test(work)) {
+      isCommander = true;
+      isMaybeboard = false;
+    }
+    if (/\*f\*|\*e\*|\(foil\)|\[foil\]/i.test(work)) {
+      isFoil = true;
+    }
+
+    // Extract Archidekt/Moxfield bracketed categories like [Ramp], [Maybeboard{noDeck}], [Commander{top}]
+    const catMatches = [...work.matchAll(/\[([^\]]+)\]/g)];
+    for (const m of catMatches) {
+      const rawCat = m[1].replace(/\{[^}]*\}/g, '').trim();
+      const cLow = rawCat.toLowerCase();
+      if (cLow === 'commander') {
+        isCommander = true;
+        isMaybeboard = false;
+      } else if (cLow === 'maybeboard' || cLow === 'sideboard' || cLow === 'considering') {
+        if (!isCommander) isMaybeboard = true;
+      } else if (cLow === 'foil' || cLow === 'etched') {
+        isFoil = true;
+      } else if (!/^[a-z0-9]{2,6}$/i.test(rawCat) && !customCategory) {
+        customCategory = rawCat;
+      }
+    }
+
+    // Strip foil/commander tags, color labels (^...^), hash tags, and category brackets
+    work = work
+      .replace(/\*[a-z]+\*/gi, ' ')
+      .replace(/\^[^^]+\^/g, ' ')
+      .replace(/#[^\s]+/g, ' ')
+      .replace(/\[[^\]]+\]/g, ' ')
+      .replace(/\(foil\)/gi, ' ')
+      .trim();
+
+    // Parse optional trailing "(SET) 123" or "(SET)"
+    let setCode = '';
+    let collectorNumber = '';
+    const setColMatch = work.match(/^(.*?)\s*\(([A-Za-z0-9]{2,6})\)\s*([A-Za-z0-9★\-]+)?\s*$/);
+    if (setColMatch && setColMatch[1].trim()) {
+      work = setColMatch[1].trim();
+      setCode = setColMatch[2].toLowerCase();
+      collectorNumber = (setColMatch[3] || '').trim();
+    }
+
+    // Clean stray punctuation or double spaces
+    const cardName = work.replace(/\s+/g, ' ').trim();
+    if (!cardName) continue;
+
+    parsed.push({
+      name: cardName,
+      quantity,
+      setCode,
+      collectorNumber,
+      isCommander,
+      isMaybeboard,
+      isFoil,
+      customCategory,
+    });
+  }
+
+  return { parsed, detectedDeckName };
+}
+
+app.post('/api/import/decklist', async (req, res) => {
+  try {
+    const rawText = String(req.body?.text || '');
+    const customName = String(req.body?.name || '').trim();
+    if (!rawText.trim()) {
+      return res.status(400).json({ error: 'Paste a decklist first.' });
+    }
+
+    const { parsed, detectedDeckName } = parseDecklistText(rawText);
+    if (parsed.length === 0) {
+      return res.status(400).json({ error: 'Could not find any card lines in that decklist.' });
+    }
+
+    const scryfallByExact = new Map();
+    const scryfallByName = new Map();
+
+    // 1. Resolve exact (set + collector_number) entries first when provided
+    const exactIdents = [];
+    const seenExact = new Set();
+    for (const p of parsed) {
+      if (p.setCode && p.collectorNumber) {
+        const key = `${p.setCode}|${p.collectorNumber.toLowerCase()}`;
+        if (!seenExact.has(key)) {
+          seenExact.add(key);
+          exactIdents.push({ set: p.setCode, collector_number: p.collectorNumber });
+        }
+      }
+    }
+    for (let i = 0; i < exactIdents.length; i += 75) {
+      const chunk = exactIdents.slice(i, i + 75);
+      const sfRes = await fetch('https://api.scryfall.com/cards/collection', {
+        method: 'POST',
+        headers: { ...SCRYFALL_HEADERS, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifiers: chunk }),
+      });
+      if (sfRes.ok) {
+        const sfData = await sfRes.json();
+        for (const rawCard of sfData.data || []) {
+          const norm = normalizeScryfallCard(rawCard);
+          if (!norm) continue;
+          const eKey = `${(norm.setCode || '').toLowerCase()}|${(norm.collectorNumber || '').toLowerCase()}`;
+          scryfallByExact.set(eKey, norm);
+          const nLow = norm.name.toLowerCase();
+          if (!scryfallByName.has(nLow)) scryfallByName.set(nLow, norm);
+          const front = nLow.split(' // ')[0].trim();
+          if (front && !scryfallByName.has(front)) scryfallByName.set(front, norm);
+        }
+      }
+      if (i + 75 < exactIdents.length) await delay(85);
+    }
+
+    // 2. Resolve remaining entries by exact card name (with optional set)
+    const nameIdents = [];
+    const seenNames = new Set();
+    for (const p of parsed) {
+      const eKey = p.setCode && p.collectorNumber ? `${p.setCode}|${p.collectorNumber.toLowerCase()}` : '';
+      if (eKey && scryfallByExact.has(eKey)) continue;
+      const nKey = `${p.name.toLowerCase()}|${p.setCode || ''}`;
+      if (!seenNames.has(nKey)) {
+        seenNames.add(nKey);
+        const ident = p.setCode ? { name: p.name, set: p.setCode } : { name: p.name };
+        nameIdents.push(ident);
+      }
+    }
+    for (let i = 0; i < nameIdents.length; i += 75) {
+      const chunk = nameIdents.slice(i, i + 75);
+      const sfRes = await fetch('https://api.scryfall.com/cards/collection', {
+        method: 'POST',
+        headers: { ...SCRYFALL_HEADERS, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifiers: chunk }),
+      });
+      if (sfRes.ok) {
+        const sfData = await sfRes.json();
+        for (const rawCard of sfData.data || []) {
+          const norm = normalizeScryfallCard(rawCard);
+          if (!norm) continue;
+          const setKey = `${norm.name.toLowerCase()}|${(norm.setCode || '').toLowerCase()}`;
+          scryfallByExact.set(setKey, norm);
+          const nLow = norm.name.toLowerCase();
+          if (!scryfallByName.has(nLow)) scryfallByName.set(nLow, norm);
+          const front = nLow.split(' // ')[0].trim();
+          if (front && !scryfallByName.has(front)) scryfallByName.set(front, norm);
+        }
+      }
+      if (i + 75 < nameIdents.length) await delay(85);
+    }
+
+    // 3. Fallback: any card whose set+name didn't match gets retried by bare name (and fuzzy lookup for typos)
+    const fallbackBareNames = [];
+    const seenBare = new Set();
+    for (const p of parsed) {
+      const eKey = p.setCode && p.collectorNumber ? `${p.setCode}|${p.collectorNumber.toLowerCase()}` : '';
+      const setNameKey = p.setCode ? `${p.name.toLowerCase()}|${p.setCode}` : '';
+      const nLow = p.name.toLowerCase();
+      const frontLow = nLow.split(' // ')[0].trim();
+      if (
+        (eKey && scryfallByExact.has(eKey)) ||
+        (setNameKey && scryfallByExact.has(setNameKey)) ||
+        scryfallByName.has(nLow) ||
+        scryfallByName.has(frontLow)
+      ) {
+        continue;
+      }
+      if (!seenBare.has(nLow)) {
+        seenBare.add(nLow);
+        fallbackBareNames.push(p.name);
+      }
+    }
+    for (let i = 0; i < fallbackBareNames.length; i += 75) {
+      const chunk = fallbackBareNames.slice(i, i + 75).map((name) => ({ name }));
+      const sfRes = await fetch('https://api.scryfall.com/cards/collection', {
+        method: 'POST',
+        headers: { ...SCRYFALL_HEADERS, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifiers: chunk }),
+      });
+      if (sfRes.ok) {
+        const sfData = await sfRes.json();
+        for (const rawCard of sfData.data || []) {
+          const norm = normalizeScryfallCard(rawCard);
+          if (!norm) continue;
+          const nLow = norm.name.toLowerCase();
+          scryfallByName.set(nLow, norm);
+          const front = nLow.split(' // ')[0].trim();
+          if (front) scryfallByName.set(front, norm);
+        }
+      }
+      if (i + 75 < fallbackBareNames.length) await delay(85);
+    }
+
+    // Apply Archidekt Card Kingdom prices for consistency
+    const allResolved = new Map();
+    for (const c of [...scryfallByExact.values(), ...scryfallByName.values()]) {
+      allResolved.set(c.id, c);
+    }
+    const uids = [...allResolved.keys()];
+    const now = Date.now();
+    const missingMeta = uids.filter((uid) => {
+      const cached = archidektMetaCache[uid];
+      return !cached || now - (cached.fetchedAt || 0) > ARCHIDEKT_META_TTL_MS;
+    });
+    if (missingMeta.length > 0) {
+      await fetchArchidektMetaForUids(missingMeta).catch(() => {});
+    }
+    for (const [uid, cardObj] of allResolved.entries()) {
+      if (archidektMetaCache[uid]) {
+        applyArchidektPriceToCard(cardObj, archidektMetaCache[uid]);
+      }
+    }
+
+    // Build normalized DeckCardEntry list (merging duplicate exact printings in same section)
+    const deckCards = [];
+    const unresolved = [];
+    const mergedByKey = new Map();
+
+    for (const p of parsed) {
+      const eKey = p.setCode && p.collectorNumber ? `${p.setCode}|${p.collectorNumber.toLowerCase()}` : '';
+      const setNameKey = p.setCode ? `${p.name.toLowerCase()}|${p.setCode}` : '';
+      const nLow = p.name.toLowerCase();
+      const frontLow = nLow.split(' // ')[0].trim();
+      const resolved =
+        (eKey && scryfallByExact.get(eKey)) ||
+        (setNameKey && scryfallByExact.get(setNameKey)) ||
+        scryfallByName.get(nLow) ||
+        scryfallByName.get(frontLow) ||
+        null;
+
+      if (!resolved) {
+        unresolved.push(p.name);
+        continue;
+      }
+
+      const mergeKey = `${resolved.id}:${p.isCommander ? 'cmdr' : p.isMaybeboard ? 'maybe' : 'main'}:${p.isFoil ? 'foil' : 'reg'}`;
+      const existing = mergedByKey.get(mergeKey);
+      if (existing) {
+        existing.quantity += p.quantity;
+      } else {
+        const entry = {
+          card: resolved,
+          quantity: p.quantity,
+          isFoil: p.isFoil,
+          category: p.isCommander
+            ? 'Commander'
+            : p.customCategory || getPrimaryTypeLabel(resolved.typeLine),
+          isCommander: p.isCommander,
+          isMaybeboard: p.isMaybeboard,
+        };
+        mergedByKey.set(mergeKey, entry);
+        deckCards.push(entry);
+      }
+    }
+
+    // Auto-select first Commander-eligible card if none was explicitly tagged
+    const hasCommander = deckCards.some((c) => c.isCommander);
+    if (!hasCommander) {
+      const autoCmdr = deckCards.find((c) => {
+        if (c.isMaybeboard) return false;
+        const t = (c.card.typeLine || '').toLowerCase();
+        const o = (c.card.oracleText || '').toLowerCase();
+        return (t.includes('legendary') && t.includes('creature')) || o.includes('can be your commander');
+      });
+      if (autoCmdr) {
+        autoCmdr.isCommander = true;
+        autoCmdr.category = 'Commander';
+      }
+    }
+
+    const commanderCard = deckCards.find((c) => c.isCommander)?.card || deckCards[0]?.card || null;
+    const defaultName =
+      customName ||
+      detectedDeckName ||
+      (commanderCard ? `${commanderCard.name} Deck` : 'Imported Commander Deck');
+
+    res.json({
+      ok: true,
+      preview: {
+        name: defaultName,
+        description: 'Imported from pasted decklist.',
+        sourceUrl: '',
+        archidektId: '',
+        owner: '',
+        coverArt: commanderCard?.artCrop || commanderCard?.imageNormal || '',
+        cards: deckCards,
+        unresolved,
+      },
+    });
+  } catch (err) {
+    console.error('Decklist import error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ============================================================
 // ARCHIDEKT CARD METADATA & CARD KINGDOM PRICING
 // ============================================================

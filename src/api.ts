@@ -233,11 +233,17 @@ export const api = {
       body: JSON.stringify({ cards }),
     }),
 
-  // Archidekt
+  // Archidekt & Decklist Import
   previewArchidekt: (url: string) =>
     apiJson<{ ok: boolean; preview: ArchidektPreview }>('/api/import/archidekt', {
       method: 'POST',
       body: JSON.stringify({ url }),
+    }),
+
+  previewDecklistText: (text: string, name?: string) =>
+    apiJson<{ ok: boolean; preview: ArchidektPreview }>('/api/import/decklist', {
+      method: 'POST',
+      body: JSON.stringify({ text, name }),
     }),
 
   getArchidektCardMeta: (uids: string[]) =>

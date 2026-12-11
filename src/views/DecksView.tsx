@@ -28,6 +28,7 @@ import {
   Swords,
   Gift,
   Copy,
+  RefreshCw,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
@@ -70,6 +71,11 @@ const CollectionDeckBuilderModal = lazy(() =>
 const PreconDeconstructModal = lazy(() =>
   import('../components/deck/PreconDeconstructModal').then((m) => ({
     default: m.PreconDeconstructModal,
+  }))
+);
+const ArchidektSyncModal = lazy(() =>
+  import('../components/deck/ArchidektSyncModal').then((m) => ({
+    default: m.ArchidektSyncModal,
   }))
 );
 import {
@@ -461,6 +467,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
   const [actionToast, setActionToast] = useState<string | null>(null);
   const [whatIfDiffOpen, setWhatIfDiffOpen] = useState(false);
   const [archidektExportOpen, setArchidektExportOpen] = useState(false);
+  const [archidektSyncOpen, setArchidektSyncOpen] = useState(false);
   const [tokensModalOpen, setTokensModalOpen] = useState(false);
   const [combosModalOpen, setCombosModalOpen] = useState(false);
   const [optimizerModalOpen, setOptimizerModalOpen] = useState(false);
@@ -1309,15 +1316,28 @@ export const DecksView: React.FC<DecksViewProps> = ({
                 : 'Physical Deck'}
             </span>
 
-            {activeDeck.sourceUrl && (
-              <a
-                href={activeDeck.sourceUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-[2px] bg-[#dce8f5] border border-[#2b5276] text-xs font-semibold text-[#1d3c5c] hover:underline shrink-0"
-              >
-                Archidekt <ExternalLink className="w-3 h-3" />
-              </a>
+            {(activeDeck.sourceUrl || activeDeck.archidektId) && (
+              <div className="inline-flex items-center gap-1.5 shrink-0">
+                {activeDeck.sourceUrl && (
+                  <a
+                    href={activeDeck.sourceUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-[2px] bg-[#dce8f5] border border-[#2b5276] text-xs font-semibold text-[#1d3c5c] hover:underline shrink-0"
+                  >
+                    Archidekt <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setArchidektSyncOpen(true)}
+                  title="Pull latest changes from this deck's Archidekt link and review the diff before updating"
+                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-[2px] bg-[#2b5276] hover:bg-[#3a6b98] border border-[#1d3c5c] text-[11px] font-arena font-bold text-[#eef6ff] cursor-pointer shrink-0"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  SYNC ARCHIDEKT
+                </button>
+              </div>
             )}
           </div>
 
@@ -2338,6 +2358,60 @@ export const DecksView: React.FC<DecksViewProps> = ({
                 /* preview from optimizer modal */
               })
             }
+          />
+        </Suspense>
+      )}
+
+      {archidektSyncOpen && (activeDeck.sourceUrl || activeDeck.archidektId) && (
+        <Suspense fallback={null}>
+          <ArchidektSyncModal
+            open={archidektSyncOpen}
+            deck={activeDeck}
+            collection={collection}
+            onClose={() => setArchidektSyncOpen(false)}
+            onApplySync={async (preview, options) => {
+              const patch: Partial<CommanderDeck> = {
+                cards: preview.cards,
+                sourceUrl: preview.sourceUrl || activeDeck.sourceUrl,
+                archidektId: preview.archidektId || activeDeck.archidektId,
+                coverArt: preview.coverArt || activeDeck.coverArt,
+              };
+              if (options.updateName && preview.name) {
+                patch.name = preview.name;
+              }
+              await onUpdateDeck(activeDeck.id, patch);
+
+              let extraParts: string[] = [];
+              if (options.addNewToCollection && options.addedEntries.length > 0) {
+                const addedToCol = await onAddDeckToCollection({
+                  ...activeDeck,
+                  cards: options.addedEntries,
+                });
+                if (addedToCol > 0) extraParts.push(`+${addedToCol} added to Collection`);
+              } else if (options.sendMissingToWantList) {
+                const missingList: { entry: DeckCardEntry; needed: number }[] = [];
+                for (const e of preview.cards) {
+                  if (e.isMaybeboard) continue;
+                  const own = getIndexedOwnershipSummary(e.card, collectionIndex).anyPrintingTotal;
+                  const needed = Math.max(0, e.quantity - own);
+                  if (needed > 0) missingList.push({ entry: e, needed });
+                }
+                if (missingList.length > 0) {
+                  const wantAdded = await onSendMissingToWantList(activeDeck, missingList);
+                  if (wantAdded > 0) extraParts.push(`${wantAdded} sent to Want List`);
+                }
+              }
+
+              const addedTotal = options.addedEntries.reduce((s, e) => s + e.quantity, 0);
+              const diffParts: string[] = [];
+              if (addedTotal > 0) diffParts.push(`+${addedTotal} added`);
+              if (options.removedCount > 0) diffParts.push(`−${options.removedCount} removed`);
+              if (options.changedCount > 0) diffParts.push(`${options.changedCount} updated`);
+              const summary = diffParts.length > 0 ? diffParts.join(', ') : 'synced';
+              showToast(
+                `Updated from Archidekt (${summary})${extraParts.length > 0 ? ` • ${extraParts.join(', ')}` : ''}!`
+              );
+            }}
           />
         </Suspense>
       )}
