@@ -30,6 +30,8 @@ import {
   Copy,
   RefreshCw,
   TrendingUp,
+  Printer,
+  FileText,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
@@ -87,6 +89,16 @@ const CollectionUpgradesModal = lazy(() =>
 const GiveAwayDeckModal = lazy(() =>
   import('../components/deck/GiveAwayDeckModal').then((m) => ({
     default: m.GiveAwayDeckModal,
+  }))
+);
+const PrintDeckStatsCardModal = lazy(() =>
+  import('../components/deck/PrintDeckStatsCardModal').then((m) => ({
+    default: m.PrintDeckStatsCardModal,
+  }))
+);
+const UpdateWhatIfDecklistModal = lazy(() =>
+  import('../components/deck/UpdateWhatIfDecklistModal').then((m) => ({
+    default: m.UpdateWhatIfDecklistModal,
   }))
 );
 import {
@@ -493,6 +505,8 @@ export const DecksView: React.FC<DecksViewProps> = ({
   const [optimizerModalOpen, setOptimizerModalOpen] = useState(false);
   const [collectionUpgradesOpen, setCollectionUpgradesOpen] = useState(false);
   const [giveAwayModalOpen, setGiveAwayModalOpen] = useState(false);
+  const [printStatsCardOpen, setPrintStatsCardOpen] = useState(false);
+  const [updateDecklistOpen, setUpdateDecklistOpen] = useState(false);
   const [deckMenuOpen, setDeckMenuOpen] = useState(false);
   const deckMenuRef = useRef<HTMLDivElement>(null);
   const [applyWhatIfState, setApplyWhatIfState] = useState<{
@@ -1597,6 +1611,50 @@ export const DecksView: React.FC<DecksViewProps> = ({
 
                     <div className="arena-divider my-1" />
 
+                    {!isSandbox && activeDeck.cards.length > 0 && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setDeckMenuOpen(false);
+                          setPrintStatsCardOpen(true);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <Printer className="w-4 h-4 text-[#4a2c0c] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#2a1606]">
+                            Print Stats Card (2.5&quot; × 3.5&quot;)
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Sleeve-sized Bracket, Curve, Mana &amp; Salt card
+                          </div>
+                        </div>
+                      </button>
+                    )}
+
+                    {isSandbox && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setDeckMenuOpen(false);
+                          setUpdateDecklistOpen(true);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#dce8f5] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <FileText className="w-4 h-4 text-[#2b5276] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#1d3c5c]">
+                            Update From Decklist
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Paste or edit a text decklist to change cards
+                          </div>
+                        </div>
+                      </button>
+                    )}
+
                     {activeDeck.cards.length > 0 && (
                       <button
                         type="button"
@@ -2534,6 +2592,40 @@ export const DecksView: React.FC<DecksViewProps> = ({
             onClose={() => setGiveAwayModalOpen(false)}
             onConfirmGiveAway={async (targetDeck) => {
               await onGiveAwayDeck(targetDeck);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {printStatsCardOpen && !isSandbox && deckStats && (
+        <Suspense fallback={null}>
+          <PrintDeckStatsCardModal
+            open={printStatsCardOpen}
+            deck={activeDeck}
+            deckStats={deckStats}
+            onClose={() => setPrintStatsCardOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      {updateDecklistOpen && isSandbox && (
+        <Suspense fallback={null}>
+          <UpdateWhatIfDecklistModal
+            open={updateDecklistOpen}
+            deck={activeDeck}
+            collection={collection}
+            onClose={() => setUpdateDecklistOpen(false)}
+            onApplyCards={async (nextCards, summary) => {
+              await onUpdateDeck(activeDeck.id, { cards: nextCards });
+              const parts: string[] = [];
+              if (summary.addedTotal > 0) parts.push(`+${summary.addedTotal} added`);
+              if (summary.removedTotal > 0) parts.push(`−${summary.removedTotal} removed`);
+              if (summary.changedCount > 0) parts.push(`${summary.changedCount} qty updated`);
+              showToast(
+                parts.length > 0
+                  ? `Updated What-If deck (${parts.join(', ')})!`
+                  : 'What-If decklist updated!'
+              );
             }}
           />
         </Suspense>
