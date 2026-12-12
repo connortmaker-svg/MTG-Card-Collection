@@ -29,6 +29,7 @@ import {
   Gift,
   Copy,
   RefreshCw,
+  TrendingUp,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
@@ -78,6 +79,16 @@ const ArchidektSyncModal = lazy(() =>
     default: m.ArchidektSyncModal,
   }))
 );
+const CollectionUpgradesModal = lazy(() =>
+  import('../components/deck/CollectionUpgradesModal').then((m) => ({
+    default: m.CollectionUpgradesModal,
+  }))
+);
+const GiveAwayDeckModal = lazy(() =>
+  import('../components/deck/GiveAwayDeckModal').then((m) => ({
+    default: m.GiveAwayDeckModal,
+  }))
+);
 import {
   allowsMultipleCopies,
   buildCollectionIndex,
@@ -121,6 +132,12 @@ interface DecksViewProps {
   ) => void;
   onUpdateDeck: (deckId: string, patch: Partial<CommanderDeck>) => Promise<void>;
   onDeleteDeck: (deckId: string) => Promise<void>;
+  onGiveAwayDeck: (deck: CommanderDeck) => Promise<void>;
+  onCreateWhatIfWithSwaps: (
+    sourceDeck: CommanderDeck,
+    swaps: { addCard: CardData; cutEntry: DeckCardEntry | null }[]
+  ) => Promise<CommanderDeck>;
+  onOpenDeckbuilder?: () => void;
   onOpenArchidektImport: () => void;
   onInspectCard: (card: CardData, tab?: 'details' | 'printings') => void;
   onInspectDeckCard: (card: CardData, tab: 'details' | 'printings', onSwap: (newCard: CardData) => void) => void;
@@ -443,6 +460,9 @@ export const DecksView: React.FC<DecksViewProps> = ({
   onFinalizedPreconVault,
   onUpdateDeck,
   onDeleteDeck,
+  onGiveAwayDeck,
+  onCreateWhatIfWithSwaps,
+  onOpenDeckbuilder,
   onOpenArchidektImport,
   onInspectCard,
   onInspectDeckCard,
@@ -471,6 +491,8 @@ export const DecksView: React.FC<DecksViewProps> = ({
   const [tokensModalOpen, setTokensModalOpen] = useState(false);
   const [combosModalOpen, setCombosModalOpen] = useState(false);
   const [optimizerModalOpen, setOptimizerModalOpen] = useState(false);
+  const [collectionUpgradesOpen, setCollectionUpgradesOpen] = useState(false);
+  const [giveAwayModalOpen, setGiveAwayModalOpen] = useState(false);
   const [deckMenuOpen, setDeckMenuOpen] = useState(false);
   const deckMenuRef = useRef<HTMLDivElement>(null);
   const [applyWhatIfState, setApplyWhatIfState] = useState<{
@@ -1140,6 +1162,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
           }}
           onDeleteDeck={onDeleteDeck}
           onOpenArchidektImport={onOpenArchidektImport}
+          onOpenDeckbuilder={onOpenDeckbuilder}
           onOpenSynergyBuilder={() => setSynergyBuilderOpen(true)}
           onOpenPreconDeconstruct={() =>
             setPreconDeconstructState({ open: true, initialDeck: null })
@@ -1316,59 +1339,64 @@ export const DecksView: React.FC<DecksViewProps> = ({
                 : 'Physical Deck'}
             </span>
 
-            {(activeDeck.sourceUrl || activeDeck.archidektId) && (
-              <div className="inline-flex items-center gap-1.5 shrink-0">
-                {activeDeck.sourceUrl && (
-                  <a
-                    href={activeDeck.sourceUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-[2px] bg-[#dce8f5] border border-[#2b5276] text-xs font-semibold text-[#1d3c5c] hover:underline shrink-0"
-                  >
-                    Archidekt <ExternalLink className="w-3 h-3" />
-                  </a>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setArchidektSyncOpen(true)}
-                  title="Pull latest changes from this deck's Archidekt link and review the diff before updating"
-                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-[2px] bg-[#2b5276] hover:bg-[#3a6b98] border border-[#1d3c5c] text-[11px] font-arena font-bold text-[#eef6ff] cursor-pointer shrink-0"
-                >
-                  <RefreshCw className="w-3 h-3" />
-                  SYNC ARCHIDEKT
-                </button>
-              </div>
+            {activeDeck.sourceUrl && (
+              <a
+                href={activeDeck.sourceUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-[2px] bg-[#dce8f5] border border-[#2b5276] text-xs font-semibold text-[#1d3c5c] hover:underline shrink-0"
+              >
+                Archidekt <ExternalLink className="w-3 h-3" />
+              </a>
             )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* 1. Primary: Add Cards */}
             <button
               onClick={() => setPickerOpen((v) => !v)}
               className="arena-btn-primary px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
             >
               <Plus className="w-4 h-4" />
-              {pickerOpen
-                ? 'HIDE PICKER'
-                : isSandbox
-                  ? 'ADD ANY CARD'
-                  : 'ADD FROM COLLECTION'}
+              {pickerOpen ? 'Hide Picker' : 'Add Cards'}
             </button>
 
-            {!isSandbox && (
+            {/* 2. Upgrades (Collection Upgrades on Physical Decks / Optimizer on What-If Decks) */}
+            {activeDeck.cards.length > 0 && (
+              <button
+                onClick={() =>
+                  isSandbox ? setOptimizerModalOpen(true) : setCollectionUpgradesOpen(true)
+                }
+                title={
+                  isSandbox
+                    ? 'Audit deck balance and find Commander upgrades'
+                    : 'Find upgrades for this Physical Deck using cards you already own in your Collection'
+                }
+                className="arena-btn-cyan px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                {isSandbox ? (
+                  <Wand2 className="w-3.5 h-3.5" />
+                ) : (
+                  <TrendingUp className="w-3.5 h-3.5" />
+                )}
+                {isSandbox ? 'Optimize' : 'Collection Upgrades'}
+              </button>
+            )}
+
+            {/* 3. What-If Copy (Physical) / Apply to Physical (What-If) */}
+            {!isSandbox ? (
               <button
                 onClick={async () => {
                   await onCreateWhatIfDeck(activeDeck);
                   setGalleryTab('sandbox');
                 }}
-                title="Clone this Physical Deck into What-If Decks so you can add/cut any cards freely without changing your real deck"
-                className="arena-btn-cyan px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+                title="Make a What-If copy to test changes safely without editing your paper deck"
+                className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
               >
-                <GitBranch className="w-3.5 h-3.5" />
-                CREATE WHAT-IF COPY
+                <GitBranch className="w-3.5 h-3.5 text-[#f3dc8f]" />
+                What-If Copy
               </button>
-            )}
-
-            {isSandbox && physicalDecks.length > 0 && (
+            ) : physicalDecks.length > 0 ? (
               <button
                 onClick={() =>
                   setApplyWhatIfState({
@@ -1376,83 +1404,22 @@ export const DecksView: React.FC<DecksViewProps> = ({
                     defaultTargetDeckId: sourcePhysicalDeck?.id || null,
                   })
                 }
-                title="Choose specific owned cards to take in and cut cards to take out of a physical deck"
-                className="arena-btn-cyan px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+                title="Apply owned changes from this What-If deck into a Physical Deck"
+                className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
               >
-                <GitBranch className="w-3.5 h-3.5" />
-                APPLY TO PHYSICAL
+                <GitBranch className="w-3.5 h-3.5 text-[#f3dc8f]" />
+                Apply to Physical
               </button>
-            )}
+            ) : null}
 
-            {!isSandbox && onOpenScanPhysicalDeck && (
-              <button
-                onClick={() => onOpenScanPhysicalDeck(activeDeck)}
-                title="Scan physical paper cards straight into this deck with your camera"
-                className="arena-btn-secondary px-3 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
-              >
-                <Camera className="w-3.5 h-3.5 text-[#f3dc8f]" />
-                Scan Cards In
-              </button>
-            )}
-
-            {!isSandbox && activeDeck.cards.length > 0 && onOpenDeckValidator && (
-              <button
-                onClick={() => onOpenDeckValidator(activeDeck)}
-                title="Use your camera scanner to physically scan and verify every card in this deck"
-                className="arena-btn-secondary px-3 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
-              >
-                <Camera className="w-3.5 h-3.5 text-[#f3dc8f]" />
-                Verify Deck
-              </button>
-            )}
-
-            {activeDeck.cards.length > 0 && onOpenBattleArena && (
-              <button
-                onClick={() => onOpenBattleArena(activeDeck)}
-                title="Fight this deck virtually in the Battle Arena tab"
-                className="arena-btn-secondary px-3 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
-              >
-                <Swords className="w-3.5 h-3.5 text-[#f3dc8f]" />
-                Battle
-              </button>
-            )}
-
-            {activeDeck.cards.length > 0 && (
-              <button
-                onClick={() => setCombosModalOpen(true)}
-                title="View complete combos already in this deck and 1-card-away combos you can add"
-                className="arena-btn-secondary px-3 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
-              >
-                <Zap className="w-3.5 h-3.5 text-[#f3dc8f]" />
-                {combosLoading
-                  ? 'Combos...'
-                  : comboAnalysis.allIncluded.length > 0
-                    ? `Combos (${comboAnalysis.allIncluded.length}${comboAnalysis.almostIncluded.length > 0 ? ` + ${comboAnalysis.almostIncluded.length}` : ''})`
-                    : comboAnalysis.almostIncluded.length > 0
-                      ? `Combos (${comboAnalysis.almostIncluded.length} Near)`
-                      : 'Combos'}
-              </button>
-            )}
-
-            {isSandbox && activeDeck.cards.length > 0 && (
-              <button
-                onClick={() => setOptimizerModalOpen(true)}
-                title="Audit deck balance (lands, ramp, draw, removal, mana base) and get tailored Commander upgrade suggestions"
-                className="arena-btn-primary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
-              >
-                <Wand2 className="w-3.5 h-3.5" />
-                Optimize
-              </button>
-            )}
-
-            {/* Secondary Deck Utilities Dropdown (keeps deck header clean & scannable) */}
+            {/* 4. Clean Organized More Menu */}
             <div className="relative" ref={deckMenuRef}>
               <button
                 type="button"
                 onClick={() => setDeckMenuOpen((v) => !v)}
                 aria-expanded={deckMenuOpen}
                 aria-haspopup="menu"
-                className="arena-btn-secondary px-3 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+                className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
               >
                 <span>More</span>
                 <ChevronDown
@@ -1468,7 +1435,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
                   />
                   <div
                     role="menu"
-                    className="fixed inset-x-3 bottom-20 max-h-[70dvh] overflow-y-auto sm:inset-auto sm:absolute sm:right-0 sm:mt-1.5 sm:w-64 sm:max-h-none rounded-[3px] border border-[#5c4318] bg-[#fbf3dc] shadow-2xl z-50 p-2 sm:p-1.5 space-y-0.5 text-left"
+                    className="fixed inset-x-3 bottom-20 max-h-[75dvh] overflow-y-auto sm:inset-auto sm:absolute sm:right-0 sm:mt-1.5 sm:w-72 sm:max-h-[78vh] rounded-[3px] border border-[#5c4318] bg-[#fbf3dc] shadow-2xl z-50 p-2 sm:p-1.5 space-y-0.5 text-left"
                   >
                     <div className="sm:hidden flex items-center justify-between px-2 pb-1.5 mb-1 border-b border-[#a9874f]/60">
                       <span className="font-arena text-xs font-bold uppercase tracking-wider text-[#4a2c0c]">
@@ -1482,130 +1449,275 @@ export const DecksView: React.FC<DecksViewProps> = ({
                         <X className="w-4 h-4" />
                       </button>
                     </div>
-                  {activeDeck.cards.length > 0 && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setDeckMenuOpen(false);
-                        setTokensModalOpen(true);
-                      }}
-                      className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
-                    >
-                      <Sparkles className="w-4 h-4 text-[#7a5414] mt-0.5 shrink-0" />
-                      <div>
-                        <div className="font-arena text-xs font-bold text-[#2a1606]">
-                          {(activeDeck.tokens || []).length > 0
-                            ? `Manage Tokens (${(activeDeck.tokens || []).reduce((s, t) => s + t.quantity, 0)})`
-                            : 'Scan & Add Tokens'}
-                        </div>
-                        <div className="text-[11px] text-[#5a4325]">
-                          Find tokens &amp; emblems created by your cards
-                        </div>
-                      </div>
-                    </button>
-                  )}
 
-                  {activeDeck.cards.length > 0 && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setDeckMenuOpen(false);
-                        setArchidektExportOpen(true);
-                      }}
-                      className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
-                    >
-                      <Upload className="w-4 h-4 text-[#7a5414] mt-0.5 shrink-0" />
-                      <div>
-                        <div className="font-arena text-xs font-bold text-[#2a1606]">
-                          Export to Archidekt
+                    {activeDeck.cards.length > 0 && onOpenBattleArena && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setDeckMenuOpen(false);
+                          onOpenBattleArena(activeDeck);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <Swords className="w-4 h-4 text-[#9e2a1e] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#2a1606]">
+                            Play in Battle Arena
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Test this deck virtually against AI or a friend
+                          </div>
                         </div>
-                        <div className="text-[11px] text-[#5a4325]">
-                          Copy an Archidekt-ready text decklist
+                      </button>
+                    )}
+
+                    {activeDeck.cards.length > 0 && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setDeckMenuOpen(false);
+                          setCombosModalOpen(true);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <Zap className="w-4 h-4 text-[#7a5414] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#2a1606]">
+                            {combosLoading
+                              ? 'Checking Combos...'
+                              : comboAnalysis.allIncluded.length > 0
+                                ? `Deck Combos (${comboAnalysis.allIncluded.length} found)`
+                                : comboAnalysis.almostIncluded.length > 0
+                                  ? `Deck Combos (${comboAnalysis.almostIncluded.length} near)`
+                                  : 'Check Deck Combos'}
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            View included &amp; 1-card-away Commander combos
+                          </div>
                         </div>
-                      </div>
-                    </button>
-                  )}
+                      </button>
+                    )}
 
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setDeckMenuOpen(false);
-                      void handleToggleDeckKind();
-                    }}
-                    className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
-                  >
-                    <ArrowRightLeft className="w-4 h-4 text-[#2b5276] mt-0.5 shrink-0" />
-                    <div>
-                      <div className="font-arena text-xs font-bold text-[#2a1606]">
-                        {isSandbox ? 'Promote to Physical Deck' : 'Convert to What-If Deck'}
-                      </div>
-                      <div className="text-[11px] text-[#5a4325]">
-                        {isSandbox
-                          ? 'Track this deck as a real paper deck'
-                          : 'Freely test cards you do not own yet'}
-                      </div>
-                    </div>
-                  </button>
+                    {activeDeck.cards.length > 0 && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setDeckMenuOpen(false);
+                          setTokensModalOpen(true);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <Sparkles className="w-4 h-4 text-[#7a5414] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#2a1606]">
+                            {(activeDeck.tokens || []).length > 0
+                              ? `Manage Tokens (${(activeDeck.tokens || []).reduce((s, t) => s + t.quantity, 0)})`
+                              : 'Find Deck Tokens'}
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Tokens &amp; emblems created by cards in this deck
+                          </div>
+                        </div>
+                      </button>
+                    )}
 
-                  {(deckStats.missingEntries.length > 0 ||
-                    (activeDeck.cards.length > 0 && deckStats.missingCardsCount > 0)) && (
+                    {((activeDeck.sourceUrl || activeDeck.archidektId) ||
+                      (!isSandbox && (onOpenScanPhysicalDeck || onOpenDeckValidator))) && (
+                      <div className="arena-divider my-1" />
+                    )}
+
+                    {(activeDeck.sourceUrl || activeDeck.archidektId) && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setDeckMenuOpen(false);
+                          setArchidektSyncOpen(true);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#dce8f5] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <RefreshCw className="w-4 h-4 text-[#2b5276] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#1d3c5c]">
+                            Sync From Archidekt
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Pull latest edits &amp; review diff before saving
+                          </div>
+                        </div>
+                      </button>
+                    )}
+
+                    {!isSandbox && onOpenScanPhysicalDeck && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setDeckMenuOpen(false);
+                          onOpenScanPhysicalDeck(activeDeck);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <Camera className="w-4 h-4 text-[#2b5276] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#2a1606]">
+                            Scan Cards Into Deck
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Use your camera to add paper cards here
+                          </div>
+                        </div>
+                      </button>
+                    )}
+
+                    {!isSandbox && activeDeck.cards.length > 0 && onOpenDeckValidator && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setDeckMenuOpen(false);
+                          onOpenDeckValidator(activeDeck);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <CheckCircle2 className="w-4 h-4 text-[#2f6e3a] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#2a1606]">
+                            Verify Deck With Camera
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Check physical cards against this decklist
+                          </div>
+                        </div>
+                      </button>
+                    )}
+
                     <div className="arena-divider my-1" />
-                  )}
 
-                  {deckStats.missingEntries.length > 0 && (
+                    {activeDeck.cards.length > 0 && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setDeckMenuOpen(false);
+                          setArchidektExportOpen(true);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <Upload className="w-4 h-4 text-[#7a5414] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#2a1606]">
+                            Export Decklist
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Copy an Archidekt-ready text list
+                          </div>
+                        </div>
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       role="menuitem"
-                      onClick={async () => {
+                      onClick={() => {
                         setDeckMenuOpen(false);
-                        const count = await onSendMissingToWantList(activeDeck, deckStats.missingEntries);
-                        showToast(`Added ${count} missing card(s) to "Cards I Want"!`);
+                        void handleToggleDeckKind();
                       }}
-                      className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#f8d7d0] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
                     >
-                      <Heart className="w-4 h-4 text-[#9e2a1e] mt-0.5 shrink-0" />
+                      <ArrowRightLeft className="w-4 h-4 text-[#2b5276] mt-0.5 shrink-0" />
                       <div>
-                        <div className="font-arena text-xs font-bold text-[#7a1b12]">
-                          Send Missing to Want List ({deckStats.missingCardsCount})
+                        <div className="font-arena text-xs font-bold text-[#2a1606]">
+                          {isSandbox ? 'Promote to Physical Deck' : 'Convert to What-If Deck'}
                         </div>
                         <div className="text-[11px] text-[#5a4325]">
-                          Add unowned cards from this deck to Want List
+                          {isSandbox
+                            ? 'Track this deck as a real paper deck'
+                            : 'Freely test cards you do not own yet'}
                         </div>
                       </div>
                     </button>
-                  )}
 
-                  {activeDeck.cards.length > 0 && deckStats.missingCardsCount > 0 && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={async () => {
-                        setDeckMenuOpen(false);
-                        if (
-                          window.confirm(
-                            `Add all ${deckStats.totalCards} cards in "${activeDeck.name}" to your Collection?`
-                          )
-                        ) {
-                          const added = await onAddDeckToCollection(activeDeck);
-                          showToast(`Added ${added} card(s) to your Collection!`);
-                        }
-                      }}
-                      className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#dff2e1] transition-colors flex items-start gap-2.5 cursor-pointer"
-                    >
-                      <Layers className="w-4 h-4 text-[#2f6e3a] mt-0.5 shrink-0" />
-                      <div>
-                        <div className="font-arena text-xs font-bold text-[#1d4a25]">
-                          Mark All Cards Owned
+                    {deckStats.missingEntries.length > 0 && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={async () => {
+                          setDeckMenuOpen(false);
+                          const count = await onSendMissingToWantList(activeDeck, deckStats.missingEntries);
+                          showToast(`Added ${count} missing card(s) to "Cards I Want"!`);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#f8d7d0] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <Heart className="w-4 h-4 text-[#9e2a1e] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#7a1b12]">
+                            Send Missing to Want List ({deckStats.missingCardsCount})
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Add unowned cards from this deck to Want List
+                          </div>
                         </div>
-                        <div className="text-[11px] text-[#5a4325]">
-                          Add every card in this deck to your Collection
+                      </button>
+                    )}
+
+                    {activeDeck.cards.length > 0 && deckStats.missingCardsCount > 0 && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={async () => {
+                          setDeckMenuOpen(false);
+                          if (
+                            window.confirm(
+                              `Add all ${deckStats.totalCards} cards in "${activeDeck.name}" to your Collection?`
+                            )
+                          ) {
+                            const added = await onAddDeckToCollection(activeDeck);
+                            showToast(`Added ${added} card(s) to your Collection!`);
+                          }
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#dff2e1] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <Layers className="w-4 h-4 text-[#2f6e3a] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#1d4a25]">
+                            Mark All Cards Owned
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Add every card in this deck to your Collection
+                          </div>
                         </div>
-                      </div>
-                    </button>
-                  )}
+                      </button>
+                    )}
+
+                    {/* Physical Deck Give Away Action (with 2-step confirmation modal) */}
+                    {!isSandbox && (
+                      <>
+                        <div className="arena-divider my-1" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setDeckMenuOpen(false);
+                            setGiveAwayModalOpen(true);
+                          }}
+                          className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#f8d7d0] transition-colors flex items-start gap-2.5 cursor-pointer"
+                        >
+                          <Gift className="w-4 h-4 text-[#9e2a1e] mt-0.5 shrink-0" />
+                          <div>
+                            <div className="font-arena text-xs font-bold text-[#8f1d14]">
+                              Give Away Deck...
+                            </div>
+                            <div className="text-[11px] text-[#6b2a22]">
+                              Deletes deck &amp; removes its cards from Collection
+                            </div>
+                          </div>
+                        </button>
+                      </>
+                    )}
                   </div>
                 </>
               )}
@@ -2358,6 +2470,71 @@ export const DecksView: React.FC<DecksViewProps> = ({
                 /* preview from optimizer modal */
               })
             }
+          />
+        </Suspense>
+      )}
+
+      {collectionUpgradesOpen && !isSandbox && (
+        <Suspense fallback={null}>
+          <CollectionUpgradesModal
+            open={collectionUpgradesOpen}
+            deck={activeDeck}
+            allDecks={decks}
+            collection={collection}
+            cardMeta={cardMeta}
+            onClose={() => setCollectionUpgradesOpen(false)}
+            onInspectCard={(card) => onInspectCard(card, 'details')}
+            onApplySwap={async (addCard, cutEntry) => {
+              let nextCards = [...activeDeck.cards];
+              if (cutEntry) {
+                if (cutEntry.quantity > 1) {
+                  nextCards = nextCards.map((c) =>
+                    c.card.id === cutEntry.card.id && Boolean(c.isMaybeboard) === Boolean(cutEntry.isMaybeboard)
+                      ? { ...c, quantity: c.quantity - 1 }
+                      : c
+                  );
+                } else {
+                  nextCards = nextCards.filter(
+                    (c) => !(c.card.id === cutEntry.card.id && Boolean(c.isMaybeboard) === Boolean(cutEntry.isMaybeboard))
+                  );
+                }
+              }
+              const existsIdx = nextCards.findIndex(
+                (c) => !c.isMaybeboard && c.card.name.toLowerCase() === addCard.name.toLowerCase()
+              );
+              if (existsIdx === -1) {
+                nextCards.push({
+                  card: addCard,
+                  quantity: 1,
+                  category: getPrimaryCardType(addCard.typeLine),
+                  isCommander: false,
+                });
+              }
+              await onUpdateDeck(activeDeck.id, { cards: nextCards });
+              showToast(
+                cutEntry
+                  ? `Swapped ${addCard.name} in for ${cutEntry.card.name}!`
+                  : `Added ${addCard.name} to ${activeDeck.name}!`
+              );
+            }}
+            onTestInWhatIf={async (swaps) => {
+              await onCreateWhatIfWithSwaps(activeDeck, swaps);
+              setGalleryTab('sandbox');
+            }}
+          />
+        </Suspense>
+      )}
+
+      {giveAwayModalOpen && !isSandbox && deckStats && (
+        <Suspense fallback={null}>
+          <GiveAwayDeckModal
+            open={giveAwayModalOpen}
+            deck={activeDeck}
+            estimatedValue={deckStats.estimatedValue}
+            onClose={() => setGiveAwayModalOpen(false)}
+            onConfirmGiveAway={async (targetDeck) => {
+              await onGiveAwayDeck(targetDeck);
+            }}
           />
         </Suspense>
       )}

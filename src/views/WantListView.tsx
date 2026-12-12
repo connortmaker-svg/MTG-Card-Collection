@@ -237,10 +237,10 @@ export const WantListView: React.FC<WantListViewProps> = ({
         <div>
           <h1 className="font-arena text-2xl font-black text-[#f3dc8f] flex items-center gap-2.5 tracking-wider drop-shadow-[0_1px_0_#000]">
             <Heart className="w-6 h-6 text-[#d97b68]" />
-            CARDS I WANT (WISHLIST)
+            WANT LIST
           </h1>
           <p className="text-sm text-[#e0cba0] mt-1">
-            Keep a dedicated hunting list of singles, upgrades, and missing Commander deck cards. Mark any card acquired to move it straight into your Collection.
+            Cards you want to buy or trade for. Mark any card acquired to move it straight into your Collection.
           </p>
         </div>
 

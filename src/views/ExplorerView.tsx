@@ -154,10 +154,10 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
         <div>
           <h1 className="font-arena text-2xl font-black text-[#f3dc8f] flex items-center gap-2.5 tracking-wider drop-shadow-[0_1px_0_#000]">
             <Compass className="w-6 h-6 text-[#c9a24a]" />
-            CARD EXPLORER &amp; PRINTINGS ARCHIVE
+            CARD SEARCH
           </h1>
           <p className="text-sm text-[#e0cba0] mt-1">
-            Search the complete Magic: The Gathering database via Scryfall. Click any card to inspect rules text &amp; browse every single printing, showcase, and foil version.
+            Search any Magic card via Scryfall, compare printings, and add copies to your Collection or Want List.
           </p>
         </div>
 

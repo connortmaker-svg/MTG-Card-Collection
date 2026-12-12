@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Swords, Plus, Link2, Trash2, Crown, X, FlaskConical, GitBranch, Wand2, Camera, Gift } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Swords, Plus, Link2, Trash2, Crown, X, FlaskConical, GitBranch, Wand2, Camera, Gift, ChevronDown, Hammer } from 'lucide-react';
 import type { ArchidektCardMeta, CollectionEntry, CommanderDeck, DeckKind } from '../../types';
 import { ColorIdentityPips } from '../common/ManaCost';
 import { buildDeckOwnershipPools, computeDeckStats, formatUsd, getDeckKind } from '../../utils/mtg';
@@ -15,6 +15,7 @@ interface DeckGalleryProps {
   onCreateWhatIfDeck: (sourceDeck: CommanderDeck) => Promise<void>;
   onDeleteDeck: (deckId: string) => Promise<void>;
   onOpenArchidektImport: () => void;
+  onOpenDeckbuilder?: () => void;
   onOpenSynergyBuilder: () => void;
   onOpenPreconDeconstruct: () => void;
   onOpenScanPhysicalDeck: () => void;
@@ -42,6 +43,7 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
   onCreateWhatIfDeck,
   onDeleteDeck,
   onOpenArchidektImport,
+  onOpenDeckbuilder,
   onOpenSynergyBuilder,
   onOpenPreconDeconstruct,
   onOpenScanPhysicalDeck,
@@ -50,6 +52,26 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
   const [newDeckModal, setNewDeckModal] = useState(false);
   const [newDeckName, setNewDeckName] = useState('');
   const [newDeckKind, setNewDeckKind] = useState<DeckKind>('collection');
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const toolsRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!toolsOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (toolsRef.current && !toolsRef.current.contains(e.target as Node)) {
+        setToolsOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setToolsOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [toolsOpen]);
 
   const collectionDecks = useMemo(
     () => decks.filter((d) => getDeckKind(d) === 'collection'),
@@ -93,61 +115,176 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
           </h1>
           <p className="text-sm text-[#e0cba0] mt-1">
             {galleryTab === 'collection'
-              ? 'Your real paper Commander decks built strictly from cards and land printings you own.'
-              : 'Commander Playground for What-If copies of your physical decks and testing any Commander-legal card.'}
+              ? 'Your real paper Commander decks built from cards you own.'
+              : 'Theorycraft decks and What-If copies where you can freely test any card.'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
-            onClick={onOpenBattleArena}
-            title="Fight your Physical & What-If decks virtually in the browser against Built-in AI or Human"
-            className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+            onClick={() => {
+              setNewDeckKind(galleryTab);
+              setNewDeckModal(true);
+            }}
+            className="arena-btn-primary px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
           >
-            <Swords className="w-4 h-4 text-[#f3dc8f]" />
-            BATTLE ARENA
+            <Plus className="w-4 h-4" />
+            {galleryTab === 'collection' ? 'New Physical Deck' : 'New What-If Deck'}
           </button>
-          <button
-            onClick={onOpenSynergyBuilder}
-            title="Auto-build a synergistic 100-card What-If Commander deck from your owned physical cards"
-            className="arena-btn-pink px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
-          >
-            <Wand2 className="w-4 h-4" />
-            AUTO-BUILD WHAT-IF
-          </button>
-          <button
-            onClick={onOpenPreconDeconstruct}
-            title="Pick a Commander precon, pull cards to keep for your collection, and rebuild the rest into a giveaway Commander deck"
-            className="arena-btn-primary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
-          >
-            <Gift className="w-4 h-4" />
-            PRECON DECONSTRUCT
-          </button>
-          <button
-            onClick={onOpenScanPhysicalDeck}
-            title="Build a brand-new Physical Commander Deck by scanning each card with your camera"
-            className="arena-btn-cyan px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
-          >
-            <Camera className="w-4 h-4" />
-            SCAN PHYSICAL DECK
-          </button>
+
           <button
             onClick={onOpenArchidektImport}
             className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
           >
             <Link2 className="w-4 h-4 text-[#f3dc8f]" />
-            IMPORT DECK
+            Import Deck
           </button>
-          <button
-            onClick={() => {
-              setNewDeckKind(galleryTab);
-              setNewDeckModal(true);
-            }}
-            className="arena-btn-primary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            {galleryTab === 'collection' ? 'NEW PHYSICAL DECK' : 'NEW WHAT-IF DECK'}
-          </button>
+
+          {/* Clean Consolidated Deck Tools Dropdown */}
+          <div ref={toolsRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setToolsOpen((v) => !v)}
+              aria-expanded={toolsOpen}
+              aria-haspopup="menu"
+              className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+            >
+              <span>Tools</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-[#f3dc8f] transition-transform ${toolsOpen ? 'rotate-180' : ''}`}
+              />
+            </button>
+
+            {toolsOpen && (
+              <>
+                <div
+                  className="sm:hidden fixed inset-0 bg-black/55 z-40"
+                  onClick={() => setToolsOpen(false)}
+                />
+                <div
+                  role="menu"
+                  className="arena-panel-gold fixed inset-x-3 bottom-20 max-h-[70dvh] overflow-y-auto sm:inset-auto sm:absolute sm:right-0 sm:top-full sm:mt-2 sm:w-72 sm:max-h-none p-2 sm:p-1.5 z-50 space-y-1 shadow-2xl"
+                >
+                  <div className="sm:hidden flex items-center justify-between px-2 pb-1.5 mb-1 border-b border-[#a9874f]/60">
+                    <span className="font-arena text-xs font-bold uppercase tracking-wider text-[#4a2c0c]">
+                      Deck Tools
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setToolsOpen(false)}
+                      className="p-1 text-[#5a4325] hover:text-[#2a1606] cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {onOpenDeckbuilder && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setToolsOpen(false);
+                        onOpenDeckbuilder();
+                      }}
+                      className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                    >
+                      <Hammer className="w-4 h-4 text-[#7a5414] mt-0.5 shrink-0" />
+                      <div>
+                        <div className="font-arena text-xs font-bold text-[#2a1606]">
+                          Open Commander Deckbuilder
+                        </div>
+                        <div className="text-[11px] text-[#5a4325]">
+                          Pick a Commander &amp; scan matching owned cards
+                        </div>
+                      </div>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setToolsOpen(false);
+                      onOpenScanPhysicalDeck();
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4 text-[#2b5276] mt-0.5 shrink-0" />
+                    <div>
+                      <div className="font-arena text-xs font-bold text-[#2a1606]">
+                        Scan Physical Deck With Camera
+                      </div>
+                      <div className="text-[11px] text-[#5a4325]">
+                        Build a real deck by scanning cards in a row
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setToolsOpen(false);
+                      onOpenSynergyBuilder();
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                  >
+                    <Wand2 className="w-4 h-4 text-[#7a5414] mt-0.5 shrink-0" />
+                    <div>
+                      <div className="font-arena text-xs font-bold text-[#2a1606]">
+                        Auto-Build Strongest What-If
+                      </div>
+                      <div className="text-[11px] text-[#5a4325]">
+                        Generate a 100-card deck from your owned cards
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setToolsOpen(false);
+                      onOpenPreconDeconstruct();
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                  >
+                    <Gift className="w-4 h-4 text-[#2f6e3a] mt-0.5 shrink-0" />
+                    <div>
+                      <div className="font-arena text-xs font-bold text-[#2a1606]">
+                        Precon Deconstruct &amp; Giveaway
+                      </div>
+                      <div className="text-[11px] text-[#5a4325]">
+                        Keep cards from a precon &amp; rebuild the rest
+                      </div>
+                    </div>
+                  </button>
+
+                  <div className="arena-divider my-1" />
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setToolsOpen(false);
+                      onOpenBattleArena();
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                  >
+                    <Swords className="w-4 h-4 text-[#9e2a1e] mt-0.5 shrink-0" />
+                    <div>
+                      <div className="font-arena text-xs font-bold text-[#2a1606]">
+                        Battle Arena
+                      </div>
+                      <div className="text-[11px] text-[#5a4325]">
+                        Playtest your decks against AI or a friend
+                      </div>
+                    </div>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
         </div>
       </div>
 

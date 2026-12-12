@@ -996,6 +996,114 @@ app.delete('/api/vault/decks/:deckId', (req, res) => {
   res.json({ ok: true, decks: vault.decks });
 });
 
+app.post('/api/vault/decks/:deckId/give-away', (req, res) => {
+  try {
+    const { deckId } = req.params;
+    const deductFromCollection = req.body?.deductFromCollection !== false;
+    const idx = vault.decks.findIndex((d) => d.id === deckId);
+    if (idx === -1) return res.status(404).json({ error: 'Deck not found' });
+
+    const deck = vault.decks[idx];
+    const now = new Date().toISOString();
+    let deductedCount = 0;
+
+    if (deductFromCollection && Array.isArray(deck.cards)) {
+      const deductFromEntry = (cardId, needCount, preferFoil) => {
+        const existing = vault.collection[cardId];
+        if (!existing || needCount <= 0) return 0;
+
+        const prevNorm = Math.max(0, Number(existing.quantity) || 0);
+        const prevFoil = Math.max(0, Number(existing.foilQuantity) || 0);
+        if (prevNorm + prevFoil <= 0) return 0;
+
+        let takeNorm = 0;
+        let takeFoil = 0;
+        if (preferFoil) {
+          takeFoil = Math.min(prevFoil, needCount);
+          const rem = needCount - takeFoil;
+          if (rem > 0) takeNorm = Math.min(prevNorm, rem);
+        } else {
+          takeNorm = Math.min(prevNorm, needCount);
+          const rem = needCount - takeNorm;
+          if (rem > 0) takeFoil = Math.min(prevFoil, rem);
+        }
+
+        const taken = takeNorm + takeFoil;
+        if (taken <= 0) return 0;
+
+        const prevPrices = getExistingCopyPrices(existing);
+        const normPrices = prevPrices.slice(0, prevNorm);
+        const foilPrices = prevPrices.slice(prevNorm, prevNorm + prevFoil);
+        const nextNormPrices = normPrices.slice(0, Math.max(0, prevNorm - takeNorm));
+        const nextFoilPrices = foilPrices.slice(0, Math.max(0, prevFoil - takeFoil));
+        const nextNorm = prevNorm - takeNorm;
+        const nextFoil = prevFoil - takeFoil;
+
+        if (nextNorm + nextFoil <= 0) {
+          delete vault.collection[cardId];
+        } else {
+          const nextCopyPrices = [...nextNormPrices, ...nextFoilPrices];
+          vault.collection[cardId] = {
+            ...existing,
+            quantity: nextNorm,
+            foilQuantity: nextFoil,
+            copyPrices: nextCopyPrices,
+            purchasePriceUsd: computeAvgPurchasePrice(nextCopyPrices),
+            updatedAt: now,
+          };
+        }
+        return taken;
+      };
+
+      for (const entry of deck.cards) {
+        if (entry.isMaybeboard || !entry.card) continue;
+        let remaining = Math.max(0, Math.floor(Number(entry.quantity) || 0));
+        if (remaining <= 0) continue;
+        const preferFoil = Boolean(entry.isFoil);
+
+        // 1. Exact printing match first
+        if (entry.card.id && vault.collection[entry.card.id]) {
+          const taken = deductFromEntry(entry.card.id, remaining, preferFoil);
+          remaining -= taken;
+          deductedCount += taken;
+        }
+
+        // 2. Fallback to same oracleId or card name if deck used a different printing
+        if (remaining > 0) {
+          const oracleId = entry.card.oracleId || '';
+          const nameLow = (entry.card.name || '').trim().toLowerCase();
+          const frontLow = nameLow.split(' // ')[0].trim();
+          const candidates = Object.keys(vault.collection).filter((cid) => {
+            const col = vault.collection[cid];
+            if (!col?.card) return false;
+            if (oracleId && col.card.oracleId === oracleId) return true;
+            const cName = (col.card.name || '').trim().toLowerCase();
+            return cName === nameLow || cName.split(' // ')[0].trim() === frontLow;
+          });
+          for (const cid of candidates) {
+            if (remaining <= 0) break;
+            const taken = deductFromEntry(cid, remaining, preferFoil);
+            remaining -= taken;
+            deductedCount += taken;
+          }
+        }
+      }
+    }
+
+    vault.decks.splice(idx, 1);
+    saveVault(vault);
+    res.json({
+      ok: true,
+      deckName: deck.name,
+      deductedCount,
+      vault,
+    });
+  } catch (err) {
+    console.error('Give away deck error:', err);
+    res.status(500).json({ error: err.message || 'Could not give away deck' });
+  }
+});
+
 // WANT LIST
 app.post('/api/vault/wantlist', (req, res) => {
   const { card, quantity = 1, preferFoil = false, anyPrinting = false, priority = 'medium', targetDeckId, targetDeckName, notes = '' } = req.body;

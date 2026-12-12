@@ -113,20 +113,28 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
   const [pendingPaidAdd, setPendingPaidAdd] = useState<{ card: CardData; isFoil: boolean } | null>(
     null
   );
-  // Unified Collection Import dropdown
+  // Unified Add Cards & Tools dropdowns
   const [importMenuOpen, setImportMenuOpen] = useState(false);
+  const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const importMenuRef = useRef<HTMLDivElement>(null);
+  const toolsMenuRef = useRef<HTMLDivElement>(null);
   const backupFileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (!importMenuOpen) return;
+    if (!importMenuOpen && !toolsMenuOpen) return;
     const onDocClick = (e: MouseEvent) => {
       if (importMenuRef.current && !importMenuRef.current.contains(e.target as Node)) {
         setImportMenuOpen(false);
       }
+      if (toolsMenuRef.current && !toolsMenuRef.current.contains(e.target as Node)) {
+        setToolsMenuOpen(false);
+      }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setImportMenuOpen(false);
+      if (e.key === 'Escape') {
+        setImportMenuOpen(false);
+        setToolsMenuOpen(false);
+      }
     };
     document.addEventListener('mousedown', onDocClick);
     window.addEventListener('keydown', onKey);
@@ -134,7 +142,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
       document.removeEventListener('mousedown', onDocClick);
       window.removeEventListener('keydown', onKey);
     };
-  }, [importMenuOpen]);
+  }, [importMenuOpen, toolsMenuOpen]);
 
   const { looseByCardId } = useMemo(
     () => computeLooseCollectionItems(collection, decks, false),
@@ -457,30 +465,33 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* Header & Action Buttons */}
+      {/* Header & Clean Action Bar */}
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="font-arena text-2xl font-black text-[#f3dc8f] flex items-center gap-2.5 tracking-wider drop-shadow-[0_1px_0_#000]">
             <Layers className="w-6 h-6 text-[#c9a24a]" />
-            COMMANDER CARD COLLECTION
+            MY COLLECTION
           </h1>
           <p className="text-sm text-[#e0cba0] mt-1">
-            Track every exact Commander card printing, foil, market value, and what you actually paid.
+            All of your owned Magic cards, printings, foils, and values.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {/* Single Unified Import Dropdown */}
+          {/* Primary Action: Add Cards Dropdown */}
           <div ref={importMenuRef} className="relative">
             <button
               type="button"
-              onClick={() => setImportMenuOpen((v) => !v)}
+              onClick={() => {
+                setToolsMenuOpen(false);
+                setImportMenuOpen((v) => !v);
+              }}
               className="arena-btn-primary px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
               aria-expanded={importMenuOpen}
               aria-haspopup="menu"
             >
-              <FolderInput className="w-4 h-4" />
-              <span>IMPORT</span>
+              <Plus className="w-4 h-4" />
+              <span>Add Cards</span>
               <ChevronDown
                 className={`w-3.5 h-3.5 transition-transform ${importMenuOpen ? 'rotate-180' : ''}`}
               />
@@ -498,7 +509,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
                 >
                   <div className="sm:hidden flex items-center justify-between px-2 pb-1.5 mb-1 border-b border-[#a9874f]/60">
                     <span className="font-arena text-xs font-bold uppercase tracking-wider text-[#4a2c0c]">
-                      Import &amp; Collection Tools
+                      Add Cards
                     </span>
                     <button
                       type="button"
@@ -508,217 +519,367 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
                       <X className="w-4 h-4" />
                     </button>
                   </div>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setImportMenuOpen(false);
-                    setQuickAddOpen((v) => !v);
-                  }}
-                  className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
-                >
-                  <Plus className="w-4 h-4 text-[#2f6e3a] mt-0.5 shrink-0" />
-                  <div>
-                    <div className="font-arena text-xs font-bold text-[#2a1606]">
-                      {quickAddOpen ? 'Close Quick Add' : 'Dynamic Quick Add'}
-                    </div>
-                    <div className="text-[11px] text-[#5a4325]">
-                      Search cards by name or bottom code
-                    </div>
-                  </div>
-                </button>
 
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setImportMenuOpen(false);
-                    onOpenCameraScanner();
-                  }}
-                  className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
-                >
-                  <Camera className="w-4 h-4 text-[#2b5276] mt-0.5 shrink-0" />
-                  <div>
-                    <div className="font-arena text-xs font-bold text-[#2a1606]">
-                      Scan Card (Camera / Photo)
-                    </div>
-                    <div className="text-[11px] text-[#5a4325]">
-                      Live webcam or upload card photo
-                    </div>
-                  </div>
-                </button>
-
-                {entries.length > 0 && onOpenCollectionValidator && (
                   <button
                     type="button"
                     role="menuitem"
                     onClick={() => {
                       setImportMenuOpen(false);
-                      onOpenCollectionValidator();
-                    }}
-                    className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#dff2e1] transition-colors flex items-start gap-2.5 cursor-pointer"
-                  >
-                    <CheckSquare className="w-4 h-4 text-[#2f6e3a] mt-0.5 shrink-0" />
-                    <div>
-                      <div className="font-arena text-xs font-bold text-[#1d4a25]">
-                        Verify Collection (Scanner Audit)
-                      </div>
-                      <div className="text-[11px] text-[#5a4325]">
-                        Scan cards to verify your entire collection with ping alerts
-                      </div>
-                    </div>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setImportMenuOpen(false);
-                    setBulkOpen(true);
-                    setBulkFeedback(null);
-                  }}
-                  className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
-                >
-                  <Upload className="w-4 h-4 text-[#7a5414] mt-0.5 shrink-0" />
-                  <div>
-                    <div className="font-arena text-xs font-bold text-[#2a1606]">
-                      Bulk Paste Card List
-                    </div>
-                    <div className="text-[11px] text-[#5a4325]">
-                      Paste multiple cards or set codes at once
-                    </div>
-                  </div>
-                </button>
-
-                {entries.length > 0 && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setImportMenuOpen(false);
-                      setPreconOpen(true);
+                      setQuickAddOpen((v) => !v);
                     }}
                     className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
                   >
-                    <Package className="w-4 h-4 text-[#7a5414] mt-0.5 shrink-0" />
+                    <Plus className="w-4 h-4 text-[#2f6e3a] mt-0.5 shrink-0" />
                     <div>
                       <div className="font-arena text-xs font-bold text-[#2a1606]">
-                        Log Precon Cost
+                        {quickAddOpen ? 'Close Search & Add' : 'Search & Quick Add'}
                       </div>
                       <div className="text-[11px] text-[#5a4325]">
-                        Split a Commander precon box cost evenly
+                        Type a card name or bottom set code
                       </div>
                     </div>
                   </button>
-                )}
 
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setImportMenuOpen(false);
-                    onOpenArchidektImport();
-                  }}
-                  className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setImportMenuOpen(false);
+                      onOpenCameraScanner();
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4 text-[#2b5276] mt-0.5 shrink-0" />
+                    <div>
+                      <div className="font-arena text-xs font-bold text-[#2a1606]">
+                        Scan With Camera / Photo
+                      </div>
+                      <div className="text-[11px] text-[#5a4325]">
+                        Auto-crop live camera or upload a photo
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setImportMenuOpen(false);
+                      setBulkOpen(true);
+                      setBulkFeedback(null);
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4 text-[#7a5414] mt-0.5 shrink-0" />
+                    <div>
+                      <div className="font-arena text-xs font-bold text-[#2a1606]">
+                        Paste Card List
+                      </div>
+                      <div className="text-[11px] text-[#5a4325]">
+                        Add many cards at once from text
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setImportMenuOpen(false);
+                      onOpenArchidektImport();
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                  >
+                    <Link2 className="w-4 h-4 text-[#7a5414] mt-0.5 shrink-0" />
+                    <div>
+                      <div className="font-arena text-xs font-bold text-[#2a1606]">
+                        Import a Deck
+                      </div>
+                      <div className="text-[11px] text-[#5a4325]">
+                        From an Archidekt link or pasted list
+                      </div>
+                    </div>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Everyday 1-Click Camera Scan */}
+          <button
+            type="button"
+            onClick={onOpenCameraScanner}
+            className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+          >
+            <Camera className="w-4 h-4 text-[#f3dc8f]" />
+            Scan
+          </button>
+
+          {/* Contextual Active-Mode Shortcuts (only visible while active) */}
+          {sellSelectMode && (
+            <button
+              type="button"
+              onClick={() => {
+                setSellModalSource(sellSelectedIds.size > 0 ? 'selected' : 'unused');
+                setSellModalOpen(true);
+              }}
+              className="arena-btn-pink px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+            >
+              <DollarSign className="w-3.5 h-3.5" />
+              Sell Selected ({sellSelectedIds.size})
+            </button>
+          )}
+          {sellSelectMode && (
+            <button
+              type="button"
+              onClick={() => setSellSelectMode(false)}
+              className="arena-btn-secondary px-3 py-2 text-xs cursor-pointer"
+            >
+              Done
+            </button>
+          )}
+          {bulkFindIds && (
+            <button
+              type="button"
+              onClick={() => setBulkFindOpen(true)}
+              className="arena-btn-cyan px-3 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+            >
+              <Search className="w-3.5 h-3.5" />
+              Bulk Find ({bulkFindIds.size})
+            </button>
+          )}
+
+          {/* Clean Consolidated Tools Dropdown */}
+          <div ref={toolsMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setImportMenuOpen(false);
+                setToolsMenuOpen((v) => !v);
+              }}
+              className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+              aria-expanded={toolsMenuOpen}
+              aria-haspopup="menu"
+            >
+              <FolderInput className="w-3.5 h-3.5 text-[#f3dc8f]" />
+              <span>Tools</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-[#f3dc8f] transition-transform ${toolsMenuOpen ? 'rotate-180' : ''}`}
+              />
+            </button>
+
+            {toolsMenuOpen && (
+              <>
+                <div
+                  className="sm:hidden fixed inset-0 bg-black/55 z-40"
+                  onClick={() => setToolsMenuOpen(false)}
+                />
+                <div
+                  role="menu"
+                  className="arena-panel-gold fixed inset-x-3 bottom-20 max-h-[70dvh] overflow-y-auto sm:inset-auto sm:absolute sm:right-0 sm:top-full sm:mt-2 sm:w-72 sm:max-h-none p-2 sm:p-1.5 z-50 space-y-1 shadow-2xl"
                 >
-                  <Link2 className="w-4 h-4 text-[#7a5414] mt-0.5 shrink-0" />
-                  <div>
-                    <div className="font-arena text-xs font-bold text-[#2a1606]">
-                      Import Deck from Archidekt
-                    </div>
-                    <div className="text-[11px] text-[#5a4325]">
-                      Paste a deck URL or ID
-                    </div>
-                  </div>
-                </button>
-
-                <div className="arena-divider my-1" />
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setImportMenuOpen(false);
-                    backupFileInputRef.current?.click();
-                  }}
-                  className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
-                >
-                  <Upload className="w-4 h-4 text-[#2f6e3a] mt-0.5 shrink-0" />
-                  <div>
-                    <div className="font-arena text-xs font-bold text-[#2a1606]">
-                      Restore Vault Backup
-                    </div>
-                    <div className="text-[11px] text-[#5a4325]">
-                      Load a saved JSON backup file
-                    </div>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setImportMenuOpen(false);
-                    onExportBackup();
-                  }}
-                  className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
-                >
-                  <Download className="w-4 h-4 text-[#5a4325] mt-0.5 shrink-0" />
-                  <div>
-                    <div className="font-arena text-xs font-bold text-[#2a1606]">
-                      Export Vault Backup
-                    </div>
-                    <div className="text-[11px] text-[#5a4325]">
-                      Save collection &amp; decks as JSON
-                    </div>
-                  </div>
-                </button>
-
-                {entries.length > 0 && (
-                  <>
+                  <div className="sm:hidden flex items-center justify-between px-2 pb-1.5 mb-1 border-b border-[#a9874f]/60">
+                    <span className="font-arena text-xs font-bold uppercase tracking-wider text-[#4a2c0c]">
+                      Collection Tools
+                    </span>
                     <button
                       type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setImportMenuOpen(false);
-                        setLooseListOpen(true);
-                      }}
-                      className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      onClick={() => setToolsMenuOpen(false)}
+                      className="p-1 text-[#5a4325] hover:text-[#2a1606] cursor-pointer"
                     >
-                      <FileText className="w-4 h-4 text-[#2f6e3a] mt-0.5 shrink-0" />
-                      <div>
-                        <div className="font-arena text-xs font-bold text-[#2a1606]">
-                          Loose Cards List (Not in Decks)
-                        </div>
-                        <div className="text-[11px] text-[#5a4325]">
-                          View, copy, or export all spare cards
-                        </div>
-                      </div>
+                      <X className="w-4 h-4" />
                     </button>
+                  </div>
 
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setImportMenuOpen(false);
-                        exportCsv();
-                      }}
-                      className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
-                    >
-                      <Download className="w-4 h-4 text-[#2b5276] mt-0.5 shrink-0" />
-                      <div>
-                        <div className="font-arena text-xs font-bold text-[#2a1606]">
-                          Export Collection CSV
+                  {entries.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setToolsMenuOpen(false);
+                          setBulkFindOpen(true);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <Search className="w-4 h-4 text-[#2b5276] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#2a1606]">
+                            Bulk Find Cards
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Paste a list to check what you own &amp; where it is
+                          </div>
                         </div>
-                        <div className="text-[11px] text-[#5a4325]">
-                          Download spreadsheet with Market &amp; Paid
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setToolsMenuOpen(false);
+                          setLooseListOpen(true);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <FileText className="w-4 h-4 text-[#2f6e3a] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#2a1606]">
+                            Not-in-Decks Card List
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            View, copy, or export all loose spare cards
+                          </div>
                         </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setToolsMenuOpen(false);
+                          setSellSelectMode((v) => !v);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <CheckSquare className="w-4 h-4 text-[#7a5414] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#2a1606]">
+                            {sellSelectMode ? 'Exit Sell Selection Mode' : 'Select Cards to Sell'}
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Pick specific cards for a sell or trade list
+                          </div>
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setToolsMenuOpen(false);
+                          setSellModalSource(sellSelectedIds.size > 0 ? 'selected' : 'unused');
+                          setSellModalOpen(true);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <DollarSign className="w-4 h-4 text-[#2f6e3a] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#2a1606]">
+                            Sell / Buylist Generator
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Price loose or selected cards across sellers
+                          </div>
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setToolsMenuOpen(false);
+                          setPreconOpen(true);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <Package className="w-4 h-4 text-[#7a5414] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#2a1606]">
+                            Log Precon Box Cost
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Split a Commander precon price across its cards
+                          </div>
+                        </div>
+                      </button>
+
+                      {onOpenCollectionValidator && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setToolsMenuOpen(false);
+                            onOpenCollectionValidator();
+                          }}
+                          className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#dff2e1] transition-colors flex items-start gap-2.5 cursor-pointer"
+                        >
+                          <CheckSquare className="w-4 h-4 text-[#2f6e3a] mt-0.5 shrink-0" />
+                          <div>
+                            <div className="font-arena text-xs font-bold text-[#1d4a25]">
+                              Audit Collection With Camera
+                            </div>
+                            <div className="text-[11px] text-[#5a4325]">
+                              Verify physical cards against your saved list
+                            </div>
+                          </div>
+                        </button>
+                      )}
+
+                      <div className="arena-divider my-1" />
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setToolsMenuOpen(false);
+                          exportCsv();
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <Download className="w-4 h-4 text-[#2b5276] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#2a1606]">
+                            Export Collection CSV
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Spreadsheet with quantities, market &amp; paid prices
+                          </div>
+                        </div>
+                      </button>
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setToolsMenuOpen(false);
+                      onExportBackup();
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                  >
+                    <Download className="w-4 h-4 text-[#5a4325] mt-0.5 shrink-0" />
+                    <div>
+                      <div className="font-arena text-xs font-bold text-[#2a1606]">
+                        Save Vault Backup
                       </div>
-                    </button>
-                  </>
-                )}
-              </div>
+                      <div className="text-[11px] text-[#5a4325]">
+                        Download full JSON backup of cards &amp; decks
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setToolsMenuOpen(false);
+                      backupFileInputRef.current?.click();
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4 text-[#2f6e3a] mt-0.5 shrink-0" />
+                    <div>
+                      <div className="font-arena text-xs font-bold text-[#2a1606]">
+                        Restore Vault Backup
+                      </div>
+                      <div className="text-[11px] text-[#5a4325]">
+                        Load a saved JSON backup file
+                      </div>
+                    </div>
+                  </button>
+                </div>
               </>
             )}
 
@@ -734,55 +895,6 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
               }}
             />
           </div>
-
-          {entries.length > 0 && (
-            <>
-              <button
-                type="button"
-                onClick={() => setBulkFindOpen(true)}
-                className={`px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer ${
-                  bulkFindIds ? 'arena-btn-primary' : 'arena-btn-cyan'
-                }`}
-                title="Paste a card list to instantly check which cards you own, spare copies, and which Physical Decks they are in"
-              >
-                <Search className="w-3.5 h-3.5" />
-                BULK FIND{bulkFindIds ? ` (${bulkFindIds.size})` : ''}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setLooseListOpen(true)}
-                className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
-                title="Get a full copyable & exportable list of all cards in your collection not currently in a deck"
-              >
-                <FileText className="w-3.5 h-3.5 text-[#f3dc8f]" />
-                NOT IN DECKS LIST
-              </button>
-
-              <button
-                onClick={() => setSellSelectMode((v) => !v)}
-                className={`px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer ${
-                  sellSelectMode ? 'arena-btn-pink' : 'arena-btn-secondary'
-                }`}
-                title="Click cards in your collection to add them to a sell list"
-              >
-                <CheckSquare className="w-3.5 h-3.5" />
-                {sellSelectMode ? 'DONE SELECTING' : 'SELECT TO SELL'}
-              </button>
-
-              <button
-                onClick={() => {
-                  setSellModalSource(sellSelectedIds.size > 0 ? 'selected' : 'unused');
-                  setSellModalOpen(true);
-                }}
-                className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
-                title="Generate a Buylist / Sell List for cards not in any deck or cards you selected"
-              >
-                <DollarSign className="w-3.5 h-3.5 text-[#f3dc8f]" />
-                SELL / BUYLIST{sellSelectedIds.size > 0 ? ` (${sellSelectedIds.size})` : ''}
-              </button>
-            </>
-          )}
         </div>
       </div>
 

@@ -4,7 +4,7 @@ import {
   Swords,
   Heart,
   Link2,
-  Compass,
+  Hammer,
   Crown,
   ArrowRight,
 } from 'lucide-react';
@@ -109,36 +109,36 @@ export const HomeView: React.FC<HomeViewProps> = ({
       {/* Parchment Overview Header + KPI Strip */}
       <section className="arena-panel-gold p-5 sm:p-6 space-y-5">
         <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
-          <div className="space-y-1.5 max-w-2xl">
+          <div className="space-y-1 max-w-xl">
             <h1 className="font-arena text-2xl sm:text-3xl font-black text-[#2a1606] tracking-wide">
-              My MTG Commander Collection
+              My Commander Vault
             </h1>
-            <p className="text-[15.5px] text-[#5a4325]">
-              Track every Commander card printing &amp; what you paid, build Physical Decks strictly from cards you own, test upgrades in What-If Decks, and manage your Commander Want List.
+            <p className="text-sm sm:text-[15px] text-[#5a4325]">
+              Manage your cards, build Commander decks from what you own, and track upgrades in one place.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
-              onClick={onOpenArchidektImport}
+              onClick={() => onNavigate('deckbuilding')}
               className="arena-btn-primary px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
             >
-              <Link2 className="w-4 h-4" />
-              Import Deck
+              <Hammer className="w-4 h-4" />
+              Build a Deck
             </button>
             <button
               onClick={() => onNavigate('collection')}
               className="arena-btn-secondary px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
             >
               <Layers className="w-4 h-4 text-[#f3dc8f]" />
-              Open Collection
+              My Collection
             </button>
             <button
-              onClick={() => onNavigate('explorer')}
-              className="arena-btn-cyan px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+              onClick={onOpenArchidektImport}
+              className="arena-btn-secondary px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
             >
-              <Compass className="w-4 h-4" />
-              Search Printings
+              <Link2 className="w-4 h-4 text-[#f3dc8f]" />
+              Import Deck
             </button>
           </div>
         </div>

@@ -105,6 +105,15 @@ export const api = {
       method: 'DELETE',
     }),
 
+  giveAwayDeck: (deckId: string, options?: { deductFromCollection?: boolean }) =>
+    apiJson<{ ok: boolean; deckName: string; deductedCount: number; vault: VaultData }>(
+      `/api/vault/decks/${encodeURIComponent(deckId)}/give-away`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ deductFromCollection: options?.deductFromCollection ?? true }),
+      }
+    ),
+
   // Want list
   addToWantList: (payload: {
     card: CardData;

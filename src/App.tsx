@@ -29,6 +29,9 @@ const CollectionView = lazy(() =>
 const DecksView = lazy(() =>
   import('./views/DecksView').then((m) => ({ default: m.DecksView }))
 );
+const DeckbuildingView = lazy(() =>
+  import('./views/DeckbuildingView').then((m) => ({ default: m.DeckbuildingView }))
+);
 const ArenaView = lazy(() =>
   import('./views/ArenaView').then((m) => ({ default: m.ArenaView }))
 );
@@ -346,6 +349,99 @@ export function App() {
     setSelectedDeckId(res.deck.id);
     setActiveTab('decks');
     flashToast(`Created synergistic What-If deck "${res.deck.name}"!`);
+    return res.deck;
+  };
+
+  const handleSaveBuiltDeckFromBuilder = async (payload: {
+    name: string;
+    kind: DeckKind;
+    description: string;
+    coverArt: string;
+    cards: DeckCardEntry[];
+  }) => {
+    const res = await api.createDeck({
+      name: payload.name,
+      kind: payload.kind,
+      description: payload.description,
+      coverArt: payload.coverArt,
+      cards: payload.cards,
+    });
+    setVault((prev) => ({ ...prev, decks: res.decks }));
+    setSelectedDeckId(res.deck.id);
+    setActiveTab('decks');
+    flashToast(
+      `Saved ${payload.kind === 'sandbox' ? 'What-If' : 'Physical'} deck "${res.deck.name}"!`
+    );
+    return res.deck;
+  };
+
+  const handleGiveAwayDeck = async (deck: CommanderDeck) => {
+    const res = await api.giveAwayDeck(deck.id, { deductFromCollection: true });
+    setVault(res.vault);
+    if (selectedDeckId === deck.id) setSelectedDeckId(null);
+    flashToast(
+      `Gave away "${res.deckName}" and removed ${res.deductedCount} card(s) from your Collection.`
+    );
+  };
+
+  const handleCreateWhatIfWithSwaps = async (
+    sourceDeck: CommanderDeck,
+    swaps: { addCard: CardData; cutEntry: DeckCardEntry | null }[]
+  ) => {
+    let nextCards: DeckCardEntry[] = sourceDeck.cards.map((entry) => ({
+      ...entry,
+      card: { ...entry.card },
+    }));
+
+    for (const swap of swaps) {
+      if (swap.cutEntry) {
+        const cut = swap.cutEntry;
+        const cutIdx = nextCards.findIndex(
+          (c) =>
+            c.card.id === cut.card.id &&
+            Boolean(c.isMaybeboard) === Boolean(cut.isMaybeboard)
+        );
+        if (cutIdx !== -1) {
+          if (nextCards[cutIdx].quantity > 1) {
+            nextCards[cutIdx] = {
+              ...nextCards[cutIdx],
+              quantity: nextCards[cutIdx].quantity - 1,
+            };
+          } else {
+            nextCards.splice(cutIdx, 1);
+          }
+        }
+      }
+      const alreadyIdx = nextCards.findIndex(
+        (c) => !c.isMaybeboard && c.card.name.toLowerCase() === swap.addCard.name.toLowerCase()
+      );
+      if (alreadyIdx === -1) {
+        nextCards.push({
+          card: swap.addCard,
+          quantity: 1,
+          category: getPrimaryCardType(swap.addCard.typeLine),
+          isCommander: false,
+        });
+      }
+    }
+
+    const existingCount = vault.decks.filter(
+      (d) => getDeckKind(d) === 'sandbox' && d.derivedFromDeckId === sourceDeck.id
+    ).length;
+    const baseName = `${sourceDeck.name} — Upgrades`;
+    const name = existingCount > 0 ? `${baseName} #${existingCount + 1}` : baseName;
+    const res = await api.createDeck({
+      name,
+      kind: 'sandbox',
+      derivedFromDeckId: sourceDeck.id,
+      derivedFromDeckName: sourceDeck.name,
+      description: `What-If upgrade test for "${sourceDeck.name}" with ${swaps.length} owned card swap(s).`,
+      coverArt: sourceDeck.coverArt,
+      cards: nextCards,
+    });
+    setVault((prev) => ({ ...prev, decks: res.decks }));
+    setSelectedDeckId(res.deck.id);
+    flashToast(`Created What-If copy "${res.deck.name}" with ${swaps.length} upgrade(s)!`);
     return res.deck;
   };
 
@@ -940,6 +1036,9 @@ export function App() {
                 onFinalizedPreconVault={handleFinalizedPreconVault}
                 onUpdateDeck={handleUpdateDeck}
                 onDeleteDeck={handleDeleteDeck}
+                onGiveAwayDeck={handleGiveAwayDeck}
+                onCreateWhatIfWithSwaps={handleCreateWhatIfWithSwaps}
+                onOpenDeckbuilder={() => setActiveTab('deckbuilding')}
                 onOpenArchidektImport={() => setArchidektOpen(true)}
                 onInspectCard={(card, tab = 'details') => setInspected({ card, tab })}
                 onInspectDeckCard={(card, tab, onSwap) =>
@@ -965,6 +1064,16 @@ export function App() {
                   setArenaInitialDeck(deck || null);
                   setActiveTab('arena');
                 }}
+              />
+            ) : activeTab === 'deckbuilding' ? (
+              <DeckbuildingView
+                collection={vault.collection}
+                decks={vault.decks}
+                cardMeta={cardMeta}
+                onInspectCard={(card, tab = 'details') => setInspected({ card, tab })}
+                onSaveBuiltDeck={handleSaveBuiltDeckFromBuilder}
+                onSavePreconDeconstructDeck={handleSavePreconDeconstructDeck}
+                onFinalizedPreconVault={handleFinalizedPreconVault}
               />
             ) : activeTab === 'arena' ? (
               <ArenaView
