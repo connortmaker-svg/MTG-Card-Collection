@@ -33,6 +33,9 @@ import {
   VolumeX,
   Zap,
   Crown,
+  Focus,
+  RefreshCw,
+  ZoomIn,
 } from 'lucide-react';
 import { createWorker, type Worker as TesseractWorker } from 'tesseract.js';
 import { api } from '../../api';
@@ -85,6 +88,18 @@ import {
   searchMossHashDb,
   type MossRgbHash,
 } from '../../utils/mossHash';
+import {
+  applySafeTrackConstraint,
+  getShortCameraLensLabel,
+  isLikelyUltraWideLabel,
+  isRearCameraLabel,
+  openMobileFriendlyCameraStream,
+  readCameraCapabilities,
+  scoreRearCameraDevice,
+  triggerCameraTapFocus,
+  wakeCameraAutofocus,
+  type CameraControlCapabilities,
+} from '../../utils/mobileCamera';
 
 interface CameraScannerModalProps {
   open: boolean;
@@ -295,6 +310,18 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const [cameraReady, setCameraReady] = useState(false);
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
+  const [camCaps, setCamCaps] = useState<CameraControlCapabilities | null>(null);
+  const [cameraZoom, setCameraZoom] = useState<number>(1);
+  const [manualFocusEnabled, setManualFocusEnabled] = useState(false);
+  const [manualFocusDist, setManualFocusDist] = useState<number>(0);
+  const [tapFocusReticle, setTapFocusReticle] = useState<{
+    left: number;
+    top: number;
+    status: 'focusing' | 'locked';
+  } | null>(null);
+  const tapFocusTimerRef = useRef<number | null>(null);
+  const autoPickedBestLensRef = useRef(false);
+  const nativeCamInputRef = useRef<HTMLInputElement | null>(null);
 
   // OCR engine & Card Slinger motion-gated auto-scan state
   const workerRef = useRef<TesseractWorker | null>(null);
@@ -577,6 +604,9 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     }
     setTorchOn(false);
     setTorchSupported(false);
+    setCamCaps(null);
+    setManualFocusEnabled(false);
+    setTapFocusReticle(null);
     setCameraReady(false);
   }, []);
 
@@ -586,20 +616,12 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       setCameraError(null);
       try {
         if (!navigator.mediaDevices?.getUserMedia) {
-          setCameraError('Camera API is not available in this environment.');
+          setCameraError(
+            'Live browser camera requires HTTPS or localhost. Tap "Use Phone Camera" below to snap cards with your phone’s native camera!'
+          );
           return;
         }
-        const constraints: MediaStreamConstraints = {
-          video: deviceId
-            ? { deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
-            : {
-                facingMode: { ideal: 'environment' },
-                width: { ideal: 1920 },
-                height: { ideal: 1080 },
-              },
-          audio: false,
-        };
-        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        const stream = await openMobileFriendlyCameraStream(deviceId);
         streamRef.current = stream;
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
@@ -612,26 +634,68 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         setDevices(cams);
         const activeTrack = stream.getVideoTracks()[0];
         const activeId = deviceId || activeTrack?.getSettings?.().deviceId || cams[0]?.deviceId || 'default';
+        const activeDev = cams.find((c) => c.deviceId === activeId);
+
+        // Read hardware capabilities (AF modes, focusDistance, zoom, torch)
+        const caps = readCameraCapabilities(activeTrack);
+
+        // Multi-lens Android fix (e.g. Samsung Galaxy A15 50MP Main vs 5MP fixed-focus Ultrawide):
+        // If browser auto-picked a fixed-focus ultrawide or non-AF lens while a better rear lens exists, switch once!
+        if (!deviceId && !autoPickedBestLensRef.current && cams.length > 1) {
+          const rearCams = cams
+            .map((d, idx) => ({ device: d, score: scoreRearCameraDevice(d, idx) }))
+            .filter((x) => x.score > -50)
+            .sort((a, b) => b.score - a.score);
+          const bestRear = rearCams[0]?.device;
+          const activeHasNoAf = !caps.supportsContinuousFocus && !caps.supportsSingleShotFocus;
+          const activeIsUltraWide = Boolean(activeDev && isLikelyUltraWideLabel(activeDev.label));
+          if (bestRear && bestRear.deviceId && bestRear.deviceId !== activeId && (activeIsUltraWide || activeHasNoAf)) {
+            autoPickedBestLensRef.current = true;
+            setSelectedDeviceId(bestRear.deviceId);
+            void startCamera(bestRear.deviceId);
+            return;
+          }
+        }
+
         if (!deviceId && cams.length > 0) {
           setSelectedDeviceId(activeId);
         }
         const loadedCalib = loadCameraCalibration(activeId);
         setCalibration(loadedCalib);
 
-        // Request continuous autofocus when supported so the iPhone lens smoothly tracks rising card stacks
-        const caps = activeTrack?.getCapabilities?.() as
-          | (MediaTrackCapabilities & { torch?: boolean; focusMode?: string[] })
-          | undefined;
-        if (caps?.focusMode?.includes('continuous')) {
-          void activeTrack
-            .applyConstraints({
-              advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
-            })
-            .catch(() => {});
+        setCamCaps(caps);
+        setManualFocusEnabled(false);
+        if (caps.focusDistance && caps.currentFocusDistance !== null) {
+          setManualFocusDist(caps.currentFocusDistance);
         }
-        const canTorch = Boolean(caps?.torch);
-        setTorchSupported(canTorch);
-        if (canTorch && loadedCalib.torchEnabled) {
+
+        // Restore saved zoom per camera lens (huge win on phones with 12-15cm minimum focus distance!)
+        let targetZoom = caps.currentZoom;
+        if (caps.zoom) {
+          try {
+            const savedZoomRaw = localStorage.getItem(`mtg_cam_zoom_${activeId}`);
+            if (savedZoomRaw) {
+              const parsed = Number(savedZoomRaw);
+              if (Number.isFinite(parsed) && parsed >= caps.zoom.min && parsed <= caps.zoom.max) {
+                targetZoom = parsed;
+              }
+            }
+          } catch {
+            // ignore storage errors
+          }
+          setCameraZoom(targetZoom);
+          if (Math.abs(targetZoom - caps.currentZoom) > 0.02) {
+            void applySafeTrackConstraint(activeTrack, { zoom: targetZoom });
+          }
+        } else {
+          setCameraZoom(1);
+        }
+
+        // Wake up continuous autofocus + exposure + white balance (fires single-shot -> continuous kick on Android!)
+        void wakeCameraAutofocus(activeTrack);
+
+        setTorchSupported(caps.torch);
+        if (caps.torch && loadedCalib.torchEnabled) {
           const ok = await applyTorchToStream(stream, true);
           setTorchOn(ok);
         } else {
@@ -640,13 +704,100 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       } catch (err) {
         setCameraError(
           err instanceof Error
-            ? `Could not access camera: ${err.message}. Check your browser camera permissions or use Upload Photo.`
-            : 'Could not access camera.'
+            ? `Could not access live camera: ${err.message}. Use your phone's native camera button below or check browser permissions.`
+            : 'Could not access live camera.'
         );
       }
     },
     [stopCamera, applyTorchToStream]
   );
+
+  const handleSetCameraZoom = useCallback(
+    async (nextZoom: number) => {
+      const track = streamRef.current?.getVideoTracks?.()[0];
+      if (!track || !camCaps?.zoom) return;
+      const clamped = Math.max(
+        camCaps.zoom.min,
+        Math.min(camCaps.zoom.max, Math.round(nextZoom * 10) / 10)
+      );
+      setCameraZoom(clamped);
+      await applySafeTrackConstraint(track, { zoom: clamped });
+      try {
+        localStorage.setItem(`mtg_cam_zoom_${selectedDeviceId || 'default'}`, String(clamped));
+      } catch {
+        // ignore
+      }
+    },
+    [camCaps, selectedDeviceId]
+  );
+
+  const handleSetManualFocus = useCallback(
+    async (dist: number) => {
+      const track = streamRef.current?.getVideoTracks?.()[0];
+      if (!track || !camCaps?.focusDistance) return;
+      const clamped = Math.max(camCaps.focusDistance.min, Math.min(camCaps.focusDistance.max, dist));
+      setManualFocusEnabled(true);
+      setManualFocusDist(clamped);
+      await applySafeTrackConstraint(track, { focusMode: 'manual' });
+      await applySafeTrackConstraint(track, { focusDistance: clamped });
+    },
+    [camCaps]
+  );
+
+  const handleReturnToAutoFocus = useCallback(async () => {
+    const track = streamRef.current?.getVideoTracks?.()[0];
+    setManualFocusEnabled(false);
+    if (!track) return;
+    await wakeCameraAutofocus(track);
+  }, []);
+
+  const handleViewfinderTapFocus = useCallback(
+    async (e: React.MouseEvent<HTMLDivElement>) => {
+      if (cropEditMode || !cameraReady || !videoStageRef.current) return;
+      const stageRect = videoStageRef.current.getBoundingClientRect();
+      const relX = e.clientX - stageRect.left;
+      const relY = e.clientY - stageRect.top;
+      const draw = videoDrawRect || { left: 0, top: 0, width: stageRect.width, height: stageRect.height };
+      const normX = Math.max(0.05, Math.min(0.95, (relX - draw.left) / Math.max(1, draw.width)));
+      const normY = Math.max(0.05, Math.min(0.95, (relY - draw.top) / Math.max(1, draw.height)));
+
+      setTapFocusReticle({ left: relX, top: relY, status: 'focusing' });
+      if (tapFocusTimerRef.current) window.clearTimeout(tapFocusTimerRef.current);
+
+      setManualFocusEnabled(false);
+      const track = streamRef.current?.getVideoTracks?.()[0];
+      await triggerCameraTapFocus(track, mirrorPreview ? 1 - normX : normX, normY);
+
+      setTapFocusReticle({ left: relX, top: relY, status: 'locked' });
+      tapFocusTimerRef.current = window.setTimeout(() => {
+        setTapFocusReticle(null);
+      }, 950);
+    },
+    [cropEditMode, cameraReady, videoDrawRect, mirrorPreview]
+  );
+
+  // Ordered rear lenses first, then any other cameras, for 1-tap lens cycling on multi-lens phones (Galaxy A15, iPhone Pro, etc.)
+  const orderedCameras = useMemo(() => {
+    if (devices.length <= 1) return devices;
+    const rear = devices.filter((d) => isRearCameraLabel(d.label));
+    if (rear.length >= 2) return rear;
+    return devices;
+  }, [devices]);
+
+  const activeLensIndex = useMemo(() => {
+    const idx = orderedCameras.findIndex((d) => d.deviceId === selectedDeviceId);
+    return idx >= 0 ? idx : 0;
+  }, [orderedCameras, selectedDeviceId]);
+
+  const handleCycleLens = useCallback(() => {
+    if (orderedCameras.length <= 1) return;
+    const next = orderedCameras[(activeLensIndex + 1) % orderedCameras.length];
+    if (next?.deviceId) {
+      autoPickedBestLensRef.current = true;
+      setSelectedDeviceId(next.deviceId);
+      void startCamera(next.deviceId);
+    }
+  }, [orderedCameras, activeLensIndex, startCamera]);
 
   const toggleTorch = useCallback(async () => {
     const next = !torchOn;
@@ -2940,32 +3091,100 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           <div className="order-1 lg:order-none lg:col-span-6 lg:col-start-1 lg:row-start-1 flex flex-col gap-2.5">
             {mode === 'camera' ? (
               <>
-                {/* Live Video Stage (compact on mobile so Scan + Index + Detected Card + Add & Next all stay visible!) */}
+                {/* Live Video Stage (tap anywhere on the card to refocus!) */}
                 <div
                   ref={videoStageRef}
-                  className="relative rounded-[6px] overflow-hidden bg-[#0c1b13] border-2 border-[#6e5018] h-[30dvh] min-h-[185px] max-h-[255px] sm:h-auto sm:max-h-none sm:aspect-video flex items-center justify-center shadow-inner select-none"
+                  onClick={(e) => void handleViewfinderTapFocus(e)}
+                  className="relative rounded-[6px] overflow-hidden bg-[#0c1b13] border-2 border-[#6e5018] h-[30dvh] min-h-[185px] max-h-[255px] sm:h-auto sm:max-h-none sm:aspect-video flex items-center justify-center shadow-inner select-none cursor-crosshair"
                 >
                   {cameraError ? (
-                    <div className="p-6 text-center space-y-3 max-w-md">
+                    <div className="p-6 text-center space-y-3 max-w-md" onClick={(e) => e.stopPropagation()}>
                       <AlertCircle className="w-8 h-8 text-[#f3dc8f] mx-auto" />
                       <div className="text-sm font-semibold text-[#f0e4c6]">{cameraError}</div>
-                      <button
-                        type="button"
-                        onClick={() => setMode('upload')}
-                        className="arena-btn-primary px-4 py-2 text-xs cursor-pointer"
-                      >
-                        UPLOAD A CARD PHOTO INSTEAD
-                      </button>
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => nativeCamInputRef.current?.click()}
+                          className="arena-btn-primary px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Camera className="w-3.5 h-3.5" />
+                          USE PHONE CAMERA
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setMode('upload')}
+                          className="arena-btn-secondary px-4 py-2 text-xs cursor-pointer"
+                        >
+                          UPLOAD PHOTO
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <>
                       <video
                         ref={videoRef}
                         playsInline
+                        autoPlay
                         muted
                         onLoadedMetadata={recomputeVideoDrawRect}
                         className={`w-full h-full object-contain ${mirrorPreview ? '-scale-x-100' : ''}`}
                       />
+
+                      {/* Tap-to-Focus Animated Golden Reticle */}
+                      {tapFocusReticle && (
+                        <div
+                          className={`pointer-events-none absolute z-30 -translate-x-1/2 -translate-y-1/2 w-14 h-14 rounded-[4px] border-2 transition-all duration-200 ${
+                            tapFocusReticle.status === 'locked'
+                              ? 'border-[#86efac] scale-90 shadow-[0_0_12px_rgba(134,239,172,0.85)]'
+                              : 'border-[#f3dc8f] scale-110 shadow-[0_0_12px_rgba(243,220,143,0.85)]'
+                          }`}
+                          style={{ left: `${tapFocusReticle.left}px`, top: `${tapFocusReticle.top}px` }}
+                        />
+                      )}
+
+                      {/* Top-Left Mobile HUD: 1-Tap Lens Switcher + Refocus (crucial for Galaxy A15 & multi-lens phones!) */}
+                      {cameraReady && !cropEditMode && (
+                        <div
+                          className="absolute top-2.5 left-2.5 flex items-center gap-1.5 z-20"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {orderedCameras.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={handleCycleLens}
+                              title="Switch rear camera lens (e.g. Main vs Macro vs Wide)"
+                              className="px-2 py-1 rounded-[2px] bg-[#1f130a]/90 hover:bg-[#3b2413] border border-[#c9a24a] text-[10px] font-arena font-bold text-[#f3dc8f] flex items-center gap-1 cursor-pointer shadow"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>
+                                {getShortCameraLensLabel(orderedCameras[activeLensIndex], activeLensIndex)} (
+                                {activeLensIndex + 1}/{orderedCameras.length})
+                              </span>
+                            </button>
+                          )}
+                          {(camCaps?.supportsContinuousFocus || camCaps?.supportsSingleShotFocus) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setManualFocusEnabled(false);
+                                const track = streamRef.current?.getVideoTracks?.()[0];
+                                void triggerCameraTapFocus(track, 0.5, 0.5);
+                                if (videoStageRef.current) {
+                                  const r = videoStageRef.current.getBoundingClientRect();
+                                  setTapFocusReticle({ left: r.width / 2, top: r.height / 2, status: 'locked' });
+                                  if (tapFocusTimerRef.current) window.clearTimeout(tapFocusTimerRef.current);
+                                  tapFocusTimerRef.current = window.setTimeout(() => setTapFocusReticle(null), 900);
+                                }
+                              }}
+                              title="Force camera lens to refocus on the center card"
+                              className="px-2 py-1 rounded-[2px] bg-[#1f130a]/90 hover:bg-[#3b2413] border border-[#c9a24a] text-[10px] font-arena font-bold text-[#f3dc8f] flex items-center gap-1 cursor-pointer shadow"
+                            >
+                              <Focus className="w-3 h-3" />
+                              <span>Focus</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
 
                       {/* Auto-Detected / Custom Crop Lock Badge + 1-Tap Lock + Live Stack-Height Zoom Indicator */}
                       <div className="absolute top-2.5 right-2.5 flex flex-col items-end gap-1 z-10">
@@ -3308,7 +3527,122 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                       <span className="hidden sm:inline">{torchOn ? 'On' : 'Light'}</span>
                     </button>
                   )}
+
+                  {/* Native Phone Camera 1-Tap Capture (foolproof hardware AF fallback for any phone!) */}
+                  <button
+                    type="button"
+                    onClick={() => nativeCamInputRef.current?.click()}
+                    title="Snap a razor-sharp photo with your phone's built-in Camera app (best fallback if browser autofocus struggles)"
+                    className="px-2.5 py-3 sm:py-2.5 text-xs arena-btn-secondary flex items-center justify-center gap-1 cursor-pointer shrink-0"
+                  >
+                    <Camera className="w-4 h-4 text-[#f3dc8f]" />
+                    <span className="hidden sm:inline">Phone Cam</span>
+                  </button>
+                  <input
+                    ref={nativeCamInputRef}
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) {
+                        setUploadAutoCrop(true);
+                        setMode('upload');
+                        handlePhotoSelect(f);
+                      }
+                      e.target.value = '';
+                    }}
+                  />
                 </div>
+
+                {/* Mobile Optical Zoom + Manual Focus Assist Strip (solves minimum-focus-distance blur on Galaxy A15 & Android!) */}
+                {cameraReady && (camCaps?.zoom || camCaps?.supportsManualFocus) && (
+                  <div className="parch-inset px-2.5 py-2 space-y-2 text-[11px]">
+                    {camCaps.zoom && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#4a2c0c] flex items-center gap-1 shrink-0">
+                          <ZoomIn className="w-3.5 h-3.5 text-[#7a5428]" />
+                          Zoom {cameraZoom.toFixed(1)}×
+                        </span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {[1, 1.5, 2, 2.5]
+                            .filter((z) => z >= camCaps.zoom!.min && z <= camCaps.zoom!.max)
+                            .map((z) => (
+                              <button
+                                key={z}
+                                type="button"
+                                onClick={() => void handleSetCameraZoom(z)}
+                                className={`px-1.5 py-0.5 rounded-[2px] font-mono-num text-[10px] font-bold border cursor-pointer ${
+                                  Math.abs(cameraZoom - z) < 0.12
+                                    ? 'bg-[#2a1606] text-[#f3dc8f] border-[#6e5018]'
+                                    : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f]'
+                                }`}
+                              >
+                                {z}×
+                              </button>
+                            ))}
+                        </div>
+                        <input
+                          type="range"
+                          min={camCaps.zoom.min}
+                          max={camCaps.zoom.max}
+                          step={camCaps.zoom.step}
+                          value={cameraZoom}
+                          onChange={(e) => void handleSetCameraZoom(Number(e.target.value))}
+                          className="flex-1 min-w-[90px] accent-[#7a5428]"
+                        />
+                        <span className="text-[10px] text-[#5a4325] hidden sm:inline">
+                          Tip: hold phone ~8&quot; back at 1.5–2× for sharp focus
+                        </span>
+                      </div>
+                    )}
+
+                    {camCaps.supportsManualFocus && camCaps.focusDistance && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[#a9874f]/40">
+                        <span className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#4a2c0c] flex items-center gap-1 shrink-0">
+                          <Focus className="w-3.5 h-3.5 text-[#7a5428]" />
+                          Focus
+                        </span>
+                        <div className="inline-flex rounded-[2px] border border-[#8a682a] overflow-hidden shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void handleReturnToAutoFocus()}
+                            className={`px-2 py-0.5 text-[10px] font-bold cursor-pointer ${
+                              !manualFocusEnabled
+                                ? 'bg-[#2f6e3a] text-white'
+                                : 'bg-[#fbf3dc] text-[#4a2c0c]'
+                            }`}
+                          >
+                            Auto
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleSetManualFocus(manualFocusDist)}
+                            className={`px-2 py-0.5 text-[10px] font-bold cursor-pointer ${
+                              manualFocusEnabled
+                                ? 'bg-[#2b5276] text-white'
+                                : 'bg-[#fbf3dc] text-[#4a2c0c]'
+                            }`}
+                          >
+                            Manual
+                          </button>
+                        </div>
+                        <span className="text-[10px] text-[#5a4325]">Near</span>
+                        <input
+                          type="range"
+                          min={camCaps.focusDistance.min}
+                          max={camCaps.focusDistance.max}
+                          step={camCaps.focusDistance.step}
+                          value={manualFocusDist}
+                          onChange={(e) => void handleSetManualFocus(Number(e.target.value))}
+                          className="flex-1 min-w-[90px] accent-[#2b5276]"
+                        />
+                        <span className="text-[10px] text-[#5a4325]">Far</span>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Dedicated Mobile-Friendly Visual Set Indexing Panel (1 tap from primary bar!) */}
                 {(indexDrawerOpen || Boolean(indexingState)) && (
