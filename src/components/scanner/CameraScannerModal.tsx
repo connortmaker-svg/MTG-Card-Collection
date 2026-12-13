@@ -248,6 +248,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     'none' | 'queue' | 'settings' | 'printings' | 'lookup'
   >('none');
   const [selectedFoil, setSelectedFoil] = useState(false);
+  const [addedToast, setAddedToast] = useState<string | null>(null);
+  const addedToastTimerRef = useRef<number | null>(null);
 
   const loadSavedGuideBox = useCallback((deviceId: string) => {
     try {
@@ -1484,10 +1486,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     }
   }, [handleSetViewZoom, saveGuideBoxForCamera, selectedDeviceId, updateCalibration]);
 
-  // Drag anywhere outside the golden frame while zoomed (>1x) to pan the webcam view smoothly
+  // Drag anywhere outside the golden frame / HUD buttons while zoomed (>1x) to pan the webcam view smoothly
   const handleStagePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     if (viewZoomRef.current <= 1.02 || !videoLayout) return;
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('button, a, input, select, textarea, [data-scanner-hud]')) {
+      return;
+    }
     panDragRef.current = {
       pointerId: e.pointerId,
       startClientX: e.clientX,
@@ -1498,11 +1504,6 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       dispH: videoLayout.dispH,
       moved: false,
     };
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // ignore
-    }
   }, [videoLayout]);
 
   const handleStagePointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
@@ -1514,6 +1515,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       if (Math.hypot(dx, dy) < 6) return;
       drag.moved = true;
       setCropEditMode(true);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
     }
     const nextPan = {
       x: Math.max(-0.48, Math.min(0.48, Math.round((drag.startPanX - dx / Math.max(1, drag.dispW)) * 1000) / 1000)),
@@ -3172,9 +3178,20 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     [autoScan]
   );
 
+  const flashAddedToast = (card: CardData, isFoil: boolean, qty: number) => {
+    setAddedToast(
+      `✓ Added ${qty > 1 ? `${qty}× ` : ''}${card.name}${isFoil ? ' ★' : ''} (${card.setCode})`
+    );
+    if (addedToastTimerRef.current) window.clearTimeout(addedToastTimerRef.current);
+    addedToastTimerRef.current = window.setTimeout(() => {
+      setAddedToast(null);
+    }, 1500);
+  };
+
   const handleCardAction = (card: CardData, isFoil: boolean, qtyOverride?: number) => {
+    const qty = qtyOverride ?? (scanWorkflow === 'bulk' ? parsedBulkQty : 1);
     if (scanWorkflow === 'bulk') {
-      queueBulkCard(card, isFoil, qtyOverride ?? parsedBulkQty);
+      queueBulkCard(card, isFoil, qty);
       const foilVal = isFoil ? card.priceUsdFoil ?? 0 : 0;
       const regVal = card.priceUsd ?? 0;
       if (valueAlertEnabled && isFoil && foilVal >= valueAlertThreshold && regVal < valueAlertThreshold) {
@@ -3183,10 +3200,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       } else {
         playAuditPing('exact');
       }
+      flashAddedToast(card, isFoil, qty);
       advanceToNextCard(true);
     } else {
       void handleSingleQuickAdd(card, isFoil).then((ok) => {
-        if (ok) advanceToNextCard(true);
+        if (ok) {
+          flashAddedToast(card, isFoil, 1);
+          advanceToNextCard(true);
+        }
       });
     }
   };
@@ -3362,7 +3383,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     });
   }, [candidates, landFilter, landFullArtOnly]);
 
-  // Desktop & Webcam Keyboard Shortcuts (Space: Scan/Add, Enter: +1, S: Skip, F: Foil, R: Rotate, A: Auto-Scan, Esc: Close)
+  // Desktop & Webcam Keyboard Shortcuts:
+  // Enter / Y / Space (when card matched): Accept & Add (+1)
+  // Space (when idle): Scan now
+  // X / N / S / Backspace: Skip / Rescan
+  // F: Foil | P: Printings | R: Rotate 90° | A: Auto-Scan | + / - / 0: Zoom | Esc: Close
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -3389,29 +3414,38 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       }
       if (activeSheet !== 'none' || confirmCloseOpen) return;
 
-      if (e.code === 'Space') {
+      if (e.key === 'Enter' || e.key === 'y' || e.key === 'Y') {
+        if (bestMatch && !isDeckValidateMode) {
+          e.preventDefault();
+          unlockAudio();
+          handleCardAction(bestMatch, selectedFoil);
+        } else if (e.key === 'Enter' && mode === 'camera' && videoRef.current && cameraReady && !scanning) {
+          e.preventDefault();
+          unlockAudio();
+          void scanSourceElement(videoRef.current, false);
+        }
+      } else if (e.code === 'Space') {
         e.preventDefault();
         unlockAudio();
-        if (bestMatch && awaitingConfirm && !isDeckValidateMode) {
+        if (bestMatch && !isDeckValidateMode) {
           handleCardAction(bestMatch, selectedFoil);
         } else if (mode === 'camera' && videoRef.current && cameraReady && !scanning) {
           void scanSourceElement(videoRef.current, false);
         } else if (mode === 'upload' && uploadedImgRef.current && !scanning) {
           void scanSourceElement(uploadedImgRef.current, !uploadAutoCrop);
         }
-      } else if (e.key === 'Enter') {
-        if (bestMatch && !isDeckValidateMode) {
-          e.preventDefault();
-          unlockAudio();
-          handleCardAction(bestMatch, selectedFoil);
-        }
-      } else if (e.key === 's' || e.key === 'S') {
+      } else if (e.key === 'x' || e.key === 'X' || e.key === 'n' || e.key === 'N' || e.key === 's' || e.key === 'S' || e.key === 'Backspace') {
         e.preventDefault();
         unlockAudio();
-        if (bestMatch && awaitingConfirm) {
+        if (bestMatch) {
           advanceToNextCard(false);
         } else if (mode === 'camera' && videoRef.current && cameraReady && !scanning) {
           void scanSourceElement(videoRef.current, false);
+        }
+      } else if (e.key === 'p' || e.key === 'P') {
+        if (bestMatch) {
+          e.preventDefault();
+          setActiveSheet('printings');
         }
       } else if (e.key === 'f' || e.key === 'F') {
         e.preventDefault();
@@ -3528,35 +3562,39 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       >
         {mode === 'camera' ? (
           <>
-            <video
-              ref={videoRef}
-              playsInline
-              autoPlay
-              muted
-              onLoadedMetadata={recomputeVideoDrawRect}
-              style={
-                videoLayout
-                  ? {
-                      position: 'absolute',
-                      left: `${videoLayout.centerX}px`,
-                      top: `${videoLayout.centerY}px`,
-                      width: `${videoLayout.cssW}px`,
-                      height: `${videoLayout.cssH}px`,
-                      maxWidth: 'none',
-                      maxHeight: 'none',
-                      transform: `translate(-50%, -50%) ${mirrorPreview ? 'scaleX(-1) ' : ''}rotate(${rotationDeg}deg)`,
-                    }
-                  : undefined
-              }
-              className={
-                videoLayout
-                  ? 'object-fill'
-                  : `w-full h-full ${videoFitMode === 'contain' ? 'object-contain' : 'object-cover'} ${mirrorPreview ? '-scale-x-100' : ''}`
-              }
-            />
+            <div className="pointer-events-none absolute inset-0 z-0 overflow-hidden isolate">
+              <video
+                ref={videoRef}
+                playsInline
+                autoPlay
+                muted
+                onLoadedMetadata={recomputeVideoDrawRect}
+                style={
+                  videoLayout
+                    ? {
+                        position: 'absolute',
+                        left: `${videoLayout.centerX}px`,
+                        top: `${videoLayout.centerY}px`,
+                        width: `${videoLayout.cssW}px`,
+                        height: `${videoLayout.cssH}px`,
+                        maxWidth: 'none',
+                        maxHeight: 'none',
+                        transform: `translate(-50%, -50%) ${mirrorPreview ? 'scaleX(-1) ' : ''}rotate(${rotationDeg}deg)`,
+                      }
+                    : undefined
+                }
+                className={
+                  videoLayout
+                    ? 'pointer-events-none object-fill'
+                    : `pointer-events-none w-full h-full ${videoFitMode === 'contain' ? 'object-contain' : 'object-cover'} ${mirrorPreview ? '-scale-x-100' : ''}`
+                }
+              />
+            </div>
             {cameraError && (
               <div
-                className="absolute inset-0 z-[15] flex flex-col items-center justify-center p-6 pb-40 text-center gap-3 bg-[#120e0a]/95"
+                data-scanner-hud="1"
+                className="absolute inset-0 z-[22] flex flex-col items-center justify-center p-6 pb-40 text-center gap-3 bg-[#120e0a]/95"
+                onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => e.stopPropagation()}
               >
                 <AlertCircle className="w-10 h-10 text-[#f3dc8f]" />
@@ -3664,8 +3702,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           <div
             className={
               guideBox
-                ? 'pointer-events-none absolute inset-0 z-10'
-                : 'pointer-events-none absolute inset-0 z-10 flex items-center justify-center pb-[152px] pt-[56px] px-8'
+                ? 'pointer-events-none absolute inset-0 z-20'
+                : 'pointer-events-none absolute inset-0 z-20 flex items-center justify-center pb-[152px] pt-[56px] px-8'
             }
           >
             <div
@@ -3780,7 +3818,9 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
         {/* TOP-LEFT FLOATING PILL: CLOSE + MODE + 1-TAP LENS SWITCHER */}
         <div
-          className="absolute top-3 left-3 pt-safe z-20 flex items-center gap-2"
+          data-scanner-hud="1"
+          className="absolute top-3 left-3 pt-safe z-30 flex items-center gap-2"
+          onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
         >
           <button
@@ -3861,9 +3901,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           )}
         </div>
 
-        {/* TOP-RIGHT VERTICAL FLOATING GLASS PILL (EXACT MANABOX LAYOUT: TRAY + FLASH + SETTINGS) */}
+        {/* TOP-RIGHT VERTICAL FLOATING GLASS PILL (EXACT MANABOX LAYOUT: TRAY + FLASH + SETTINGS + ZOOM) */}
         <div
-          className="absolute top-3 right-3 pt-safe z-20 flex flex-col items-center gap-1 rounded-full bg-black/55 backdrop-blur-md border border-white/15 p-1.5 shadow-xl"
+          data-scanner-hud="1"
+          className="absolute top-3 right-3 pt-safe z-30 flex flex-col items-center gap-1 rounded-full bg-black/55 backdrop-blur-md border border-white/15 p-1.5 shadow-xl"
+          onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
         >
           {/* Queue / Tray Button with Gold Counter Badge */}
@@ -3962,9 +4004,17 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
         {/* FLOATING BOTTOM OVERLAY STACK (DETECTED CARD PILL + QUICK ACTION PILL) */}
         <div
-          className="absolute inset-x-0 bottom-3 z-20 px-3 flex flex-col items-center gap-2 pointer-events-none"
+          data-scanner-hud="1"
+          className="absolute inset-x-0 bottom-3 z-30 px-3 flex flex-col items-center gap-2 pointer-events-none"
+          onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
         >
+          {/* Brief Green Confirmation Toast when Accepting a Card */}
+          {addedToast && (
+            <div className="pointer-events-none max-w-md w-full rounded-full bg-[#1e5c2a]/95 border border-[#86efac] text-white px-4 py-1.5 text-xs font-arena font-bold text-center shadow-2xl">
+              {addedToast}
+            </div>
+          )}
           {/* Floating $$$ High-Value Money Card Alert Banner */}
           {bestMatchValueHit && bestMatch && (
             <div className="pointer-events-auto max-w-md w-full rounded-full bg-gradient-to-r from-[#f5c842] via-[#ffe27a] to-[#f5c842] text-[#221404] px-4 py-1.5 flex items-center justify-between gap-2 shadow-2xl border border-[#fff2b2]">
@@ -4112,12 +4162,13 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             )}
           </div>
 
-          {/* BOTTOM QUICK-ACTION PILL (EXACT MANABOX "Normal | #190 | FOIL | +1" PILL) */}
+          {/* BOTTOM QUICK-ACTION PILL (EXACT MANABOX "Normal | #190 | Skip/Scan | Accept +1" PILL) */}
           <div className="pointer-events-auto max-w-md w-full rounded-full bg-[#181512]/88 backdrop-blur-md border border-white/15 px-2 py-1.5 flex items-center justify-between gap-1 shadow-2xl">
             {/* Finish Toggle: Normal / Foil */}
             <button
               type="button"
               onClick={() => setSelectedFoil((f) => !f)}
+              title="Toggle Normal / Foil (hotkey: F)"
               className={`px-3 py-1.5 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
                 selectedFoil
                   ? 'bg-[#f5a623]/25 text-[#fde047] border border-[#f5a623]/70'
@@ -4132,6 +4183,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               type="button"
               disabled={!bestMatch}
               onClick={() => setActiveSheet('printings')}
+              title="Switch printing (hotkey: P)"
               className="px-2.5 py-1.5 rounded-full text-xs font-mono-num font-semibold text-white/90 hover:bg-white/10 disabled:opacity-35 flex items-center gap-1 cursor-pointer truncate max-w-[110px]"
             >
               <span>
@@ -4145,7 +4197,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               disabled={scanning || (mode === 'camera' && !cameraReady)}
               onClick={() => {
                 unlockAudio();
-                if (bestMatch && awaitingConfirm) {
+                if (bestMatch) {
                   advanceToNextCard(false);
                 } else if (mode === 'camera' && videoRef.current) {
                   void scanSourceElement(videoRef.current, false);
@@ -4153,12 +4205,16 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                   void scanSourceElement(uploadedImgRef.current, !uploadAutoCrop);
                 }
               }}
-              className="px-3 py-1.5 rounded-full text-xs font-semibold text-white/85 hover:bg-white/10 disabled:opacity-35 cursor-pointer"
+              title={bestMatch ? 'Reject / Skip card (hotkey: X or N)' : 'Scan card now (hotkey: Space)'}
+              className="px-3 py-1.5 rounded-full text-xs font-semibold text-white/85 hover:bg-white/10 disabled:opacity-35 cursor-pointer flex items-center gap-1"
             >
-              {bestMatch && awaitingConfirm ? 'Skip' : 'Scan'}
+              <span>{bestMatch ? 'Skip' : 'Scan'}</span>
+              <kbd className="hidden sm:inline px-1 py-0.2 rounded bg-white/10 text-[9px] font-mono-num text-white/65">
+                {bestMatch ? 'X' : 'Space'}
+              </kbd>
             </button>
 
-            {/* Primary +1 / Add Action */}
+            {/* Primary Accept +1 / Add Action */}
             {!isDeckValidateMode ? (
               <button
                 type="button"
@@ -4168,10 +4224,16 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                   unlockAudio();
                   handleCardAction(bestMatch, selectedFoil);
                 }}
-                className="px-4 py-1.5 rounded-full bg-[#f5a623] hover:bg-[#ffba42] disabled:bg-white/15 disabled:text-white/35 text-[#1a1006] font-arena text-xs font-black tracking-wider flex items-center gap-1 cursor-pointer shrink-0 shadow"
+                title="Accept & Add card (hotkeys: Enter, Y, or Space)"
+                className="px-3.5 py-1.5 rounded-full bg-[#4ade80] hover:bg-[#86efac] disabled:bg-white/15 disabled:text-white/35 text-[#092413] font-arena text-xs font-black tracking-wider flex items-center gap-1 cursor-pointer shrink-0 shadow"
               >
-                <Plus className="w-3.5 h-3.5" />
-                <span>{scanWorkflow === 'bulk' ? parsedBulkQty : 1}</span>
+                <Check className="w-3.5 h-3.5" />
+                <span>+{scanWorkflow === 'bulk' ? parsedBulkQty : 1}</span>
+                {bestMatch && (
+                  <kbd className="hidden sm:inline ml-0.5 px-1 rounded bg-black/15 text-[9px] font-mono-num font-bold text-[#092413]">
+                    Enter
+                  </kbd>
+                )}
               </button>
             ) : (
               <button
@@ -4187,7 +4249,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       </div>
 
       {/* SLIM FIXED BOTTOM NAV BAR (MATCHES MANABOX BOTTOM BAR — ZERO SCROLL!) */}
-      <div className="bg-[#12100d] border-t border-white/10 pb-safe px-2 py-1.5 grid grid-cols-4 gap-1 shrink-0 z-30">
+      <div className="bg-[#12100d] border-t border-white/10 pb-safe px-2 py-1.5 grid grid-cols-4 gap-1 shrink-0 z-40">
         <button
           type="button"
           onClick={() => {
@@ -4256,7 +4318,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       {/* ================================================================= */}
       {activeSheet !== 'none' && (
         <div
-          className="fixed inset-0 z-40 bg-black/60 backdrop-blur-[2px] flex items-end justify-center"
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-end justify-center"
           onClick={() => setActiveSheet('none')}
         >
           <div
@@ -4606,7 +4668,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                     )}
 
                     <div className="hidden sm:block text-[11px] text-[#5a4325] pt-1 border-t border-[#d4be8e]/60">
-                      Desktop shortcuts: <strong>Space</strong> Scan/Add • <strong>Enter</strong> +1 • <strong>S</strong> Skip • <strong>F</strong> Foil • <strong>R</strong> Rotate • <strong>A</strong> Auto • <strong>+/−/0</strong> Zoom
+                      Hotkeys: <strong>Enter / Y / Space</strong> Accept +1 • <strong>Space</strong> Scan • <strong>X / N</strong> Skip • <strong>F</strong> Foil • <strong>P</strong> Printings • <strong>R</strong> Rotate • <strong>A</strong> Auto • <strong>+/−/0</strong> Zoom
                     </div>
                   </div>
 
@@ -5265,7 +5327,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       {/* Unsaved Bulk Queue Close Confirmation */}
       {confirmCloseOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          className="fixed inset-0 z-[60] bg-black/75 flex items-center justify-center p-4"
           onClick={() => setConfirmCloseOpen(false)}
         >
           <div
