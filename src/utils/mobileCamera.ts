@@ -228,8 +228,14 @@ export function readCameraCapabilities(
     caps.zoom.max > caps.zoom.min
       ? {
           min: caps.zoom.min,
-          max: Math.min(caps.zoom.max, 5), // Cap UI zoom at 5x so card stays crisp
-          step: caps.zoom.step && caps.zoom.step > 0 ? caps.zoom.step : 0.1,
+          // Support both mobile zoom (1..10) and UVC USB webcam zoom (e.g. Logitech 100..500)
+          max: Math.min(caps.zoom.max, Math.max(caps.zoom.min * 5, caps.zoom.min + 1)),
+          step:
+            caps.zoom.step && caps.zoom.step > 0
+              ? caps.zoom.step
+              : caps.zoom.min >= 10
+                ? Math.max(1, Math.round((caps.zoom.max - caps.zoom.min) / 40))
+                : 0.1,
         }
       : null;
 

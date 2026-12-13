@@ -282,13 +282,25 @@ function rectMean(
  * Works in <3ms per frame on portrait mobile & landscape webcams across wood desks, dark playmats,
  * white tables, and Card Slinger jigs — locking tightly onto any 488:680 MTG card anywhere in frame!
  */
+export type VisionSource = HTMLVideoElement | HTMLImageElement | HTMLCanvasElement;
+
 export function detectCardBounds(
-  source: HTMLVideoElement | HTMLImageElement,
+  source: VisionSource,
   fullImageMode = false,
   calibration: CameraCalibration = DEFAULT_CALIBRATION
 ): DetectedCardBox {
-  const srcW = source instanceof HTMLVideoElement ? source.videoWidth : source.naturalWidth;
-  const srcH = source instanceof HTMLVideoElement ? source.videoHeight : source.naturalHeight;
+  const srcW =
+    source instanceof HTMLVideoElement
+      ? source.videoWidth
+      : source instanceof HTMLCanvasElement
+        ? source.width
+        : source.naturalWidth;
+  const srcH =
+    source instanceof HTMLVideoElement
+      ? source.videoHeight
+      : source instanceof HTMLCanvasElement
+        ? source.height
+        : source.naturalHeight;
 
   if (fullImageMode || !srcW || !srcH) {
     return {
@@ -635,7 +647,7 @@ export interface CameraDiagnostics {
 
 /** Compute live focus/sharpness, exposure, and glare metrics on the detected card region. */
 export function analyzeCameraFrame(
-  source: HTMLVideoElement | HTMLImageElement,
+  source: VisionSource,
   box: DetectedCardBox
 ): CameraDiagnostics {
   const w = 240;
@@ -759,7 +771,7 @@ function boxBlurGray(src: Float32Array, w: number, h: number, radius: number): F
  * - 'otsu-inv' / 'otsu': fallback modes for light-footer / white-border cards
  */
 export function preprocessOcrStrip(
-  source: HTMLVideoElement | HTMLImageElement,
+  source: VisionSource,
   sx: number,
   sy: number,
   sw: number,
@@ -935,7 +947,7 @@ export function preprocessOcrStrip(
 
 /** Capture a clean cropped JPEG of the card inside the guide box (for AI Vision or Calibration preview). */
 export function captureCardCropBase64(
-  source: HTMLVideoElement | HTMLImageElement,
+  source: VisionSource,
   cardX: number,
   cardY: number,
   cardW: number,
@@ -956,7 +968,7 @@ export function captureCardCropBase64(
 }
 
 function sampleNormalizedRgb(
-  source: HTMLVideoElement | HTMLImageElement,
+  source: VisionSource,
   sx: number,
   sy: number,
   sw: number,
@@ -992,7 +1004,7 @@ function sampleNormalizedRgb(
 
 /** 64-bit Difference Hash (dHash) — captures structural composition invariant to exposure & color cast. */
 function sampleDHash64(
-  source: HTMLVideoElement | HTMLImageElement,
+  source: VisionSource,
   sx: number,
   sy: number,
   sw: number,
@@ -1023,7 +1035,7 @@ function sampleDHash64(
 
 /** 16x16 gradient-magnitude shape signature for the Set Symbol region (distinguishes identical-art reprints!). */
 function sampleSetSymbolGrad(
-  source: HTMLVideoElement | HTMLImageElement,
+  source: VisionSource,
   sx: number,
   sy: number,
   sw: number,
@@ -1067,7 +1079,7 @@ function sampleSetSymbolGrad(
 
 /** Measure average outer border luminance (distinguishes white-border, black-border, borderless). */
 function sampleBorderBrightness(
-  source: HTMLVideoElement | HTMLImageElement,
+  source: VisionSource,
   cardX: number,
   cardY: number,
   cardW: number,
@@ -1144,7 +1156,7 @@ function rgbToHex(r: number, g: number, b: number): string {
  * using glare-resistant median RGB + lighting-invariant chromaticity + MTG frame color classification.
  */
 export function sampleCardColorProfile(
-  source: HTMLVideoElement | HTMLImageElement,
+  source: VisionSource,
   cardX: number,
   cardY: number,
   cardW: number,
@@ -1366,7 +1378,7 @@ export function scoreCardFrameColorDelta(
 }
 
 export function extractCardVisualSignature(
-  source: HTMLVideoElement | HTMLImageElement,
+  source: VisionSource,
   cardX: number,
   cardY: number,
   cardW: number,
@@ -1460,7 +1472,7 @@ let sharedMotionCtx: CanvasRenderingContext2D | null = null;
  *  - stationary settled card (low frame-to-frame diff, high diff vs last scanned card)
  */
 export function sampleCardMotionThumb(
-  source: HTMLVideoElement | HTMLImageElement,
+  source: VisionSource,
   cardX: number,
   cardY: number,
   cardW: number,

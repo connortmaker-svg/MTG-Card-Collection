@@ -26,6 +26,8 @@ import {
   Settings,
   ChevronRight,
   Inbox,
+  RotateCw,
+  Maximize2,
 } from 'lucide-react';
 import { createWorker, type Worker as TesseractWorker } from 'tesseract.js';
 import { api } from '../../api';
@@ -419,8 +421,32 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const liveBoxRef = useRef<DetectedCardBox | null>(null);
   const [uploadAutoCrop, setUploadAutoCrop] = useState(true);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('mtg_scanner_last_camera_id') || '';
+    } catch {
+      return '';
+    }
+  });
   const [mirrorPreview, setMirrorPreview] = useState(false);
+  const [rotationDeg, setRotationDeg] = useState<0 | 90 | 180 | 270>(0);
+  const rotationDegRef = useRef<0 | 90 | 180 | 270>(0);
+  rotationDegRef.current = rotationDeg;
+  const [videoFitMode, setVideoFitMode] = useState<'cover' | 'contain'>('cover');
+  const videoFitModeRef = useRef<'cover' | 'contain'>('cover');
+  videoFitModeRef.current = videoFitMode;
+  const [videoLayout, setVideoLayout] = useState<{
+    cssW: number;
+    cssH: number;
+    dispLeft: number;
+    dispTop: number;
+    dispW: number;
+    dispH: number;
+    scale: number;
+    effW: number;
+    effH: number;
+  } | null>(null);
+  const rotatedFrameCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraReady, setCameraReady] = useState(false);
   const [torchSupported, setTorchSupported] = useState(false);
@@ -738,6 +764,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     setCamCaps(null);
     setManualFocusEnabled(false);
     setTapFocusReticle(null);
+    setVideoLayout(null);
     setCameraReady(false);
   }, []);
 
@@ -752,7 +779,27 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           );
           return;
         }
-        const stream = await openMobileFriendlyCameraStream(deviceId);
+        let stream: MediaStream;
+        let usedDeviceId = deviceId;
+        try {
+          stream = await openMobileFriendlyCameraStream(deviceId);
+        } catch (openErr) {
+          // If a previously saved USB webcam was unplugged, cleanly fall back to the default available camera
+          if (
+            deviceId &&
+            !(openErr instanceof DOMException && (openErr.name === 'NotAllowedError' || openErr.name === 'SecurityError'))
+          ) {
+            usedDeviceId = undefined;
+            try {
+              localStorage.removeItem('mtg_scanner_last_camera_id');
+            } catch {
+              // ignore
+            }
+            stream = await openMobileFriendlyCameraStream(undefined);
+          } else {
+            throw openErr;
+          }
+        }
         streamRef.current = stream;
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
@@ -764,15 +811,16 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         const cams = all.filter((d) => d.kind === 'videoinput');
         setDevices(cams);
         const activeTrack = stream.getVideoTracks()[0];
-        const activeId = deviceId || activeTrack?.getSettings?.().deviceId || cams[0]?.deviceId || 'default';
+        const activeId = usedDeviceId || activeTrack?.getSettings?.().deviceId || cams[0]?.deviceId || 'default';
         const activeDev = cams.find((c) => c.deviceId === activeId);
 
         // Read hardware capabilities (AF modes, focusDistance, zoom, torch)
         const caps = readCameraCapabilities(activeTrack);
 
         // Multi-lens Android fix (e.g. Samsung Galaxy A15 50MP Main vs 5MP fixed-focus Ultrawide):
-        // If browser auto-picked a fixed-focus ultrawide or non-AF lens while a better rear lens exists, switch once!
-        if (!deviceId && !autoPickedBestLensRef.current && cams.length > 1) {
+        // ONLY runs when mobile rear lenses exist — never overrides a desktop USB webcam!
+        const hasMobileRearLenses = cams.some((c) => isRearCameraLabel(c.label));
+        if (!usedDeviceId && !autoPickedBestLensRef.current && hasMobileRearLenses && cams.length > 1) {
           const rearCams = cams
             .map((d, idx) => ({ device: d, score: scoreRearCameraDevice(d, idx) }))
             .filter((x) => x.score > -50)
@@ -788,12 +836,37 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           }
         }
 
-        if (!deviceId && cams.length > 0) {
+        if (cams.length > 0 && activeId !== 'default') {
           setSelectedDeviceId(activeId);
+          try {
+            localStorage.setItem('mtg_scanner_last_camera_id', activeId);
+          } catch {
+            // ignore
+          }
         }
         const loadedCalib = loadCameraCalibration(activeId);
         setCalibration(loadedCalib);
         setGuideBox(loadSavedGuideBox(activeId));
+
+        // Restore per-camera rotation & Fit/Fill mode (desktop webcams default to Fit Full Frame so edges aren't cropped!)
+        try {
+          const savedRot = Number(localStorage.getItem(`mtg_scanner_rot_${activeId}`));
+          const validRot = savedRot === 90 || savedRot === 180 || savedRot === 270 ? savedRot : 0;
+          setRotationDeg(validRot);
+        } catch {
+          setRotationDeg(0);
+        }
+        try {
+          const savedFit = localStorage.getItem(`mtg_scanner_fit_${activeId}`);
+          if (savedFit === 'cover' || savedFit === 'contain') {
+            setVideoFitMode(savedFit);
+          } else {
+            const isDesktopWebcam = !hasMobileRearLenses && window.innerWidth >= 768;
+            setVideoFitMode(isDesktopWebcam ? 'contain' : 'cover');
+          }
+        } catch {
+          setVideoFitMode(!hasMobileRearLenses && window.innerWidth >= 768 ? 'contain' : 'cover');
+        }
 
         setCamCaps(caps);
         setManualFocusEnabled(false);
@@ -848,10 +921,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     async (nextZoom: number) => {
       const track = streamRef.current?.getVideoTracks?.()[0];
       if (!track || !camCaps?.zoom) return;
-      const clamped = Math.max(
-        camCaps.zoom.min,
-        Math.min(camCaps.zoom.max, Math.round(nextZoom * 10) / 10)
-      );
+      const rounded = camCaps.zoom.min >= 10 ? Math.round(nextZoom) : Math.round(nextZoom * 10) / 10;
+      const clamped = Math.max(camCaps.zoom.min, Math.min(camCaps.zoom.max, rounded));
       setCameraZoom(clamped);
       await applySafeTrackConstraint(track, { zoom: clamped });
       try {
@@ -934,9 +1005,55 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     if (next?.deviceId) {
       autoPickedBestLensRef.current = true;
       setSelectedDeviceId(next.deviceId);
+      try {
+        localStorage.setItem('mtg_scanner_last_camera_id', next.deviceId);
+      } catch {
+        // ignore
+      }
       void startCamera(next.deviceId);
     }
   }, [orderedCameras, activeLensIndex, startCamera]);
+
+  const handleCycleRotation = useCallback(() => {
+    setRotationDeg((prev) => {
+      const next = ((prev + 90) % 360) as 0 | 90 | 180 | 270;
+      try {
+        localStorage.setItem(`mtg_scanner_rot_${selectedDeviceId || 'default'}`, String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, [selectedDeviceId]);
+
+  const handleToggleFitMode = useCallback(() => {
+    setVideoFitMode((prev) => {
+      const next = prev === 'cover' ? 'contain' : 'cover';
+      try {
+        localStorage.setItem(`mtg_scanner_fit_${selectedDeviceId || 'default'}`, next);
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, [selectedDeviceId]);
+
+  // Live USB webcam hot-plug / unplug listener
+  useEffect(() => {
+    if (!open || !navigator.mediaDevices?.addEventListener) return;
+    const onDeviceChange = async () => {
+      try {
+        const all = await navigator.mediaDevices.enumerateDevices();
+        setDevices(all.filter((d) => d.kind === 'videoinput'));
+      } catch {
+        // ignore
+      }
+    };
+    navigator.mediaDevices.addEventListener('devicechange', onDeviceChange);
+    return () => {
+      navigator.mediaDevices.removeEventListener('devicechange', onDeviceChange);
+    };
+  }, [open]);
 
   const toggleTorch = useCallback(async () => {
     const next = !torchOn;
@@ -1083,12 +1200,45 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     [selectedDeviceId]
   );
 
-  // Compute exact source-video pixel crop matching the visible rounded golden card guide under `object-cover`
+  // Produce an upright frame source for scanning/motion gating (0ms direct <video> at 0°, reusable canvas when rotated 90°/180°/270°)
+  const getAlignedVideoSource = useCallback(
+    (video: HTMLVideoElement): HTMLVideoElement | HTMLCanvasElement => {
+      const rot = rotationDegRef.current;
+      if (rot === 0 || !video.videoWidth || !video.videoHeight) return video;
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const effW = rot === 90 || rot === 270 ? vh : vw;
+      const effH = rot === 90 || rot === 270 ? vw : vh;
+      let canvas = rotatedFrameCanvasRef.current;
+      if (!canvas) {
+        canvas = document.createElement('canvas');
+        rotatedFrameCanvasRef.current = canvas;
+      }
+      if (canvas.width !== effW || canvas.height !== effH) {
+        canvas.width = effW;
+        canvas.height = effH;
+      }
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return video;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.translate(effW / 2, effH / 2);
+      ctx.rotate((rot * Math.PI) / 180);
+      ctx.drawImage(video, -vw / 2, -vh / 2, vw, vh);
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      return canvas;
+    },
+    []
+  );
+
+  // Compute exact source pixel crop matching the visible golden card guide across Fit/Fill, 0°/90°/180°/270° rotation, and Mirror
   const getVisibleGuideBox = useCallback(
-    (source: HTMLVideoElement | HTMLImageElement, calib: CameraCalibration): DetectedCardBox | null => {
-      if (!(source instanceof HTMLVideoElement)) return null;
-      const srcW = source.videoWidth;
-      const srcH = source.videoHeight;
+    (
+      source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
+      calib: CameraCalibration
+    ): DetectedCardBox | null => {
+      if (source instanceof HTMLImageElement) return null;
+      const srcW = source instanceof HTMLVideoElement ? source.videoWidth : source.width;
+      const srcH = source instanceof HTMLVideoElement ? source.videoHeight : source.height;
       const stage = videoStageRef.current;
       const guide = guideFrameRef.current;
       if (!srcW || !srcH || !stage || !guide) return null;
@@ -1097,26 +1247,30 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       if (stageRect.width <= 0 || stageRect.height <= 0 || guideRect.width <= 20 || guideRect.height <= 20) {
         return null;
       }
-      // Under object-cover, the video scales by Math.max(stageW/srcW, stageH/srcH) and centers
-      const scale = Math.max(stageRect.width / srcW, stageRect.height / srcH);
-      const visW = stageRect.width / scale;
-      const visH = stageRect.height / scale;
-      const visX = (srcW - visW) / 2;
-      const visY = (srcH - visH) / 2;
 
-      const rx = (guideRect.left - stageRect.left) / stageRect.width;
-      const ry = (guideRect.top - stageRect.top) / stageRect.height;
-      const rw = guideRect.width / stageRect.width;
-      const rh = guideRect.height / stageRect.height;
-      const effRx = mirrorPreview ? 1 - rx - rw : rx;
+      const fit = videoFitModeRef.current;
+      const scale =
+        fit === 'contain'
+          ? Math.min(stageRect.width / srcW, stageRect.height / srcH)
+          : Math.max(stageRect.width / srcW, stageRect.height / srcH);
+      const dispW = srcW * scale;
+      const dispH = srcH * scale;
+      const dispLeft = (stageRect.width - dispW) / 2;
+      const dispTop = (stageRect.height - dispH) / 2;
+
+      const gx = guideRect.left - stageRect.left - dispLeft;
+      const gy = guideRect.top - stageRect.top - dispTop;
+      const rawXUnmirrored = gx / scale;
+      const rawW = guideRect.width / scale;
+      const rawH = guideRect.height / scale;
+      const rawX = mirrorPreview ? srcW - rawXUnmirrored - rawW : rawXUnmirrored;
+      const rawY = gy / scale;
 
       const inset = (calib.cardInsetPct || 0) + (calib.sleeveMode ? 0.024 : 0);
-      const rawW = rw * visW;
-      const rawH = rh * visH;
       const dx = rawW * inset;
       const dy = rawH * inset;
-      const cardX = Math.max(0, Math.min(srcW - 32, Math.round(visX + effRx * visW + dx)));
-      const cardY = Math.max(0, Math.min(srcH - 32, Math.round(visY + ry * visH + dy)));
+      const cardX = Math.max(0, Math.min(srcW - 32, Math.round(rawX + dx)));
+      const cardY = Math.max(0, Math.min(srcH - 32, Math.round(rawY + dy)));
       const cardW = Math.max(32, Math.min(srcW - cardX, Math.round(rawW - dx * 2)));
       const cardH = Math.max(32, Math.min(srcH - cardY, Math.round(rawH - dy * 2)));
 
@@ -1267,7 +1421,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     }
   }, [saveGuideBoxForCamera, selectedDeviceId, updateCalibration]);
 
-  // Track exact rendered video rectangle inside `videoStageRef` (object-cover) for tap-to-focus mapping
+  // Track exact rendered video rectangle inside `videoStageRef` (supports Fit/Fill + 0°/90°/180°/270° webcam rotation)
   const recomputeVideoDrawRect = useCallback(() => {
     const stage = videoStageRef.current;
     const video = videoRef.current;
@@ -1275,8 +1429,31 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     const stageW = stage.clientWidth;
     const stageH = stage.clientHeight;
     if (!stageW || !stageH) return;
-    setVideoDrawRect({ left: 0, top: 0, width: stageW, height: stageH });
-  }, []);
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    const effW = rotationDeg === 90 || rotationDeg === 270 ? vh : vw;
+    const effH = rotationDeg === 90 || rotationDeg === 270 ? vw : vh;
+    const scale =
+      videoFitMode === 'contain'
+        ? Math.min(stageW / effW, stageH / effH)
+        : Math.max(stageW / effW, stageH / effH);
+    const dispW = effW * scale;
+    const dispH = effH * scale;
+    const dispLeft = (stageW - dispW) / 2;
+    const dispTop = (stageH - dispH) / 2;
+    setVideoLayout({
+      cssW: vw * scale,
+      cssH: vh * scale,
+      dispLeft,
+      dispTop,
+      dispW,
+      dispH,
+      scale,
+      effW,
+      effH,
+    });
+    setVideoDrawRect({ left: dispLeft, top: dispTop, width: dispW, height: dispH });
+  }, [rotationDeg, videoFitMode]);
 
   useEffect(() => {
     if (!open || mode !== 'camera' || !cameraReady) return;
@@ -1555,7 +1732,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         recomputeVideoDrawRect();
       }
 
-      const raw = detectCardBounds(video, false, calibRef.current);
+      const aligned = getAlignedVideoSource(video);
+      const raw = detectCardBounds(aligned, false, calibRef.current);
       const isLocked =
         raw.method === 'auto-lock' ||
         raw.method === 'auto-edge' ||
@@ -1602,7 +1780,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
   const runSequentialOcrWithCalib = useCallback(
     async (
-      source: HTMLVideoElement | HTMLImageElement,
+      source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
       box: DetectedCardBox,
       calib: CameraCalibration
     ): Promise<{ titleText: string; bottomText: string }> => {
@@ -1799,14 +1977,26 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   //   Stage 3.5: Mandatory Visual + Title Confidence Gate (eliminates bogus reads & false "Not In Deck"!)
   const scanSourceElement = useCallback(
     async (
-      source: HTMLVideoElement | HTMLImageElement,
+      rawSource: HTMLVideoElement | HTMLImageElement,
       fullImageMode = false,
       opts?: { fromAuto?: boolean; capturedThumb?: CardMotionThumb | null }
     ): Promise<'matched' | 'unclear' | 'error'> => {
       const fromAuto = Boolean(opts?.fromAuto);
       if (isBusyRef.current) return 'unclear';
-      const srcW = source instanceof HTMLVideoElement ? source.videoWidth : source.naturalWidth;
-      const srcH = source instanceof HTMLVideoElement ? source.videoHeight : source.naturalHeight;
+      const source =
+        rawSource instanceof HTMLVideoElement ? getAlignedVideoSource(rawSource) : rawSource;
+      const srcW =
+        source instanceof HTMLVideoElement
+          ? source.videoWidth
+          : source instanceof HTMLCanvasElement
+            ? source.width
+            : source.naturalWidth;
+      const srcH =
+        source instanceof HTMLVideoElement
+          ? source.videoHeight
+          : source instanceof HTMLCanvasElement
+            ? source.height
+            : source.naturalHeight;
       if (!srcW || !srcH) return 'unclear';
 
       isBusyRef.current = true;
@@ -2042,7 +2232,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         if (cleanTitleAlnum.length < 3 && cleanBottomAlnum.length < 3) {
           if (!fromAuto) {
             setScanFeedback(
-              'Could not read clear text from the card (glare or blur). Tap CALIBRATE or nudge card slightly.'
+              'Could not read clear text (glare or blur). Tap to focus, adjust Zoom/Rotate, or nudge the card.'
             );
           }
           return 'unclear';
@@ -2333,16 +2523,17 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
       tickCount++;
       const calib = calibRef.current;
+      const aligned = getAlignedVideoSource(video);
       // Always sample the motion gate on the exact visible golden card guide so moving/resizing updates immediately!
       cachedBaseBox =
-        getVisibleGuideBox(video, calib) ||
+        getVisibleGuideBox(aligned, calib) ||
         cachedBaseBox ||
-        detectCardBounds(video, false, {
+        detectCardBounds(aligned, false, {
           ...calib,
           autoDetectCard: false,
         });
       const box = scaleCardBox(cachedBaseBox, stackScaleRef.current);
-      const thumb = sampleCardMotionThumb(video, box.cardX, box.cardY, box.cardW, box.cardH);
+      const thumb = sampleCardMotionThumb(aligned, box.cardX, box.cardY, box.cardW, box.cardH);
       if (!thumb) return;
 
       const m = slingerMotionRef.current;
@@ -2637,11 +2828,12 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         // Snapshot the current card frame so Auto-Scan waits for the user to slide the next card in
         const video = videoRef.current;
         if (video && video.videoWidth && video.videoHeight) {
+          const aligned = getAlignedVideoSource(video);
           const baseBox =
-            getVisibleGuideBox(video, calibRef.current) ||
-            detectCardBounds(video, false, { ...calibRef.current, autoDetectCard: false });
+            getVisibleGuideBox(aligned, calibRef.current) ||
+            detectCardBounds(aligned, false, { ...calibRef.current, autoDetectCard: false });
           const box = scaleCardBox(baseBox, stackScaleRef.current);
-          const snap = sampleCardMotionThumb(video, box.cardX, box.cardY, box.cardW, box.cardH);
+          const snap = sampleCardMotionThumb(aligned, box.cardX, box.cardY, box.cardW, box.cardH);
           if (snap) {
             m.lastScannedThumb = snap;
           }
@@ -2849,6 +3041,73 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     });
   }, [candidates, landFilter, landFullArtOnly]);
 
+  // Desktop & Webcam Keyboard Shortcuts (Space: Scan/Add, Enter: +1, S: Skip, F: Foil, R: Rotate, A: Auto-Scan, Esc: Close)
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName || '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (confirmCloseOpen) {
+          setConfirmCloseOpen(false);
+        } else if (activeSheet !== 'none') {
+          setActiveSheet('none');
+        } else {
+          if (!isDeckValidateMode && scanWorkflow === 'bulk' && bulkQueue.length > 0) {
+            setConfirmCloseOpen(true);
+          } else {
+            stopCamera();
+            onClose();
+          }
+        }
+        return;
+      }
+      if (activeSheet !== 'none' || confirmCloseOpen) return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        unlockAudio();
+        if (bestMatch && awaitingConfirm && !isDeckValidateMode) {
+          handleCardAction(bestMatch, selectedFoil);
+        } else if (mode === 'camera' && videoRef.current && cameraReady && !scanning) {
+          void scanSourceElement(videoRef.current, false);
+        } else if (mode === 'upload' && uploadedImgRef.current && !scanning) {
+          void scanSourceElement(uploadedImgRef.current, !uploadAutoCrop);
+        }
+      } else if (e.key === 'Enter') {
+        if (bestMatch && !isDeckValidateMode) {
+          e.preventDefault();
+          unlockAudio();
+          handleCardAction(bestMatch, selectedFoil);
+        }
+      } else if (e.key === 's' || e.key === 'S') {
+        e.preventDefault();
+        unlockAudio();
+        if (bestMatch && awaitingConfirm) {
+          advanceToNextCard(false);
+        } else if (mode === 'camera' && videoRef.current && cameraReady && !scanning) {
+          void scanSourceElement(videoRef.current, false);
+        }
+      } else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        setSelectedFoil((v) => !v);
+      } else if (e.key === 'r' || e.key === 'R') {
+        e.preventDefault();
+        handleCycleRotation();
+      } else if (e.key === 'a' || e.key === 'A') {
+        e.preventDefault();
+        unlockAudio();
+        setAutoScan((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
   if (!open) return null;
 
   const totalTrayBadge = isDeckValidateMode
@@ -2951,7 +3210,25 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               autoPlay
               muted
               onLoadedMetadata={recomputeVideoDrawRect}
-              className={`w-full h-full object-cover ${mirrorPreview ? '-scale-x-100' : ''}`}
+              style={
+                videoLayout
+                  ? {
+                      position: 'absolute',
+                      left: '50%',
+                      top: '50%',
+                      width: `${videoLayout.cssW}px`,
+                      height: `${videoLayout.cssH}px`,
+                      maxWidth: 'none',
+                      maxHeight: 'none',
+                      transform: `translate(-50%, -50%) ${mirrorPreview ? 'scaleX(-1) ' : ''}rotate(${rotationDeg}deg)`,
+                    }
+                  : undefined
+              }
+              className={
+                videoLayout
+                  ? 'object-fill'
+                  : `w-full h-full ${videoFitMode === 'contain' ? 'object-contain' : 'object-cover'} ${mirrorPreview ? '-scale-x-100' : ''}`
+              }
             />
           )
         ) : (
@@ -3132,7 +3409,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             <button
               type="button"
               onClick={handleCycleLens}
-              title="Switch rear camera lens"
+              title="Switch camera / webcam lens"
               className="px-2.5 py-1.5 rounded-full bg-black/55 hover:bg-black/75 backdrop-blur-md border border-white/15 flex items-center gap-1 text-[11px] font-semibold text-white/90 cursor-pointer shadow-lg"
             >
               <RefreshCw className="w-3 h-3 text-[#f3dc8f]" />
@@ -3143,6 +3420,42 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 {activeLensIndex + 1}/{orderedCameras.length}
               </span>
             </button>
+          )}
+
+          {mode === 'camera' && cameraReady && (
+            <>
+              <button
+                type="button"
+                onClick={handleCycleRotation}
+                title="Rotate camera 90° (great for sideways/overhead webcams — shortcut: R)"
+                className={`px-2.5 py-1.5 rounded-full backdrop-blur-md border flex items-center gap-1 text-[11px] font-semibold cursor-pointer shadow-lg ${
+                  rotationDeg !== 0
+                    ? 'bg-[#f5a623]/25 border-[#f5a623]/70 text-[#fde047]'
+                    : 'bg-black/55 hover:bg-black/75 border-white/15 text-white/90'
+                }`}
+              >
+                <RotateCw className="w-3.5 h-3.5" />
+                {rotationDeg !== 0 && <span className="font-mono-num">{rotationDeg}°</span>}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleToggleFitMode}
+                title={
+                  videoFitMode === 'contain'
+                    ? 'Showing full webcam frame (Fit) — click to fill screen'
+                    : 'Filling screen (Fill) — click to show full uncropped webcam frame'
+                }
+                className={`hidden sm:flex px-2.5 py-1.5 rounded-full backdrop-blur-md border items-center gap-1 text-[11px] font-semibold cursor-pointer shadow-lg ${
+                  videoFitMode === 'contain'
+                    ? 'bg-[#f5a623]/20 border-[#f5a623]/60 text-[#fde68a]'
+                    : 'bg-black/55 hover:bg-black/75 border-white/15 text-white/90'
+                }`}
+              >
+                <Maximize2 className="w-3 h-3" />
+                <span>{videoFitMode === 'contain' ? 'Fit' : 'Fill'}</span>
+              </button>
+            </>
           )}
         </div>
 
@@ -3451,7 +3764,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           }`}
         >
           <ImageIcon className="w-4 h-4" />
-          <span>Phone Cam</span>
+          <span>Photo</span>
         </button>
 
         <button
@@ -3531,29 +3844,36 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               {/* ---------- SHEET 1: SETTINGS & FOCUS ---------- */}
               {activeSheet === 'settings' && (
                 <div className="space-y-3.5 text-xs">
-                  {/* Zoom Slider (Galaxy A15 / Android minimum focus distance fix) */}
-                  {camCaps?.zoom && (
+                  {/* Zoom Slider (supports both phone lenses 1x-5x and UVC USB webcams 100-500) */}
+                  {camCaps?.zoom && (() => {
+                    const zoomBase = Math.max(1, camCaps.zoom.min);
+                    const zoomDisplayMult = cameraZoom / zoomBase;
+                    return (
                     <div className="parch-inset p-3 space-y-2">
                       <div className="flex items-center justify-between">
                         <span className="font-arena font-bold text-[#4a2c0c] flex items-center gap-1.5">
                           <ZoomIn className="w-4 h-4 text-[#7a5428]" />
-                          Camera Zoom ({cameraZoom.toFixed(1)}×)
+                          Camera Zoom ({zoomDisplayMult.toFixed(1)}×)
                         </span>
                         <div className="flex gap-1">
                           {[1, 1.5, 2, 2.5]
-                            .filter((z) => z >= camCaps.zoom!.min && z <= camCaps.zoom!.max)
-                            .map((z) => (
+                            .map((mult) => ({
+                              mult,
+                              raw: zoomBase >= 10 ? Math.round(zoomBase * mult) : mult,
+                            }))
+                            .filter(({ raw }) => raw >= camCaps.zoom!.min && raw <= camCaps.zoom!.max)
+                            .map(({ mult, raw }) => (
                               <button
-                                key={z}
+                                key={mult}
                                 type="button"
-                                onClick={() => void handleSetCameraZoom(z)}
+                                onClick={() => void handleSetCameraZoom(raw)}
                                 className={`px-2 py-0.5 rounded font-mono-num font-bold border cursor-pointer ${
-                                  Math.abs(cameraZoom - z) < 0.12
+                                  Math.abs(zoomDisplayMult - mult) < 0.12
                                     ? 'bg-[#2a1606] text-[#f3dc8f] border-[#6e5018]'
                                     : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f]'
                                 }`}
                               >
-                                {z}×
+                                {mult}×
                               </button>
                             ))}
                         </div>
@@ -3568,10 +3888,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                         className="w-full accent-[#7a5428]"
                       />
                       <div className="text-[11px] text-[#5a4325]">
-                        Tip for Galaxy A15 / Android: hold phone ~8&quot; back at <strong>1.5×–2× zoom</strong> for razor-sharp focus.
+                        Tip: hold camera ~8&quot; back at <strong>1.5×–2× zoom</strong> for razor-sharp close-up focus on phones &amp; USB webcams.
                       </div>
                     </div>
-                  )}
+                    );
+                  })()}
 
                   {/* Manual Focus Distance Slider */}
                   {camCaps?.supportsManualFocus && camCaps.focusDistance && (
@@ -3623,13 +3944,18 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                     {devices.length > 0 && (
                       <div className="space-y-1">
                         <label className="font-arena text-[10px] font-bold uppercase text-[#5a4325]">
-                          Camera Lens
+                          Camera / Webcam
                         </label>
                         <select
                           value={selectedDeviceId}
                           onChange={(e) => {
                             autoPickedBestLensRef.current = true;
                             setSelectedDeviceId(e.target.value);
+                            try {
+                              localStorage.setItem('mtg_scanner_last_camera_id', e.target.value);
+                            } catch {
+                              // ignore
+                            }
                             void startCamera(e.target.value);
                           }}
                           className="parch-input w-full px-2.5 py-1.5 text-xs"
@@ -3716,6 +4042,30 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
                       <button
                         type="button"
+                        onClick={handleCycleRotation}
+                        className={`py-2 px-2.5 rounded font-arena text-xs font-bold border cursor-pointer ${
+                          rotationDeg !== 0
+                            ? 'bg-[#2b5276] text-white border-[#1d3c5c]'
+                            : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f]'
+                        }`}
+                      >
+                        Rotate: {rotationDeg}°
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleToggleFitMode}
+                        className={`py-2 px-2.5 rounded font-arena text-xs font-bold border cursor-pointer ${
+                          videoFitMode === 'contain'
+                            ? 'bg-[#2b5276] text-white border-[#1d3c5c]'
+                            : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f]'
+                        }`}
+                      >
+                        View: {videoFitMode === 'contain' ? 'Fit Full' : 'Fill Screen'}
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() =>
                           updateCalibration({ autoDetectCard: !calibration.autoDetectCard })
                         }
@@ -3738,6 +4088,10 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                         Reset Bounding Box to Center
                       </button>
                     )}
+
+                    <div className="hidden sm:block text-[11px] text-[#5a4325] pt-1 border-t border-[#d4be8e]/60">
+                      Desktop shortcuts: <strong>Space</strong> Scan/Add • <strong>Enter</strong> +1 • <strong>S</strong> Skip • <strong>F</strong> Foil • <strong>R</strong> Rotate • <strong>A</strong> Auto-Scan
+                    </div>
                   </div>
 
                   {/* Bulk $$$ High-Value Sound Alert */}

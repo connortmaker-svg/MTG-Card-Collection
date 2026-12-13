@@ -137,7 +137,7 @@ function getMossScratchCtx(): CanvasRenderingContext2D | null {
  * Uses a zero-allocation shared 64x64 scratch canvas to prevent iOS Safari GPU memory buildup.
  */
 export function computeMossRgbHash(
-  source: HTMLVideoElement | HTMLImageElement,
+  source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
   sx: number,
   sy: number,
   sw: number,
@@ -215,15 +215,25 @@ export function computeMossRgbHash(
  * a 1.0x anchor (so emptying the tray snaps back immediately), and 180° rotation.
  */
 export function computeMossProbeHashes(
-  source: HTMLVideoElement | HTMLImageElement,
+  source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
   cardX: number,
   cardY: number,
   cardW: number,
   cardH: number,
   baseScale = 1.0
 ): MossRgbHash[] {
-  const srcW = source instanceof HTMLVideoElement ? source.videoWidth : source.naturalWidth;
-  const srcH = source instanceof HTMLVideoElement ? source.videoHeight : source.naturalHeight;
+  const srcW =
+    source instanceof HTMLVideoElement
+      ? source.videoWidth
+      : source instanceof HTMLCanvasElement
+        ? source.width
+        : source.naturalWidth;
+  const srcH =
+    source instanceof HTMLVideoElement
+      ? source.videoHeight
+      : source instanceof HTMLCanvasElement
+        ? source.height
+        : source.naturalHeight;
   if (!srcW || !srcH || !cardW || !cardH) return [];
 
   const probes: MossRgbHash[] = [];
