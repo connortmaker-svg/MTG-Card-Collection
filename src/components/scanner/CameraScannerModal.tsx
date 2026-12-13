@@ -998,9 +998,10 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       if ((!scanSig && probes.length === 0) || cands.length <= 1) return cands;
       setArtMatching(true);
       try {
-        const head = cands.slice(0, 30);
-        const tail = cands.slice(30);
-        const scored = await Promise.all(
+        // Cap visual ranking to top 12 printings & race against a 2.5s budget so scans NEVER stall >10s on mobile!
+        const head = cands.slice(0, 12);
+        const tail = cands.slice(12);
+        const rankPromise = Promise.all(
           head.map(async (item) => {
             const [refSig, mossRec] = await Promise.all([
               scanSig ? loadReferenceCardSignature(item.card) : Promise.resolve(null),
@@ -1032,6 +1033,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             };
           })
         );
+
+        const timeoutPromise = new Promise<null>((resolve) =>
+          window.setTimeout(() => resolve(null), 2500)
+        );
+        const scored = await Promise.race([rankPromise, timeoutPromise]);
+        if (!scored) {
+          return cands;
+        }
 
         void refreshMossStats();
 
@@ -1509,13 +1518,23 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
       if (isLocked) {
         missedFrames = 0;
-        const smoothed = smoothCardBox(liveBoxRef.current, raw);
+        const prevBox = liveBoxRef.current;
+        const smoothed = smoothCardBox(prevBox, raw);
         liveBoxRef.current = smoothed;
-        setLiveBox(smoothed);
+        // Only trigger a React re-render if the box actually moved >= 2.5% (avoids 5x/sec mobile CPU churn!)
+        const movedEnough =
+          !prevBox ||
+          Math.abs(smoothed.cardX - prevBox.cardX) / Math.max(1, smoothed.srcW) >= 0.025 ||
+          Math.abs(smoothed.cardY - prevBox.cardY) / Math.max(1, smoothed.srcH) >= 0.025 ||
+          Math.abs(smoothed.cardW - prevBox.cardW) / Math.max(1, smoothed.srcW) >= 0.025 ||
+          Math.abs(smoothed.cardH - prevBox.cardH) / Math.max(1, smoothed.srcH) >= 0.025;
+        if (movedEnough) {
+          setLiveBox(smoothed);
+        }
       } else {
         missedFrames++;
-        // Hold last locked auto-crop box for 2 missed ticks (~420ms) to avoid flicker from brief hand shadows
-        if (missedFrames >= 3) {
+        // Hold last locked auto-crop box for 2 missed ticks to avoid flicker from brief hand shadows
+        if (missedFrames >= 2) {
           liveBoxRef.current = raw;
           setLiveBox(raw);
         }
@@ -1523,7 +1542,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     };
 
     tick();
-    const id = window.setInterval(tick, 210);
+    const id = window.setInterval(tick, 650);
     return () => window.clearInterval(id);
   }, [
     open,
@@ -1607,7 +1626,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       const worker = workerRef.current;
       if (!worker) return { titleText: '', bottomText: '' };
 
-      // 1. Title strip (generous margin so dropped sleeved cards that shift slightly still read cleanly!)
+      // 1. Title strip (fast 2.0x upscale cuts mobile Tesseract CPU nearly in half while staying sharp!)
       const titleCanvas = preprocessOcrStrip(
         source,
         box.cardX + box.cardW * 0.04,
@@ -1615,13 +1634,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         box.cardW * 0.80,
         box.cardH * 0.095,
         'soft',
-        2.6,
+        2.0,
         { sleeveMode: Boolean(calib.sleeveMode) }
       );
       const titleRes = await worker.recognize(titleCanvas);
       const titleText = (titleRes.data?.text || '').trim();
+      const titleLetterCount = titleText.replace(/[^A-Za-z]/g, '').length;
 
-      // 2. Bottom-left collector code strip (illumination-flattened 92.2%..98.4% Y — 15/15 exact on live webcam!)
+      // 2. Bottom-left collector code strip (fast 2.4x upscale)
       const footerCanvas = preprocessOcrStrip(
         source,
         box.cardX + box.cardW * 0.04,
@@ -1629,7 +1649,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         box.cardW * 0.52,
         box.cardH * calib.footerHeightPct,
         'soft-inv',
-        3.2,
+        2.4,
         {
           contrast: calib.footerContrast,
           blackCut: calib.footerBlackCut,
@@ -1639,8 +1659,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       const footerRes = await worker.recognize(footerCanvas);
       let bottomText = (footerRes.data?.text || '').trim();
 
-      // 3. Tight left-code fallback (just collector # + set code, excluding paintbrush & artist) if needed
-      if (!/\d{1,4}/.test(bottomText) || bottomText.length < 5) {
+      // 3. Only run tight left-code fallback if title wasn't cleanly read OR footer was completely empty
+      if (titleLetterCount < 5 && (!/\d{1,4}/.test(bottomText) || bottomText.length < 5)) {
         const leftCodeCanvas = preprocessOcrStrip(
           source,
           box.cardX + box.cardW * 0.03,
@@ -1648,7 +1668,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           box.cardW * 0.28,
           box.cardH * calib.footerHeightPct,
           'soft-inv',
-          3.2,
+          2.4,
           {
             contrast: calib.footerContrast,
             blackCut: calib.footerBlackCut,
@@ -1662,8 +1682,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         }
       }
 
-      // 4. White-border / light-footer fallback (non-inverted) if still empty
-      if (bottomText.replace(/[^A-Za-z0-9]/g, '').length < 4) {
+      // 4. Only run light-border fallback if BOTH title and footer came back empty/unreadable
+      if (titleLetterCount < 4 && bottomText.replace(/[^A-Za-z0-9]/g, '').length < 4) {
         const lightCanvas = preprocessOcrStrip(
           source,
           box.cardX + box.cardW * 0.03,
@@ -1671,7 +1691,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           box.cardW * 0.56,
           box.cardH * calib.footerHeightPct,
           'soft',
-          3.0,
+          2.2,
           { sleeveMode: Boolean(calib.sleeveMode) }
         );
         const lightRes = await worker.recognize(lightCanvas);
@@ -2353,16 +2373,28 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         let visualPct = rankedTopScore;
         let matchedVisualScale: number | undefined;
         let matchedRawVisualPct: number | undefined;
+        const alreadyVerifiedFast =
+          titleSim >= 0.84 ||
+          (Boolean(matched.exactPrintingMatched) &&
+            (titleSim >= 0.36 || cleanTitleAlnum.length < 3));
         if (mossProbes.length > 0) {
-          const rec = await getOrComputeCardMossHash(finalResolvedCard);
-          if (rec) {
-            const hit = bestProbeMatch(mossProbes, rec.words);
-            matchedRawVisualPct = mossDistanceToPct(hit.distance);
-            matchedVisualScale = hit.scale;
-            if (visualPct === undefined) {
-              visualPct = Math.max(0, Math.min(100, Math.round(matchedRawVisualPct + colorDelta * 0.75)));
+          if (alreadyVerifiedFast) {
+            // Don't block card reveal on an extra image download when OCR/exact-code already nailed it!
+            void getOrComputeCardMossHash(finalResolvedCard).then(() => refreshMossStats());
+          } else {
+            const rec = await Promise.race([
+              getOrComputeCardMossHash(finalResolvedCard),
+              new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1500)),
+            ]);
+            if (rec) {
+              const hit = bestProbeMatch(mossProbes, rec.words);
+              matchedRawVisualPct = mossDistanceToPct(hit.distance);
+              matchedVisualScale = hit.scale;
+              if (visualPct === undefined) {
+                visualPct = Math.max(0, Math.min(100, Math.round(matchedRawVisualPct + colorDelta * 0.75)));
+              }
+              void refreshMossStats();
             }
-            void refreshMossStats();
           }
         }
 
@@ -2372,7 +2404,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             cleanTitleAlnum.length < 3 ||
             (visualPct !== undefined && visualPct >= 61));
         const verifiedByTitle =
-          titleSim >= 0.78 && colorDelta >= -3 && (visualPct === undefined || visualPct >= 56);
+          titleSim >= 0.84 ||
+          (titleSim >= 0.72 && colorDelta >= -5 && (visualPct === undefined || visualPct >= 48));
         const verifiedByTitleAndVisual =
           visualPct !== undefined && visualPct >= 68 && titleSim >= 0.48 && colorDelta >= -3;
         const verifiedByStrongVisual = visualPct !== undefined && visualPct >= 76;
@@ -2512,18 +2545,13 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
       tickCount++;
       const calib = calibRef.current;
-      // Only run full edge detection every 4 ticks (~440ms) when custom crop is off to keep iOS CPU/battery ice-cold
-      if (calib.customCardBox) {
-        cachedBaseBox = detectCardBounds(video, false, calib);
-      } else if (
-        liveBoxRef.current &&
-        (liveBoxRef.current.method === 'auto-lock' ||
-          liveBoxRef.current.method === 'auto-edge' ||
-          liveBoxRef.current.method === 'auto-dark-border')
-      ) {
-        cachedBaseBox = liveBoxRef.current;
-      } else if (!cachedBaseBox || tickCount % 4 === 1) {
-        cachedBaseBox = detectCardBounds(video, false, calib);
+      // Always sample the motion gate on a STABLE anchor box (custom crop or center guide) so a floating
+      // auto-crop rectangle NEVER causes false "Card moving..." resets!
+      if (!cachedBaseBox || tickCount % 8 === 1 || calib.customCardBox) {
+        cachedBaseBox = detectCardBounds(video, false, {
+          ...calib,
+          autoDetectCard: false,
+        });
       }
       const box = scaleCardBox(cachedBaseBox, stackScaleRef.current);
       const thumb = sampleCardMotionThumb(video, box.cardX, box.cardY, box.cardW, box.cardH);

@@ -73,7 +73,7 @@ export interface CameraCalibration {
 }
 
 export const DEFAULT_CALIBRATION: CameraCalibration = {
-  autoDetectCard: true,
+  autoDetectCard: false,
   cardInsetPct: 0,
   footerTopPct: 0.922,
   footerHeightPct: 0.062,
@@ -84,6 +84,7 @@ export const DEFAULT_CALIBRATION: CameraCalibration = {
 };
 
 const CALIB_STORAGE_PREFIX = 'mtg_vault_cam_calib_v1:';
+const AUTOCROP_RESET_KEY = 'mtg_vault_autocrop_default_off_v1';
 
 export function loadCameraCalibration(deviceId: string): CameraCalibration {
   try {
@@ -92,7 +93,16 @@ export function loadCameraCalibration(deviceId: string): CameraCalibration {
     const raw = localStorage.getItem(key);
     if (!raw) return { ...DEFAULT_CALIBRATION };
     const parsed = JSON.parse(raw);
-    return { ...DEFAULT_CALIBRATION, ...parsed };
+    const merged: CameraCalibration = { ...DEFAULT_CALIBRATION, ...parsed };
+    // One-time migration: turn off legacy default-ON Auto-Crop for faster, jitter-free scanning
+    if (!localStorage.getItem(AUTOCROP_RESET_KEY)) {
+      localStorage.setItem(AUTOCROP_RESET_KEY, '1');
+      if (merged.autoDetectCard) {
+        merged.autoDetectCard = false;
+        localStorage.setItem(key, JSON.stringify(merged));
+      }
+    }
+    return merged;
   } catch {
     return { ...DEFAULT_CALIBRATION };
   }
