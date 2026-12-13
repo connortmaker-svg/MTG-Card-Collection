@@ -220,6 +220,23 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const [deckAuditTab, setDeckAuditTab] = useState<'remaining' | 'verified' | 'unexpected'>('remaining');
   const [deckAuditFilter, setDeckAuditFilter] = useState('');
   const [deckSoundEnabled, setDeckSoundEnabled] = useState(true);
+  const [valueAlertEnabled, setValueAlertEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('mtg_bulk_value_alert_on');
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [valueAlertThreshold, setValueAlertThreshold] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('mtg_bulk_value_alert_usd'));
+      return Number.isFinite(saved) && saved >= 1 ? saved : 5;
+    } catch {
+      return 5;
+    }
+  });
+  const lastValueAlertRef = useRef<{ id: string; at: number }>({ id: '', at: 0 });
   const audioCtxRef = useRef<AudioContext | null>(null);
   const lastDeckAutoCheckRef = useRef<{ id: string; at: number }>({ id: '', at: 0 });
 
@@ -284,6 +301,76 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       }
     },
     [deckSoundEnabled, unlockAudio]
+  );
+
+  // LOUD, unmistakable "Cha-Ching / Jackpot" sound for high-value $$$ cards during bulk scanning!
+  const playHighValueJackpot = useCallback(
+    (tier: 'money' | 'huge') => {
+      const ctx = unlockAudio();
+      if (!ctx) return;
+      try {
+        const now = ctx.currentTime;
+        const comp = ctx.createDynamicsCompressor();
+        comp.threshold.setValueAtTime(-12, now);
+        comp.knee.setValueAtTime(16, now);
+        comp.ratio.setValueAtTime(6, now);
+        comp.connect(ctx.destination);
+
+        const hitNote = (
+          freq: number,
+          offset: number,
+          dur: number,
+          type: OscillatorType,
+          peak: number
+        ) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = type;
+          osc.frequency.setValueAtTime(freq, now + offset);
+          gain.gain.setValueAtTime(0.0001, now + offset);
+          gain.gain.exponentialRampToValueAtTime(peak, now + offset + 0.01);
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + dur);
+          osc.connect(gain);
+          gain.connect(comp);
+          osc.start(now + offset);
+          osc.stop(now + offset + dur + 0.03);
+        };
+
+        if (tier === 'huge') {
+          // HUGE MONEY HIT (e.g. $25+): Loud brassy rising jackpot fanfare + ringing cash-register bells!
+          const notes = [523.25, 659.25, 783.99, 1046.5, 1318.5, 1567.98, 2093.0];
+          notes.forEach((f, idx) => {
+            hitNote(f, idx * 0.065, 0.28, 'triangle', 0.58);
+            hitNote(f * 2, idx * 0.065, 0.22, 'sine', 0.34);
+          });
+          // Sustained loud bell chord shimmer
+          hitNote(1046.5, 0.44, 0.72, 'triangle', 0.52);
+          hitNote(1318.5, 0.44, 0.72, 'sine', 0.46);
+          hitNote(1567.98, 0.44, 0.72, 'sine', 0.44);
+          hitNote(2093.0, 0.46, 0.85, 'sine', 0.50);
+          hitNote(3135.96, 0.48, 0.65, 'sine', 0.28);
+          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+            navigator.vibrate([140, 60, 140, 60, 260]);
+          }
+        } else {
+          // MONEY CARD HIT (>= threshold): Loud bright cash-register "CHA-CHING!" + coin sparkle
+          hitNote(1046.5, 0.0, 0.14, 'triangle', 0.55);
+          hitNote(1318.5, 0.07, 0.16, 'triangle', 0.55);
+          hitNote(1567.98, 0.14, 0.22, 'triangle', 0.58);
+          // Metallic cash-register bell ring
+          hitNote(2093.0, 0.20, 0.62, 'sine', 0.62);
+          hitNote(2637.02, 0.20, 0.58, 'sine', 0.44);
+          hitNote(3135.96, 0.22, 0.48, 'sine', 0.32);
+          hitNote(4186.01, 0.22, 0.36, 'sine', 0.22);
+          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+            navigator.vibrate([110, 50, 190]);
+          }
+        }
+      } catch {
+        // ignore audio errors
+      }
+    },
+    [unlockAudio]
   );
 
   const [manualLookupOpen, setManualLookupOpen] = useState(false);
@@ -532,6 +619,32 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       }, 60);
     }
   }, [bestMatch?.id]);
+
+  // Fire loud $$$ jackpot sound immediately when scanning a high-value card in Bulk mode!
+  const bestMatchValueHit = useMemo(() => {
+    if (!bestMatch || isDeckValidateMode || scanWorkflow !== 'bulk') return null;
+    const regPrice = bestMatch.priceUsd ?? 0;
+    const foilPrice = bestMatch.priceUsdFoil ?? 0;
+    const primaryPrice = regPrice > 0 ? regPrice : foilPrice;
+    const hugeCutoff = Math.max(25, valueAlertThreshold * 5);
+    if (primaryPrice >= valueAlertThreshold) {
+      return {
+        price: primaryPrice,
+        isFoilOnly: regPrice <= 0 && foilPrice > 0,
+        tier: (primaryPrice >= hugeCutoff ? 'huge' : 'money') as 'huge' | 'money',
+      };
+    }
+    return null;
+  }, [bestMatch, isDeckValidateMode, scanWorkflow, valueAlertThreshold]);
+
+  useEffect(() => {
+    if (!open || !valueAlertEnabled || !bestMatch || !bestMatchValueHit) return;
+    const now = Date.now();
+    const prev = lastValueAlertRef.current;
+    if (prev.id === bestMatch.id && now - prev.at < 2500) return;
+    lastValueAlertRef.current = { id: bestMatch.id, at: now };
+    playHighValueJackpot(bestMatchValueHit.tier);
+  }, [open, valueAlertEnabled, bestMatch, bestMatchValueHit, playHighValueJackpot]);
 
   // Initialize local Tesseract OCR worker once when modal opens
   useEffect(() => {
@@ -2745,7 +2858,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const handleCardAction = (card: CardData, isFoil: boolean, qtyOverride?: number) => {
     if (scanWorkflow === 'bulk') {
       queueBulkCard(card, isFoil, qtyOverride ?? parsedBulkQty);
-      playAuditPing('exact');
+      const foilVal = isFoil ? card.priceUsdFoil ?? 0 : 0;
+      const regVal = card.priceUsd ?? 0;
+      if (valueAlertEnabled && isFoil && foilVal >= valueAlertThreshold && regVal < valueAlertThreshold) {
+        const hugeCutoff = Math.max(25, valueAlertThreshold * 5);
+        playHighValueJackpot(foilVal >= hugeCutoff ? 'huge' : 'money');
+      } else {
+        playAuditPing('exact');
+      }
       advanceToNextCard(true);
     } else {
       void handleSingleQuickAdd(card, isFoil).then((ok) => {
@@ -3866,6 +3986,72 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                       <Zap className="w-3.5 h-3.5" />
                       <span>{quickSling ? 'Hands-Free: ON' : 'Tap-to-Add ✓'}</span>
                     </button>
+                  )}
+
+                  {!isDeckValidateMode && scanWorkflow === 'bulk' && (
+                    <div className="inline-flex items-center rounded-[3px] border border-[#8a6518] bg-[#fbf3dc] overflow-hidden shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          unlockAudio();
+                          setValueAlertEnabled((prev) => {
+                            const next = !prev;
+                            try {
+                              localStorage.setItem('mtg_bulk_value_alert_on', next ? '1' : '0');
+                            } catch {
+                              // ignore
+                            }
+                            if (next) playHighValueJackpot('money');
+                            return next;
+                          });
+                        }}
+                        title="Play a loud cash-register jackpot noise whenever a scanned bulk card is worth your $$$ threshold or more!"
+                        className={`px-2 py-1.5 sm:py-1 text-[11px] font-arena font-bold flex items-center gap-1 cursor-pointer transition-colors ${
+                          valueAlertEnabled
+                            ? 'bg-[#c9a24a] text-[#2a1606]'
+                            : 'bg-[#fbf3dc] text-[#7c623d]'
+                        }`}
+                      >
+                        {valueAlertEnabled ? (
+                          <Volume2 className="w-3.5 h-3.5" />
+                        ) : (
+                          <VolumeX className="w-3.5 h-3.5" />
+                        )}
+                        <span>$$$ Alert</span>
+                      </button>
+                      {valueAlertEnabled && (
+                        <>
+                          <select
+                            aria-label="High-value card alert threshold"
+                            value={valueAlertThreshold}
+                            onChange={(e) => {
+                              const nextVal = Number(e.target.value) || 5;
+                              setValueAlertThreshold(nextVal);
+                              try {
+                                localStorage.setItem('mtg_bulk_value_alert_usd', String(nextVal));
+                              } catch {
+                                // ignore
+                              }
+                            }}
+                            className="bg-[#fff7df] text-[#2a1606] text-[11px] font-mono-num font-bold px-1.5 py-1 border-l border-[#a9874f] focus:outline-none cursor-pointer"
+                          >
+                            <option value={2}>$2+</option>
+                            <option value={5}>$5+</option>
+                            <option value={10}>$10+</option>
+                            <option value={20}>$20+</option>
+                            <option value={50}>$50+</option>
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => playHighValueJackpot('huge')}
+                            title="Test the loud $$$ jackpot alert sound"
+                            className="px-1.5 py-1 bg-[#f3dc8f] hover:bg-[#ffe9a3] text-[#2a1606] text-[10px] font-arena font-bold border-l border-[#a9874f] cursor-pointer"
+                          >
+                            Test
+                          </button>
+                        </>
+                      )}
+                    </div>
                   )}
 
                   <button
@@ -5055,11 +5241,33 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             {/* Best Match Panel (Mobile-First Horizontal Card + Huge Thumb Confirm & Next Buttons) */}
             <div
               className={`parch-inset p-3 sm:p-3.5 space-y-2.5 border-2 transition-colors ${
-                awaitingConfirm && bestMatch
-                  ? 'border-[#2f6e3a] ring-2 ring-[#2f6e3a]/35 bg-[#f9f4df]'
-                  : 'border-[#a9874f]'
+                bestMatchValueHit
+                  ? 'border-[#b8861d] ring-2 ring-[#f3dc8f] bg-[#fff7dc]'
+                  : awaitingConfirm && bestMatch
+                    ? 'border-[#2f6e3a] ring-2 ring-[#2f6e3a]/35 bg-[#f9f4df]'
+                    : 'border-[#a9874f]'
               }`}
             >
+              {bestMatchValueHit && bestMatch && (
+                <div
+                  className={`rounded-[3px] px-3 py-2 border-2 flex items-center justify-between gap-2 shadow-sm ${
+                    bestMatchValueHit.tier === 'huge'
+                      ? 'bg-gradient-to-r from-[#fff0a6] via-[#f3c64f] to-[#fff0a6] border-[#7a4b06] text-[#2a1606]'
+                      : 'bg-[#f8e7b0] border-[#9c7216] text-[#3a2206]'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 font-arena text-xs font-black tracking-wider">
+                    <DollarSign className="w-4 h-4 text-[#1e6e2e] shrink-0" />
+                    <span>
+                      {bestMatchValueHit.tier === 'huge' ? 'HUGE MONEY CARD!' : 'HIGH-VALUE HIT!'}
+                    </span>
+                  </div>
+                  <span className="font-mono-num text-sm font-black text-[#145922]">
+                    {formatUsd(bestMatchValueHit.price)}
+                    {bestMatchValueHit.isFoilOnly ? ' (Foil)' : ''}
+                  </span>
+                </div>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#a9874f]/60 pb-1.5">
                 <span className="font-arena text-xs font-bold tracking-wider text-[#4a2c0c] flex items-center gap-1.5">
                   {awaitingConfirm && bestMatch ? 'READY TO ADD' : 'DETECTED CARD'}
