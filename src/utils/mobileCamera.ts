@@ -67,9 +67,12 @@ export async function applySafeTrackConstraint(
 
 /**
  * Open a camera stream using a progressive fallback ladder so every phone, tablet,
- * and webcam succeeds even if high-res or exact constraints are rejected.
+ * and desktop USB webcam succeeds even if high-res, facingMode, or OS default #0 fails.
  */
 export async function openMobileFriendlyCameraStream(deviceId?: string): Promise<MediaStream> {
+  const isMobileDevice =
+    typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+
   const attempts: MediaStreamConstraints[] = deviceId
     ? [
         {
@@ -92,33 +95,59 @@ export async function openMobileFriendlyCameraStream(deviceId?: string): Promise
           video: { deviceId: { exact: deviceId } },
           audio: false,
         },
+        {
+          video: { deviceId: { ideal: deviceId } },
+          audio: false,
+        },
       ]
-    : [
-        {
-          video: {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: 1920 },
-            height: { ideal: 1080 },
+    : isMobileDevice
+      ? [
+          {
+            video: {
+              facingMode: { ideal: 'environment' },
+              width: { ideal: 1920 },
+              height: { ideal: 1080 },
+            },
+            audio: false,
           },
-          audio: false,
-        },
-        {
-          video: {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
+          {
+            video: {
+              facingMode: { ideal: 'environment' },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
+            audio: false,
           },
-          audio: false,
-        },
-        {
-          video: { facingMode: 'environment' },
-          audio: false,
-        },
-        {
-          video: true,
-          audio: false,
-        },
-      ];
+          {
+            video: { facingMode: 'environment' },
+            audio: false,
+          },
+          {
+            video: true,
+            audio: false,
+          },
+        ]
+      : [
+          // Desktop / USB webcams: avoid facingMode='environment' which some Windows UVC drivers reject
+          {
+            video: {
+              width: { ideal: 1920 },
+              height: { ideal: 1080 },
+            },
+            audio: false,
+          },
+          {
+            video: {
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
+            audio: false,
+          },
+          {
+            video: true,
+            audio: false,
+          },
+        ];
 
   let lastErr: unknown = null;
   for (const constraints of attempts) {
@@ -132,6 +161,45 @@ export async function openMobileFriendlyCameraStream(deviceId?: string): Promise
       }
     }
   }
+
+  // Fallback for Windows/macOS desktop where OS default device #0 is an unavailable virtual/IR/busy camera:
+  // enumerate all videoinput devices and try each physical webcam directly!
+  if (!deviceId && navigator.mediaDevices?.enumerateDevices) {
+    try {
+      const all = await navigator.mediaDevices.enumerateDevices();
+      const cams = all.filter((d) => d.kind === 'videoinput' && d.deviceId);
+      // Prefer real USB/integrated cameras ahead of virtual/IR sensors
+      const sorted = [...cams].sort((a, b) => {
+        const score = (lbl: string) => {
+          const low = (lbl || '').toLowerCase();
+          if (/\b(virtual|obs|snap|manycam|ir\b|infrared|depth)\b/.test(low)) return -10;
+          if (/\b(usb|logitech|brio|c920|c922|elgato|razer|webcam|hd pro|camera)\b/.test(low)) return 10;
+          return 0;
+        };
+        return score(b.label) - score(a.label);
+      });
+      for (const cam of sorted) {
+        for (const c of [
+          { video: { deviceId: { exact: cam.deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+          { video: { deviceId: { exact: cam.deviceId } }, audio: false },
+        ] as MediaStreamConstraints[]) {
+          try {
+            return await navigator.mediaDevices.getUserMedia(c);
+          } catch (err) {
+            lastErr = err;
+            if (err instanceof DOMException && (err.name === 'NotAllowedError' || err.name === 'SecurityError')) {
+              throw err;
+            }
+          }
+        }
+      }
+    } catch (enumErr) {
+      if (enumErr instanceof DOMException && (enumErr.name === 'NotAllowedError' || enumErr.name === 'SecurityError')) {
+        throw enumErr;
+      }
+    }
+  }
+
   throw lastErr instanceof Error ? lastErr : new Error('Could not open any camera stream.');
 }
 

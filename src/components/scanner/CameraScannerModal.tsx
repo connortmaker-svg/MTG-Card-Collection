@@ -135,6 +135,53 @@ interface BulkQueueItem {
   isCommander?: boolean;
 }
 
+function getRarityBadgeMeta(rarity?: string): {
+  label: string;
+  short: string;
+  darkPill: string;
+  lightPill: string;
+} {
+  const r = (rarity || '').trim().toLowerCase();
+  if (r === 'mythic') {
+    return {
+      label: 'Mythic',
+      short: 'M',
+      darkPill: 'bg-[#ea580c]/30 border-[#fb923c] text-[#fed7aa]',
+      lightPill: 'bg-[#ffedd5] border-[#ea580c] text-[#9a3412]',
+    };
+  }
+  if (r === 'rare') {
+    return {
+      label: 'Rare',
+      short: 'R',
+      darkPill: 'bg-[#ca8a04]/30 border-[#facc15] text-[#fef08a]',
+      lightPill: 'bg-[#fef9c3] border-[#b45309] text-[#854d0e]',
+    };
+  }
+  if (r === 'uncommon') {
+    return {
+      label: 'Uncommon',
+      short: 'U',
+      darkPill: 'bg-[#94a3b8]/25 border-[#cbd5e1] text-[#e2e8f0]',
+      lightPill: 'bg-[#e2e8f0] border-[#64748b] text-[#334155]',
+    };
+  }
+  if (r === 'special' || r === 'bonus') {
+    return {
+      label: r === 'bonus' ? 'Bonus' : 'Special',
+      short: 'S',
+      darkPill: 'bg-[#9333ea]/30 border-[#c084fc] text-[#e9d5ff]',
+      lightPill: 'bg-[#f3e8ff] border-[#7e22ce] text-[#6b21a8]',
+    };
+  }
+  return {
+    label: r ? r.charAt(0).toUpperCase() + r.slice(1) : 'Common',
+    short: 'C',
+    darkPill: 'bg-white/10 border-white/30 text-white/85',
+    lightPill: 'bg-[#e7dec8] border-[#8a7554] text-[#3f311c]',
+  };
+}
+
 export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   open,
   collection,
@@ -462,6 +509,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   } | null>(null);
   const tapFocusTimerRef = useRef<number | null>(null);
   const autoPickedBestLensRef = useRef(false);
+  const cameraSessionRef = useRef(0);
   const nativeCamInputRef = useRef<HTMLInputElement | null>(null);
 
   // OCR engine & Card Slinger motion-gated auto-scan state
@@ -735,6 +783,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   }, []);
 
   const stopCamera = useCallback(() => {
+    cameraSessionRef.current += 1;
     if (autoScanTimerRef.current) {
       window.clearInterval(autoScanTimerRef.current);
       autoScanTimerRef.current = null;
@@ -771,11 +820,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const startCamera = useCallback(
     async (deviceId?: string) => {
       stopCamera();
+      const session = ++cameraSessionRef.current;
       setCameraError(null);
       try {
         if (!navigator.mediaDevices?.getUserMedia) {
           setCameraError(
-            'Live browser camera requires HTTPS or localhost. Tap "Use Phone Camera" below to snap cards with your phone’s native camera!'
+            window.isSecureContext === false
+              ? 'Live webcam access is blocked by the browser on plain HTTP. Open this site via HTTPS or http://localhost, or upload a card photo below.'
+              : 'Your browser does not expose camera access (navigator.mediaDevices is unavailable). Check browser permissions or upload a photo below.'
           );
           return;
         }
@@ -784,7 +836,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         try {
           stream = await openMobileFriendlyCameraStream(deviceId);
         } catch (openErr) {
-          // If a previously saved USB webcam was unplugged, cleanly fall back to the default available camera
+          // If a previously saved USB webcam was unplugged, cleanly fall back to any available webcam
           if (
             deviceId &&
             !(openErr instanceof DOMException && (openErr.name === 'NotAllowedError' || openErr.name === 'SecurityError'))
@@ -800,14 +852,30 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             throw openErr;
           }
         }
+
+        // Guard against React StrictMode / rapid camera switch holding a stale Windows USB webcam lock!
+        if (cameraSessionRef.current !== session) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+
         streamRef.current = stream;
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
-          await videoRef.current.play();
+          try {
+            await videoRef.current.play();
+          } catch (playErr) {
+            if (cameraSessionRef.current !== session) return;
+            if (!(playErr instanceof DOMException && playErr.name === 'AbortError')) {
+              throw playErr;
+            }
+          }
+          if (cameraSessionRef.current !== session) return;
           setCameraReady(true);
         }
 
         const all = await navigator.mediaDevices.enumerateDevices();
+        if (cameraSessionRef.current !== session) return;
         const cams = all.filter((d) => d.kind === 'videoinput');
         setDevices(cams);
         const activeTrack = stream.getVideoTracks()[0];
@@ -907,11 +975,41 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           setTorchOn(false);
         }
       } catch (err) {
-        setCameraError(
-          err instanceof Error
-            ? `Could not access live camera: ${err.message}. Use your phone's native camera button below or check browser permissions.`
-            : 'Could not access live camera.'
-        );
+        if (cameraSessionRef.current !== session) return;
+        // Still enumerate video inputs so the user can see & manually pick any detected USB webcam!
+        let detectedCount = 0;
+        try {
+          if (navigator.mediaDevices?.enumerateDevices) {
+            const all = await navigator.mediaDevices.enumerateDevices();
+            const cams = all.filter((d) => d.kind === 'videoinput');
+            detectedCount = cams.length;
+            setDevices(cams);
+          }
+        } catch {
+          // ignore
+        }
+
+        const errName = err instanceof DOMException ? err.name : '';
+        const errMsg = err instanceof Error ? err.message : '';
+        if (errName === 'NotAllowedError' || errName === 'SecurityError') {
+          setCameraError(
+            'Camera permission is blocked in your browser. Click the camera/lock icon in the address bar, set Camera to Allow, then click Retry Camera.'
+          );
+        } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+          setCameraError(
+            `Browser reported no usable camera (${detectedCount} detected). On Windows, check Settings → Privacy & security → Camera (allow browser access), confirm your webcam works in Windows Camera app, or click Retry Camera.`
+          );
+        } else if (errName === 'NotReadableError' || errName === 'TrackStartError' || errName === 'AbortError') {
+          setCameraError(
+            'Your webcam is busy or could not start (NotReadableError). Close Discord, OBS, Zoom, or the Windows Camera app if open, pick another camera below, or replug the USB cable and click Retry Camera.'
+          );
+        } else {
+          setCameraError(
+            errMsg
+              ? `Could not access live camera: ${errMsg}. Try picking a camera below or click Retry Camera.`
+              : 'Could not access live camera. Check browser camera permissions and click Retry Camera.'
+          );
+        }
       }
     },
     [stopCamera, applyTorchToStream]
@@ -3177,33 +3275,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         className="relative flex-1 min-h-0 w-full overflow-hidden bg-[#0c0b09]"
       >
         {mode === 'camera' ? (
-          cameraError ? (
-            <div
-              className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center gap-3 bg-[#120e0a]"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <AlertCircle className="w-10 h-10 text-[#f3dc8f]" />
-              <div className="text-sm font-semibold text-[#f0e4c6] max-w-sm">{cameraError}</div>
-              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => nativeCamInputRef.current?.click()}
-                  className="arena-btn-primary px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Camera className="w-4 h-4" />
-                  Use Phone Camera
-                </button>
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="arena-btn-secondary px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Upload className="w-4 h-4" />
-                  Upload Photo
-                </button>
-              </div>
-            </div>
-          ) : (
+          <>
             <video
               ref={videoRef}
               playsInline
@@ -3230,7 +3302,69 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                   : `w-full h-full ${videoFitMode === 'contain' ? 'object-contain' : 'object-cover'} ${mirrorPreview ? '-scale-x-100' : ''}`
               }
             />
-          )
+            {cameraError && (
+              <div
+                className="absolute inset-0 z-[15] flex flex-col items-center justify-center p-6 pb-40 text-center gap-3 bg-[#120e0a]/95"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <AlertCircle className="w-10 h-10 text-[#f3dc8f]" />
+                <div className="text-sm font-semibold text-[#f0e4c6] max-w-md leading-relaxed">
+                  {cameraError}
+                </div>
+
+                {devices.length > 0 && (
+                  <div className="w-full max-w-xs space-y-1 text-left">
+                    <label className="text-[11px] font-arena font-bold uppercase text-[#f3dc8f]/90">
+                      Detected Cameras ({devices.length})
+                    </label>
+                    <select
+                      value={selectedDeviceId}
+                      onChange={(e) => {
+                        autoPickedBestLensRef.current = true;
+                        setSelectedDeviceId(e.target.value);
+                        try {
+                          localStorage.setItem('mtg_scanner_last_camera_id', e.target.value);
+                        } catch {
+                          // ignore
+                        }
+                        void startCamera(e.target.value);
+                      }}
+                      className="w-full rounded-lg bg-black/70 border border-[#f5a623]/60 text-white px-3 py-2 text-xs"
+                    >
+                      <option value="">Auto-detect camera</option>
+                      {devices.map((d, i) => (
+                        <option key={d.deviceId || i} value={d.deviceId}>
+                          {d.label || `Camera ${i + 1}`}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      autoPickedBestLensRef.current = true;
+                      void startCamera(undefined);
+                    }}
+                    className="arena-btn-primary px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                    Retry Camera
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="arena-btn-secondary px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4" />
+                    Upload Photo
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
         ) : (
           <div
             className="absolute inset-0 flex items-center justify-center bg-[#0f0c09] p-4 pb-44"
@@ -3596,7 +3730,17 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                       {bestMatch.name}
                     </span>
                   </div>
-                  <div className="flex items-center gap-2 mt-0.5 text-xs">
+                  <div className="flex items-center gap-2 mt-0.5 text-xs flex-wrap">
+                    {(() => {
+                      const rm = getRarityBadgeMeta(bestMatch.rarity);
+                      return (
+                        <span
+                          className={`px-1.5 py-0.5 rounded border text-[10px] font-arena font-extrabold uppercase tracking-wide shrink-0 ${rm.darkPill}`}
+                        >
+                          {rm.label}
+                        </span>
+                      );
+                    })()}
                     <span className="font-arena font-bold text-[#7cc4fa] tracking-wider text-[11px]">
                       {selectedFoil ? 'FOIL' : 'MARKET'}
                     </span>
@@ -3941,11 +4085,29 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
                   {/* Camera Lens Picker + Mode Toggles */}
                   <div className="parch-inset p-3 space-y-2.5">
-                    {devices.length > 0 && (
-                      <div className="space-y-1">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
                         <label className="font-arena text-[10px] font-bold uppercase text-[#5a4325]">
-                          Camera / Webcam
+                          Camera / Webcam ({devices.length})
                         </label>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const all = await navigator.mediaDevices?.enumerateDevices?.();
+                              if (all) setDevices(all.filter((d) => d.kind === 'videoinput'));
+                            } catch {
+                              // ignore
+                            }
+                            void startCamera(selectedDeviceId || undefined);
+                          }}
+                          className="text-[11px] font-bold text-[#2b5276] hover:underline flex items-center gap-1 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          Refresh
+                        </button>
+                      </div>
+                      {devices.length > 0 ? (
                         <select
                           value={selectedDeviceId}
                           onChange={(e) => {
@@ -3961,13 +4123,17 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                           className="parch-input w-full px-2.5 py-1.5 text-xs"
                         >
                           {devices.map((d, i) => (
-                            <option key={d.deviceId} value={d.deviceId}>
+                            <option key={d.deviceId || i} value={d.deviceId}>
                               {d.label || `Camera ${i + 1}`}
                             </option>
                           ))}
                         </select>
-                      </div>
-                    )}
+                      ) : (
+                        <div className="text-[11px] text-[#7a1b12]">
+                          No camera detected yet — click Refresh after allowing browser camera permission.
+                        </div>
+                      )}
+                    </div>
 
                     <div className="grid grid-cols-2 gap-2 pt-1">
                       <button
@@ -4307,8 +4473,21 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                               <div className="font-mono-num font-bold text-[#2a1606] truncate">
                                 {cand.setCode} #{cand.collectorNumber}
                               </div>
-                              <div className="text-[#2f6e3a] font-mono-num font-bold">
-                                {cand.priceUsd ? formatUsd(cand.priceUsd) : '—'}
+                              <div className="flex items-center justify-between gap-1 mt-0.5">
+                                <span className="text-[#2f6e3a] font-mono-num font-bold">
+                                  {cand.priceUsd ? formatUsd(cand.priceUsd) : '—'}
+                                </span>
+                                {(() => {
+                                  const rm = getRarityBadgeMeta(cand.rarity);
+                                  return (
+                                    <span
+                                      title={rm.label}
+                                      className={`px-1 rounded border text-[9px] font-arena font-extrabold uppercase ${rm.lightPill}`}
+                                    >
+                                      {rm.short}
+                                    </span>
+                                  );
+                                })()}
                               </div>
                             </div>
                           </button>
@@ -4632,6 +4811,16 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                                   {it.card.name}
                                   {it.isFoil ? ' ★' : ''}
                                 </span>
+                                {(() => {
+                                  const rm = getRarityBadgeMeta(it.card.rarity);
+                                  return (
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded border text-[9px] font-arena font-extrabold uppercase shrink-0 ${rm.lightPill}`}
+                                    >
+                                      {rm.label}
+                                    </span>
+                                  );
+                                })()}
                                 <span className="text-[10px] font-mono-num text-[#5a4325] shrink-0">
                                   {it.card.setCode}
                                 </span>
