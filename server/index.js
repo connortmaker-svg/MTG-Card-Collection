@@ -1733,9 +1733,9 @@ function extractFooterSignals(bottomText, validSets, validSetsMeta = new Map()) 
   };
   if (!bottomText || typeof bottomText !== 'string') return result;
 
-  // 1. Copyright year (1993-2029)
-  const yearMatch = bottomText.match(/\b(199[3-9]|20[0-2]\d)\b/);
-  if (yearMatch) result.year = yearMatch[1];
+  // 1. Copyright year (1993-2029) — on 1995-2013 cards ("TM & © 1993-2001 Wizards"), take the LAST year (2001)!
+  const yearMatches = [...bottomText.matchAll(/\b(199[3-9]|20[0-2]\d)\b/g)].map((m) => m[1]);
+  if (yearMatches.length > 0) result.year = yearMatches[yearMatches.length - 1];
 
   // 2. Clean text into tokens
   const flat = bottomText.replace(/[\[\]\(\)•·|,]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -1846,18 +1846,26 @@ function extractFooterSignals(bottomText, validSets, validSetsMeta = new Map()) 
     }
   }
 
-  // 6. Extract potential artist name (e.g. "Illus. John Avon" or remaining alphabetic words after EN/set)
-  const illusMatch = bottomText.match(/illus\.?\s+([A-Za-z][A-Za-z'.\-]+(?:\s+[A-Za-z][A-Za-z'.\-]+){0,2})/i);
+  // 6. Extract potential artist name (handles retro bottom-middle "Illus. Mark Tedin" with OCR typos!)
+  const illusMatch = bottomText.match(
+    /(?:^|[^A-Za-z])[Ii1l|]{2,3}us[.,:\s]+([A-Za-z][A-Za-z'.\-]+(?:\s+[A-Za-z][A-Za-z'.\-]+){0,2})/i
+  );
   if (illusMatch) {
-    result.artist = illusMatch[1].trim();
-  } else {
+    const cleanedArtist = illusMatch[1]
+      .replace(/\b(?:wizards|coast|tm|magic|gathering|all|rights)\b.*$/i, '')
+      .trim();
+    if (cleanedArtist.length >= 3) {
+      result.artist = cleanedArtist;
+    }
+  }
+  if (!result.artist) {
     const artistTokens = tokens.filter((t) => {
       if (!/^[A-Za-z][A-Za-z'.\-]{2,}$/.test(t)) return false;
       const up = t.toUpperCase();
       if (OCR_FOOTER_STOPWORDS.has(up)) return false;
       if (result.setCode && t.toLowerCase() === result.setCode) return false;
       if (result.rawSetCandidate && t.toLowerCase() === result.rawSetCandidate) return false;
-      if (/^(wizards|coast|magic|gathering|tm|illus|not|for|sale)$/i.test(t)) return false;
+      if (/^(wizards|coast|magic|gathering|tm|illus|lllus|not|for|sale|rights|reserved)$/i.test(t)) return false;
       return true;
     });
     if (artistTokens.length >= 2) {
@@ -1873,6 +1881,24 @@ app.post('/api/scryfall/recognize', async (req, res) => {
     const titleText = (req.body?.titleText || '').toString();
     const bottomText = (req.body?.bottomText || '').toString();
     const preferredSet = (req.body?.preferredSet || '').toString().trim().toLowerCase() || null;
+    const rawBorderColor = (req.body?.borderColor || '').toString().trim().toLowerCase();
+    const borderColor =
+      rawBorderColor === 'white' || rawBorderColor === 'black' || rawBorderColor === 'borderless'
+        ? rawBorderColor
+        : null;
+    const splitTitles = Array.isArray(req.body?.splitTitles)
+      ? req.body.splitTitles
+          .map((s) =>
+            String(s || '')
+              .replace(/[^A-Za-z0-9',\-\s]/g, ' ')
+              .replace(/\b\d+\b/g, ' ')
+              .replace(/\s+[A-Za-z]\s*$/g, '')
+              .replace(/\s+/g, ' ')
+              .trim()
+          )
+          .filter((s) => s.length >= 2)
+          .slice(0, 4)
+      : [];
 
     const { codes: validSets, meta: validSetsMeta } = await getValidSetCatalog();
     const signals = extractFooterSignals(bottomText, validSets, validSetsMeta);
@@ -2004,6 +2030,42 @@ app.post('/api/scryfall/recognize', async (req, res) => {
         }
       }
 
+      // 3-wb. White-Bordered Old Basic Lands (Unlimited, Revised, 4th-9th Ed — including giant center mana symbol lands!)
+      if (!exactPrintingMatched && borderColor === 'white') {
+        const wbQueries = [];
+        if (signals.artist) {
+          wbQueries.push({
+            q: `${qBase} border:white artist:"${signals.artist}"`,
+            label: `White border • ${signals.artist}`,
+          });
+        }
+        if (signals.year) {
+          wbQueries.push({
+            q: `${qBase} border:white year:${signals.year}`,
+            label: `White border • ${signals.year}`,
+          });
+        }
+        wbQueries.push({
+          q: `${qBase} border:white`,
+          label: 'White border',
+        });
+        for (const wq of wbQueries) {
+          if (candidates.length >= 28) break;
+          const wbUrl = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(
+            wq.q
+          )}&unique=prints&order=released&dir=asc`;
+          const rawWb = await fetchScryfallJson(wbUrl);
+          if (rawWb && !rawWb.notFound && Array.isArray(rawWb.data)) {
+            for (const c of rawWb.data.slice(0, 28)) {
+              const norm = normalizeScryfallCard(c);
+              if (norm) {
+                pushCandidate(norm, `${wq.label} (${norm.setCode})`);
+              }
+            }
+          }
+        }
+      }
+
       // 3a. Narrow by detected or preferred set (returns all 4-10 arts from that exact set!)
       if (effectiveSet) {
         const setPrintsUrl = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(
@@ -2061,6 +2123,41 @@ app.post('/api/scryfall/recognize', async (req, res) => {
         }
       }
     } else {
+      // 4-split. Sideways Dual Cards (Split / Fuse / Room / Aftermath — e.g. Fire // Ice, Wear // Tear, Glassworks // Shattered Yard)
+      if (splitTitles.length > 0) {
+        if (splitTitles.length >= 2) {
+          const combinedSplit = `${splitTitles[0]} // ${splitTitles[1]}`;
+          const splitNamedUrl = `https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(combinedSplit)}`;
+          const rawSplitNamed = await fetchScryfallJson(splitNamedUrl);
+          if (rawSplitNamed && !rawSplitNamed.notFound && rawSplitNamed.id) {
+            pushCandidate(normalizeScryfallCard(rawSplitNamed), `Split match ("${combinedSplit}")`);
+          }
+          const splitSearchQ = `(is:split OR layout:room OR layout:aftermath) (${splitTitles[0]} OR ${splitTitles[1]})`;
+          const splitSearchUrl = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(splitSearchQ)}&order=edhrec`;
+          const rawSplitSearch = await fetchScryfallJson(splitSearchUrl);
+          if (rawSplitSearch && !rawSplitSearch.notFound && Array.isArray(rawSplitSearch.data)) {
+            for (const c of rawSplitSearch.data.slice(0, 8)) {
+              pushCandidate(normalizeScryfallCard(c), `Split/Room match`);
+            }
+          }
+        }
+        if (candidates.length < 4) {
+          for (const half of splitTitles.slice(0, 2)) {
+            const halfWords = half.split(' ').filter((w) => w.length >= 3).slice(0, 2).join(' ');
+            if (!halfWords) continue;
+            const halfUrl = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(
+              `(is:split OR layout:room OR layout:aftermath) name:"${halfWords}"`
+            )}&order=edhrec`;
+            const rawHalf = await fetchScryfallJson(halfUrl);
+            if (rawHalf && !rawHalf.notFound && Array.isArray(rawHalf.data)) {
+              for (const c of rawHalf.data.slice(0, 6)) {
+                pushCandidate(normalizeScryfallCard(c), `Split half ("${halfWords}")`);
+              }
+            }
+          }
+        }
+      }
+
       // 4. Non-basic cards: fuzzy title + optional set lock / detected set + all-printings expansion for visual matching
       for (const q of uniqueTitleQueries) {
         if (effectiveSet) {
@@ -2088,10 +2185,12 @@ app.post('/api/scryfall/recognize', async (req, res) => {
             .filter((w) => w.length >= 3)
             .slice(0, 3);
           if (words.length > 0) {
-            const searchUrl = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(words.join(' '))}&order=edhrec`;
+            // Pass include_extras=true when borderless/colored so Art Series cards (layout:art_series) are included!
+            const extrasFlag = borderColor === 'borderless' ? '&include_extras=true' : '';
+            const searchUrl = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(words.join(' '))}&order=edhrec${extrasFlag}`;
             const rawSearch = await fetchScryfallJson(searchUrl);
             if (rawSearch && !rawSearch.notFound && Array.isArray(rawSearch.data)) {
-              for (const c of rawSearch.data.slice(0, 4)) {
+              for (const c of rawSearch.data.slice(0, 6)) {
                 pushCandidate(normalizeScryfallCard(c), `Similar to "${words.join(' ')}"`);
               }
             }
@@ -2099,8 +2198,27 @@ app.post('/api/scryfall/recognize', async (req, res) => {
         }
       }
 
+      // 4a. Artist / Art-Series Fallback (when title is missing/colored/obscured on Art Series or retro cards,
+      //     but bottom-middle artist name was read cleanly!)
+      if (candidates.length === 0 && signals.artist) {
+        const artistParts = [`artist:"${signals.artist}"`];
+        if (effectiveSet) artistParts.push(`set:${effectiveSet}`);
+        else if (borderColor === 'white') artistParts.push('border:white');
+        else if (borderColor === 'borderless') artistParts.push('(layout:art_series OR is:borderless OR is:fullart)');
+        if (signals.year) artistParts.push(`year:${signals.year}`);
+        const artFallbackUrl = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(
+          artistParts.join(' ')
+        )}&unique=prints&include_extras=true&order=released`;
+        const rawArtFb = await fetchScryfallJson(artFallbackUrl);
+        if (rawArtFb && !rawArtFb.notFound && Array.isArray(rawArtFb.data)) {
+          for (const c of rawArtFb.data.slice(0, 20)) {
+            pushCandidate(normalizeScryfallCard(c), `Artist: ${signals.artist}`);
+          }
+        }
+      }
+
       // 4b. Exact-Printing Protocol: if we know the card (oracleId) but didn't get a 100% exact collector code,
-      // pull its printings (narrowed by year/artist/set first, then all printings) so the Multi-Region Visual Matcher
+      // pull its printings (narrowed by border/year/artist/set first, then all printings) so the Multi-Region Visual Matcher
       // can compare artwork, border/frame, and set symbol!
       const topCard = candidates[0]?.card || null;
       if (topCard?.oracleId && !exactPrintingMatched) {
@@ -2109,6 +2227,30 @@ app.post('/api/scryfall/recognize', async (req, res) => {
           printQueries.push({
             q: `oracleid:${topCard.oracleId} set:${effectiveSet}`,
             label: `In ${effectiveSet.toUpperCase()}`,
+          });
+        }
+        if (borderColor === 'white') {
+          if (signals.artist) {
+            printQueries.push({
+              q: `oracleid:${topCard.oracleId} border:white artist:"${signals.artist}"`,
+              label: `White border • ${signals.artist}`,
+            });
+          }
+          if (signals.year) {
+            printQueries.push({
+              q: `oracleid:${topCard.oracleId} border:white year:${signals.year}`,
+              label: `White border • ${signals.year}`,
+            });
+          }
+          printQueries.push({
+            q: `oracleid:${topCard.oracleId} border:white`,
+            label: 'White border',
+          });
+        }
+        if (borderColor === 'borderless') {
+          printQueries.push({
+            q: `oracleid:${topCard.oracleId} (is:borderless OR is:fullart OR frame:showcase)`,
+            label: 'Borderless / Showcase',
           });
         }
         if (signals.year) {
@@ -2130,7 +2272,8 @@ app.post('/api/scryfall/recognize', async (req, res) => {
 
         for (const pq of printQueries) {
           if (candidates.length >= 36) break;
-          const pUrl = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(pq.q)}&unique=prints&order=released`;
+          const extrasParam = borderColor === 'borderless' ? '&include_extras=true' : '';
+          const pUrl = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(pq.q)}&unique=prints&order=released${extrasParam}`;
           const rawPrints = await fetchScryfallJson(pUrl);
           if (rawPrints && !rawPrints.notFound && Array.isArray(rawPrints.data)) {
             for (const c of rawPrints.data) {

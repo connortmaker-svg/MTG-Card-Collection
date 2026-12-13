@@ -211,6 +211,8 @@ export const api = {
     titleText: string;
     bottomText: string;
     preferredSet?: string;
+    borderColor?: 'white' | 'black' | 'borderless';
+    splitTitles?: string[];
   }) =>
     apiJson<{
       ok: boolean;

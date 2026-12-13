@@ -43,19 +43,23 @@ import {
   compareCardSignatures,
   computeMotionThumbDiff,
   computeTitleSimilarity,
+  detectCardBorderType,
   detectCardBounds,
   extractCardVisualSignature,
   loadCameraCalibration,
   loadReferenceCardSignature,
   preprocessOcrStrip,
+  preprocessRotatedOcrStrip,
   sampleCardMotionThumb,
   saveCameraCalibration,
   scaleCardBox,
+  scoreCardBorderDelta,
   scoreCardFrameColorDelta,
   smoothCardBox,
   type CameraCalibration,
   type CardMotionThumb,
   type CardVisualSignature,
+  type DetectedCardBorder,
   type DetectedCardBox,
   type VisualMatchBreakdown,
 } from '../../utils/cardVision';
@@ -1251,21 +1255,22 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     }
   };
 
-  // Rank candidate printings using Moss Machine RGB-256 DCT pHash + 4-region Art/Frame/Set-Symbol matching
+  // Rank candidate printings using Moss Machine RGB-256 DCT pHash + 4-region Art/Frame/Set-Symbol + Border matching
   const rankCandidatesByArt = useCallback(
     async (
       cands: CandidateMatch[],
       scanSig: CardVisualSignature | null,
       keepTopExact: boolean,
-      mossProbes?: MossRgbHash[]
+      mossProbes?: MossRgbHash[],
+      detectedBorder?: DetectedCardBorder | null
     ): Promise<CandidateMatch[]> => {
       const probes = mossProbes && mossProbes.length > 0 ? mossProbes : lastMossProbesRef.current;
       if ((!scanSig && probes.length === 0) || cands.length <= 1) return cands;
       setArtMatching(true);
       try {
-        // Cap visual ranking to top 12 printings & race against a 2.5s budget so scans NEVER stall >10s on mobile!
-        const head = cands.slice(0, 12);
-        const tail = cands.slice(12);
+        // Cap visual ranking to top 16 printings & race against a 2.5s budget so scans NEVER stall >10s on mobile!
+        const head = cands.slice(0, 16);
+        const tail = cands.slice(16);
         const rankPromise = Promise.all(
           head.map(async (item) => {
             const [refSig, mossRec] = await Promise.all([
@@ -1279,7 +1284,9 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 : undefined;
 
             let combinedScore: number | undefined;
-            const frameDelta = scoreCardFrameColorDelta(scanSig?.colorProfile, item.card);
+            const frameDelta =
+              scoreCardFrameColorDelta(scanSig?.colorProfile, item.card) +
+              scoreCardBorderDelta(detectedBorder, item.card);
             if (mossPct !== undefined && breakdown) {
               combinedScore = Math.max(
                 0,
@@ -2105,16 +2112,77 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     recomputeVideoDrawRect,
   ]);
 
-  const runSequentialOcrWithCalib = useCallback(
+  // Sideways Dual / Split / Fuse / Room Card OCR Helper:
+  // Reads the two sideways titles printed vertically along the left edge (rotated 90° CW into horizontal text!)
+  const runSidewaysSplitTitleOcr = useCallback(
     async (
       source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
       box: DetectedCardBox,
       calib: CameraCalibration
-    ): Promise<{ titleText: string; bottomText: string }> => {
+    ): Promise<string[]> => {
       const worker = workerRef.current;
-      if (!worker) return { titleText: '', bottomText: '' };
+      if (!worker) return [];
+      const readHalf = async (yStartPct: number, yHeightPct: number): Promise<string> => {
+        const softCanvas = preprocessRotatedOcrStrip(
+          source,
+          box.cardX + box.cardW * 0.025,
+          box.cardY + box.cardH * yStartPct,
+          box.cardW * 0.17,
+          box.cardH * yHeightPct,
+          90,
+          'soft',
+          2.0,
+          { sleeveMode: Boolean(calib.sleeveMode) }
+        );
+        const softRes = await worker.recognize(softCanvas);
+        const softTxt = (softRes.data?.text || '').replace(/\s+/g, ' ').trim();
+        const softLetters = softTxt.replace(/[^A-Za-z]/g, '').length;
+        const softConf = Number(softRes.data?.confidence || 0);
+        if (softLetters >= 4 && softConf >= 62) return softTxt;
 
-      // 1. Title strip (fast 2.0x upscale cuts mobile Tesseract CPU nearly in half while staying sharp!)
+        // Also try inverted pass for dark/colored split frames with white sideways titles
+        const invCanvas = preprocessRotatedOcrStrip(
+          source,
+          box.cardX + box.cardW * 0.03,
+          box.cardY + box.cardH * yStartPct,
+          box.cardW * 0.16,
+          box.cardH * yHeightPct,
+          90,
+          'soft-inv',
+          2.0,
+          { contrast: 1.5, blackCut: 0.45, sleeveMode: Boolean(calib.sleeveMode) }
+        );
+        const invRes = await worker.recognize(invCanvas);
+        const invTxt = (invRes.data?.text || '').replace(/\s+/g, ' ').trim();
+        const invLetters = invTxt.replace(/[^A-Za-z]/g, '').length;
+        const invConf = Number(invRes.data?.confidence || 0);
+        if (invLetters > softLetters || (invLetters >= 3 && invConf > softConf + 10)) {
+          return invTxt;
+        }
+        return softTxt;
+      };
+
+      const topHalf = await readHalf(0.03, 0.46);
+      const bottomHalf = await readHalf(0.51, 0.45);
+      // Note: rotated 90° CW puts the lower-left card half on the left and upper-left half on the right (standard Split order: Left // Right)
+      return [bottomHalf, topHalf]
+        .map((s) => s.replace(/[^A-Za-z0-9',\-\s]/g, ' ').replace(/\s+/g, ' ').trim())
+        .filter((s) => s.replace(/[^A-Za-z]/g, '').length >= 2);
+    },
+    []
+  );
+
+  const runSequentialOcrWithCalib = useCallback(
+    async (
+      source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
+      box: DetectedCardBox,
+      calib: CameraCalibration,
+      detectedBorder: DetectedCardBorder = 'black'
+    ): Promise<{ titleText: string; bottomText: string; splitTitles: string[] }> => {
+      const worker = workerRef.current;
+      if (!worker) return { titleText: '', bottomText: '', splitTitles: [] };
+
+      // 1. Standard Title Strip (fast 2.0x upscale for modern dark-on-light frames)
       const titleCanvas = preprocessOcrStrip(
         source,
         box.cardX + box.cardW * 0.04,
@@ -2126,10 +2194,74 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         { sleeveMode: Boolean(calib.sleeveMode) }
       );
       const titleRes = await worker.recognize(titleCanvas);
-      const titleText = (titleRes.data?.text || '').trim();
-      const titleLetterCount = titleText.replace(/[^A-Za-z]/g, '').length;
+      let titleText = (titleRes.data?.text || '').trim();
+      let titleLetterCount = titleText.replace(/[^A-Za-z]/g, '').length;
+      let titleConf = Number(titleRes.data?.confidence || 0);
 
-      // 2. Bottom-left collector code strip (fast 2.4x upscale)
+      // 1b. Retro White-Text / Colored Showcase / White-Border Inset Title Pass:
+      // 1993-2003 retro cards (Revised, 4th-7th, Mirage, Urza, Invasion, etc.) & colored showcase/artist frames
+      // print WHITE text on a dark/colored bar, and white outer borders blow out standard top-edge normalization!
+      const needsRetroOrInsetTitle =
+        titleLetterCount < 5 ||
+        titleConf < 68 ||
+        detectedBorder === 'white' ||
+        detectedBorder === 'borderless';
+
+      if (needsRetroOrInsetTitle) {
+        const invTitleCanvas = preprocessOcrStrip(
+          source,
+          box.cardX + box.cardW * 0.055,
+          box.cardY + box.cardH * 0.042,
+          box.cardW * 0.78,
+          box.cardH * 0.09,
+          'soft-inv',
+          2.1,
+          { contrast: 1.5, blackCut: 0.45, sleeveMode: Boolean(calib.sleeveMode) }
+        );
+        const invTitleRes = await worker.recognize(invTitleCanvas);
+        const invTitleText = (invTitleRes.data?.text || '').trim();
+        const invLetters = invTitleText.replace(/[^A-Za-z]/g, '').length;
+        const invConf = Number(invTitleRes.data?.confidence || 0);
+
+        const invBetter =
+          invLetters >= 3 &&
+          (titleLetterCount < 4 ||
+            (invConf >= titleConf + 8 && invLetters >= Math.min(4, titleLetterCount)) ||
+            (invLetters >= titleLetterCount + 2 && invConf >= 50));
+
+        if (invBetter) {
+          titleText = titleLetterCount >= 3 ? `${invTitleText}\n${titleText}` : invTitleText;
+          titleLetterCount = invLetters;
+          titleConf = invConf;
+        } else if (invLetters >= 4 && invConf >= 55 && invTitleText.toLowerCase() !== titleText.toLowerCase()) {
+          titleText = titleText ? `${titleText}\n${invTitleText}` : invTitleText;
+        }
+
+        // For 8th/9th Edition white-bordered cards with BLACK text inset past the bright white outer rim:
+        if (detectedBorder === 'white' && (titleLetterCount < 5 || titleConf < 70)) {
+          const wbSoftCanvas = preprocessOcrStrip(
+            source,
+            box.cardX + box.cardW * 0.06,
+            box.cardY + box.cardH * 0.044,
+            box.cardW * 0.76,
+            box.cardH * 0.088,
+            'soft',
+            2.1,
+            { sleeveMode: Boolean(calib.sleeveMode) }
+          );
+          const wbSoftRes = await worker.recognize(wbSoftCanvas);
+          const wbSoftTxt = (wbSoftRes.data?.text || '').trim();
+          const wbLetters = wbSoftTxt.replace(/[^A-Za-z]/g, '').length;
+          const wbConf = Number(wbSoftRes.data?.confidence || 0);
+          if (wbLetters >= 3 && (wbConf > titleConf + 5 || wbLetters > titleLetterCount)) {
+            titleText = titleText ? `${wbSoftTxt}\n${titleText}` : wbSoftTxt;
+            titleLetterCount = wbLetters;
+            titleConf = wbConf;
+          }
+        }
+      }
+
+      // 2. Modern Bottom-Left Collector Code Strip (fast 2.4x upscale)
       const footerCanvas = preprocessOcrStrip(
         source,
         box.cardX + box.cardW * 0.04,
@@ -2146,8 +2278,49 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       );
       const footerRes = await worker.recognize(footerCanvas);
       let bottomText = (footerRes.data?.text || '').trim();
+      const hasModernCollectorCode =
+        /\b[A-Z0-9]{3,5}\s*[•·\-–—.+*,\s]+\s*(?:EN|JP|DE|FR|IT|ES|PT)\b/i.test(bottomText) ||
+        /\b\d{1,4}\/\d{2,4}\b/.test(bottomText);
 
-      // 3. Only run tight left-code fallback if title wasn't cleanly read OR footer was completely empty
+      // 2b. Old Card Bottom-Middle Artist & Copyright Strip (1993-2003 Retro & White-Bordered Cards: "Illus. Mark Tedin" centered!)
+      if (!hasModernCollectorCode) {
+        const midFooterCanvas = preprocessOcrStrip(
+          source,
+          box.cardX + box.cardW * 0.10,
+          box.cardY + box.cardH * 0.855,
+          box.cardW * 0.80,
+          box.cardH * 0.11,
+          'soft-inv',
+          2.2,
+          { contrast: 1.5, blackCut: 0.45, sleeveMode: Boolean(calib.sleeveMode) }
+        );
+        const midRes = await worker.recognize(midFooterCanvas);
+        const midText = (midRes.data?.text || '').trim();
+        if (midText.replace(/[^A-Za-z0-9]/g, '').length >= 4) {
+          bottomText = bottomText ? `${bottomText}\n${midText}` : midText;
+        }
+
+        // White-bordered / light-bottom cards often print dark "Illus. ..." text at bottom-middle
+        if (detectedBorder === 'white' || bottomText.replace(/[^A-Za-z0-9]/g, '').length < 6) {
+          const midLightCanvas = preprocessOcrStrip(
+            source,
+            box.cardX + box.cardW * 0.10,
+            box.cardY + box.cardH * 0.855,
+            box.cardW * 0.80,
+            box.cardH * 0.11,
+            'soft',
+            2.2,
+            { sleeveMode: Boolean(calib.sleeveMode) }
+          );
+          const midLightRes = await worker.recognize(midLightCanvas);
+          const midLightText = (midLightRes.data?.text || '').trim();
+          if (midLightText.replace(/[^A-Za-z0-9]/g, '').length >= 4) {
+            bottomText = bottomText ? `${bottomText}\n${midLightText}` : midLightText;
+          }
+        }
+      }
+
+      // 3. Tight left-code fallback only if title wasn't cleanly read AND footer has no collector number
       if (titleLetterCount < 5 && (!/\d{1,4}/.test(bottomText) || bottomText.length < 5)) {
         const leftCodeCanvas = preprocessOcrStrip(
           source,
@@ -2170,26 +2343,15 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         }
       }
 
-      // 4. Only run light-border fallback if BOTH title and footer came back empty/unreadable
-      if (titleLetterCount < 4 && bottomText.replace(/[^A-Za-z0-9]/g, '').length < 4) {
-        const lightCanvas = preprocessOcrStrip(
-          source,
-          box.cardX + box.cardW * 0.03,
-          box.cardY + box.cardH * calib.footerTopPct,
-          box.cardW * 0.56,
-          box.cardH * calib.footerHeightPct,
-          'soft',
-          2.2,
-          { sleeveMode: Boolean(calib.sleeveMode) }
-        );
-        const lightRes = await worker.recognize(lightCanvas);
-        const lightText = (lightRes.data?.text || '').trim();
-        if (lightText.length > bottomText.length) bottomText = lightText;
+      // 4. Sideways Dual / Split / Fuse / Room Card Pass (only when top horizontal title came back empty or very low confidence!)
+      let splitTitles: string[] = [];
+      if (titleLetterCount < 4 || titleConf < 52) {
+        splitTitles = await runSidewaysSplitTitleOcr(source, box, calib);
       }
 
-      return { titleText, bottomText };
+      return { titleText, bottomText, splitTitles };
     },
-    []
+    [runSidewaysSplitTitleOcr]
   );
 
   const bulkQueueRef = useRef<BulkQueueItem[]>([]);
@@ -2544,19 +2706,30 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           }
         }
 
-        // Stage 1: Sequential live-calibrated OCR (fallback when card is not yet in local Visual DB)
+        // Stage 1: Sequential live-calibrated OCR + border-aware retro/split/white-border passes
         if (!workerRef.current) {
           if (!fromAuto) {
             setScanFeedback('OCR engine is still loading — wait a moment or pre-index your deck/set.');
           }
           return 'unclear';
         }
-        const { titleText, bottomText } = await runSequentialOcrWithCalib(source, box, calibration);
-        setOcrDebug({ title: titleText, bottom: bottomText });
+        const detectedBorder = detectCardBorderType(source, cardX, cardY, cardW, cardH);
+        const {
+          titleText,
+          bottomText,
+          splitTitles: initialSplitTitles,
+        } = await runSequentialOcrWithCalib(source, box, calibration, detectedBorder);
+        let splitTitles = initialSplitTitles;
+        const effectiveTitleForDebug =
+          splitTitles.length > 0 && titleText.replace(/[^A-Za-z]/g, '').length < 4
+            ? splitTitles.join(' // ')
+            : titleText;
+        setOcrDebug({ title: effectiveTitleForDebug, bottom: bottomText });
 
         const cleanTitleAlnum = titleText.replace(/[^A-Za-z0-9]/g, '');
         const cleanBottomAlnum = bottomText.replace(/[^A-Za-z0-9]/g, '');
-        if (cleanTitleAlnum.length < 3 && cleanBottomAlnum.length < 3) {
+        const cleanSplitAlnum = splitTitles.join('').replace(/[^A-Za-z0-9]/g, '');
+        if (cleanTitleAlnum.length < 3 && cleanBottomAlnum.length < 3 && cleanSplitAlnum.length < 3) {
           if (!fromAuto) {
             setScanFeedback(
               'Could not read clear text (glare or blur). Tap to focus, adjust Zoom/Rotate, or nudge the card.'
@@ -2625,20 +2798,38 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           }
         }
 
-        // Stage 2: Server exact-code + all-printings expansion
-        const matched = await api.recognizeCard({
+        // Stage 2: Server exact-code + white-border / split / retro artist / borderless expansion
+        let matched = await api.recognizeCard({
           titleText,
           bottomText,
           preferredSet: preferredSet.trim() || undefined,
+          borderColor: detectedBorder,
+          splitTitles: splitTitles.length > 0 ? splitTitles : undefined,
         });
+
+        // Second-chance Sideways Split/Room fallback: if top horizontal title had noisy letters that missed Scryfall,
+        // read the sideways left-edge split titles now and re-query!
+        if ((!matched || !matched.bestMatch) && splitTitles.length === 0) {
+          const retrySplits = await runSidewaysSplitTitleOcr(source, box, calibration);
+          if (retrySplits.length > 0) {
+            splitTitles = retrySplits;
+            matched = await api.recognizeCard({
+              titleText: retrySplits.join(' // '),
+              bottomText,
+              preferredSet: preferredSet.trim() || undefined,
+              borderColor: detectedBorder,
+              splitTitles: retrySplits,
+            });
+          }
+        }
 
         if (!matched || !matched.bestMatch) {
           if (!fromAuto) {
             if (matched?.cleanedTitle) setManualCorrection(matched.cleanedTitle);
             setScanFeedback(
               matched?.cleanedTitle
-                ? `Could not find a Scryfall match for "${matched.cleanedTitle}". Try CALIBRATE or the 2-line bottom code lookup.`
-                : 'Could not recognize the card from this frame. Click CALIBRATE to inspect crops & focus, or type the 2 bottom lines.'
+                ? `Could not find a Scryfall match for "${matched.cleanedTitle}". Adjust box/zoom or tap Lookup.`
+                : 'Could not recognize the card from this frame. Adjust framing/zoom or tap Lookup.'
             );
           }
           return 'unclear';
@@ -2653,14 +2844,20 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         let finalCandidates = initialCands;
         let rankedTopScore: number | undefined;
 
-        // Stage 3: Moss Machine RGB-256 pHash + 4-Region Visual Printing Matcher for multi-printing cards
+        // Stage 3: Moss Machine RGB-256 pHash + 4-Region Visual Printing + Border Matcher for multi-printing cards
         if (
           !matched.exactPrintingMatched &&
-          (matched.hasMultiplePrintings || matched.isBasicLand) &&
+          (matched.hasMultiplePrintings || matched.isBasicLand || initialCands.length > 1) &&
           initialCands.length > 1 &&
           (cardSig || mossProbes.length > 0)
         ) {
-          const ranked = await rankCandidatesByArt(initialCands, cardSig, false, mossProbes);
+          const ranked = await rankCandidatesByArt(
+            initialCands,
+            cardSig,
+            false,
+            mossProbes,
+            detectedBorder
+          );
           finalCandidates = ranked;
           if (ranked[0]?.card) {
             finalResolvedCard = ranked[0].card;
@@ -2672,8 +2869,12 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           }
         }
 
-        // Stage 3.5: MANDATORY Visual + Title Confidence Gate (prevents garbled sleeve glare from logging bogus cards!)
-        const titleSim = computeTitleSimilarity(titleText, finalResolvedCard.name);
+        // Stage 3.5: MANDATORY Visual + Title Confidence Gate (supports retro, split, white-border & art-series cards!)
+        const combinedTitleForSim =
+          splitTitles.length > 0
+            ? [titleText, splitTitles.join(' // '), ...splitTitles].filter(Boolean).join('\n')
+            : titleText;
+        const titleSim = computeTitleSimilarity(combinedTitleForSim, finalResolvedCard.name);
         const colorDelta = scoreCardFrameColorDelta(cardSig?.colorProfile, finalResolvedCard);
         let visualPct = rankedTopScore;
         let matchedVisualScale: number | undefined;
@@ -2714,12 +2915,17 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         const verifiedByTitleAndVisual =
           visualPct !== undefined && visualPct >= 68 && titleSim >= 0.48 && colorDelta >= -3;
         const verifiedByStrongVisual = visualPct !== undefined && visualPct >= 76;
+        const verifiedByArtistAndVisual =
+          Boolean(matched.detectedSignals?.artist) &&
+          visualPct !== undefined &&
+          visualPct >= 62;
 
         const isVerifiedMatch =
           verifiedByExactCode ||
           verifiedByTitle ||
           verifiedByTitleAndVisual ||
-          verifiedByStrongVisual;
+          verifiedByStrongVisual ||
+          verifiedByArtistAndVisual;
 
         if (!isVerifiedMatch) {
           if (!fromAuto) {
@@ -2768,6 +2974,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       rankCandidatesByArt,
       calibration,
       runSequentialOcrWithCalib,
+      runSidewaysSplitTitleOcr,
       refreshMossStats,
       isDeckValidateMode,
       isCardInAuditList,

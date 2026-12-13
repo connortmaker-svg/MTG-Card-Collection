@@ -945,6 +945,37 @@ export function preprocessOcrStrip(
   return outCanvas;
 }
 
+/**
+ * Rotate a cropped vertical strip (e.g. sideways Split / Fuse / Room card titles along the left edge)
+ * by 90° or 270° clockwise so Tesseract reads it horizontally as normal text.
+ */
+export function preprocessRotatedOcrStrip(
+  source: VisionSource,
+  sx: number,
+  sy: number,
+  sw: number,
+  sh: number,
+  rotateDeg: 90 | 270 = 90,
+  mode: 'soft' | 'soft-inv' | 'otsu' | 'otsu-inv' = 'soft',
+  upscale = 2.0,
+  opts?: { contrast?: number; blackCut?: number; sleeveMode?: boolean }
+): HTMLCanvasElement {
+  const cw = Math.max(8, Math.round(sw));
+  const ch = Math.max(8, Math.round(sh));
+  const { canvas: rotCanvas, ctx: rCtx } = getScratchCanvas('ocrRotStrip', ch, cw);
+  if (!rCtx) {
+    return preprocessOcrStrip(source, sx, sy, sw, sh, mode, upscale, opts);
+  }
+  rCtx.setTransform(1, 0, 0, 1, 0, 0);
+  rCtx.imageSmoothingEnabled = true;
+  rCtx.imageSmoothingQuality = 'high';
+  rCtx.translate(ch / 2, cw / 2);
+  rCtx.rotate((rotateDeg * Math.PI) / 180);
+  rCtx.drawImage(source, sx, sy, sw, sh, -cw / 2, -ch / 2, cw, ch);
+  rCtx.setTransform(1, 0, 0, 1, 0, 0);
+  return preprocessOcrStrip(rotCanvas, 0, 0, ch, cw, mode, upscale, opts);
+}
+
 /** Capture a clean cropped JPEG of the card inside the guide box (for AI Vision or Calibration preview). */
 export function captureCardCropBase64(
   source: VisionSource,
@@ -1101,6 +1132,91 @@ function sampleBorderBrightness(
     }
   }
   return count > 0 ? sum / count : 0;
+}
+
+export type DetectedCardBorder = 'white' | 'black' | 'borderless';
+
+/**
+ * Fast outer-rim border classifier (<0.3ms):
+ * - 'white': 1994-2005 Core Sets (Unlimited, Revised, 4th-9th Ed, Chronicles, Portal)
+ * - 'black': Standard black-bordered MTG cards
+ * - 'borderless': Full-Art / Borderless / Art Series / Showcase cards whose art runs to the edge
+ */
+export function detectCardBorderType(
+  source: VisionSource,
+  cardX: number,
+  cardY: number,
+  cardW: number,
+  cardH: number
+): DetectedCardBorder {
+  const { ctx } = getScratchCanvas('borderType', 24, 34);
+  if (!ctx) return 'black';
+  ctx.drawImage(source, cardX, cardY, cardW, cardH, 0, 0, 24, 34);
+  const d = ctx.getImageData(0, 0, 24, 34).data;
+
+  let lumSum = 0;
+  let lumSqSum = 0;
+  let satSum = 0;
+  let brightNeutral = 0;
+  let darkNeutral = 0;
+  let count = 0;
+
+  // Sample the inner-edge rim (1px inset from outermost pixel to avoid desk bleed!)
+  for (let y = 1; y <= 32; y++) {
+    for (let x = 1; x <= 22; x++) {
+      const isRim = x === 1 || x === 22 || y === 1 || y === 32;
+      if (!isRim) continue;
+      const i = (y * 24 + x) * 4;
+      const r = d[i];
+      const g = d[i + 1];
+      const b = d[i + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const maxC = Math.max(r, g, b);
+      const minC = Math.min(r, g, b);
+      const sat = maxC > 12 ? (maxC - minC) / maxC : 0;
+      lumSum += lum;
+      lumSqSum += lum * lum;
+      satSum += sat;
+      if (lum >= 158 && sat <= 0.24) brightNeutral++;
+      if (lum <= 76 && sat <= 0.28) darkNeutral++;
+      count++;
+    }
+  }
+
+  if (count === 0) return 'black';
+  const avgLum = lumSum / count;
+  const lumStd = Math.sqrt(Math.max(0, lumSqSum / count - avgLum * avgLum));
+  const avgSat = satSum / count;
+  const brightRatio = brightNeutral / count;
+  const darkRatio = darkNeutral / count;
+
+  if (brightRatio >= 0.58 && avgLum >= 150 && avgSat <= 0.24) return 'white';
+  if (darkRatio >= 0.52 && avgLum <= 85 && avgSat <= 0.28) return 'black';
+  if (avgSat >= 0.24 || lumStd >= 36) return 'borderless';
+  return avgLum >= 150 ? 'white' : 'black';
+}
+
+/** Boost/penalize candidate printing score based on physical white-border or borderless match. */
+export function scoreCardBorderDelta(
+  detectedBorder: DetectedCardBorder | null | undefined,
+  card: Pick<CardData, 'borderColor' | 'fullArt' | 'layout'>
+): number {
+  if (!detectedBorder) return 0;
+  const bc = (card.borderColor || 'black').toLowerCase();
+  if (detectedBorder === 'white') {
+    if (bc === 'white') return 12;
+    if (bc === 'black') return -9;
+    return -3;
+  }
+  if (detectedBorder === 'borderless') {
+    if (bc === 'borderless' || card.fullArt || card.layout === 'art_series') return 8;
+    return 0;
+  }
+  if (detectedBorder === 'black') {
+    if (bc === 'white') return -7;
+    if (bc === 'black') return 2;
+  }
+  return 0;
 }
 
 const COLOR_SPOT_DEFS: {
@@ -1630,16 +1746,26 @@ function scoreSingleTitlePair(ocrNorm: string, cardNorm: string): number {
  * before they can pollute scan results or Deck Audit "Not In Deck" lists.
  */
 export function computeTitleSimilarity(ocrTitle: string, cardName: string): number {
-  const ocrNorm = normalizeTitleForCompare(ocrTitle);
-  if (!ocrNorm || !cardName) return 0;
+  if (!ocrTitle || !cardName) return 0;
   const fullNorm = normalizeTitleForCompare(cardName);
-  let best = scoreSingleTitlePair(ocrNorm, fullNorm);
-  if (cardName.includes('//')) {
-    for (const face of cardName.split('//')) {
-      const fNorm = normalizeTitleForCompare(face);
-      if (fNorm) {
-        best = Math.max(best, scoreSingleTitlePair(ocrNorm, fNorm));
-      }
+  const faceNorms = cardName.includes('//')
+    ? cardName
+        .split('//')
+        .map((f) => normalizeTitleForCompare(f))
+        .filter(Boolean)
+    : [];
+
+  // Score both full OCR string AND individual lines/halves (for multi-pass retro & split cards!)
+  const candidates = [ocrTitle, ...ocrTitle.split(/\r?\n|\/\//)]
+    .map((s) => normalizeTitleForCompare(s))
+    .filter((s) => s.length >= 2);
+  if (candidates.length === 0) return 0;
+
+  let best = 0;
+  for (const ocrNorm of candidates) {
+    best = Math.max(best, scoreSingleTitlePair(ocrNorm, fullNorm));
+    for (const fNorm of faceNorms) {
+      best = Math.max(best, scoreSingleTitlePair(ocrNorm, fNorm));
     }
   }
   return Math.round(best * 100) / 100;
