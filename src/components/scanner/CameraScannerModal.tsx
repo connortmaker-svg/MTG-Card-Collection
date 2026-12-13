@@ -263,8 +263,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         Number.isFinite(parsed.y) &&
         Number.isFinite(parsed.w) &&
         Number.isFinite(parsed.h) &&
-        parsed.w >= 0.14 &&
-        parsed.h >= 0.14 &&
+        parsed.w >= 0.025 &&
+        parsed.h >= 0.035 &&
         parsed.w <= 0.98 &&
         parsed.h <= 0.92
       ) {
@@ -482,9 +482,28 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const [videoFitMode, setVideoFitMode] = useState<'cover' | 'contain'>('cover');
   const videoFitModeRef = useRef<'cover' | 'contain'>('cover');
   videoFitModeRef.current = videoFitMode;
+  // Universal digital viewfinder zoom (1.0x..6.0x) & pan (-0.48..0.48) so ANY webcam/phone can zoom tightly onto small desk cards!
+  const [viewZoom, setViewZoom] = useState<number>(1);
+  const viewZoomRef = useRef<number>(1);
+  viewZoomRef.current = viewZoom;
+  const [viewPan, setViewPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const viewPanRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  viewPanRef.current = viewPan;
+  const panDragRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    startPanX: number;
+    startPanY: number;
+    dispW: number;
+    dispH: number;
+    moved: boolean;
+  } | null>(null);
   const [videoLayout, setVideoLayout] = useState<{
     cssW: number;
     cssH: number;
+    centerX: number;
+    centerY: number;
     dispLeft: number;
     dispTop: number;
     dispW: number;
@@ -935,6 +954,23 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         } catch {
           setVideoFitMode(!hasMobileRearLenses && window.innerWidth >= 768 ? 'contain' : 'cover');
         }
+        try {
+          const savedViewRaw = localStorage.getItem(`mtg_scanner_viewzoom_${activeId}`);
+          if (savedViewRaw) {
+            const pv = JSON.parse(savedViewRaw) as { z?: number; x?: number; y?: number };
+            const z = typeof pv.z === 'number' && Number.isFinite(pv.z) ? Math.max(1, Math.min(6, pv.z)) : 1;
+            const px = typeof pv.x === 'number' && Number.isFinite(pv.x) ? Math.max(-0.48, Math.min(0.48, pv.x)) : 0;
+            const py = typeof pv.y === 'number' && Number.isFinite(pv.y) ? Math.max(-0.48, Math.min(0.48, pv.y)) : 0;
+            setViewZoom(z);
+            setViewPan(z > 1.01 ? { x: px, y: py } : { x: 0, y: 0 });
+          } else {
+            setViewZoom(1);
+            setViewPan({ x: 0, y: 0 });
+          }
+        } catch {
+          setViewZoom(1);
+          setViewPan({ x: 0, y: 0 });
+        }
 
         setCamCaps(caps);
         setManualFocusEnabled(false);
@@ -1328,7 +1364,187 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     []
   );
 
-  // Compute exact source pixel crop matching the visible golden card guide across Fit/Fill, 0°/90°/180°/270° rotation, and Mirror
+  const saveViewZoomState = useCallback(
+    (z: number, pan: { x: number; y: number }) => {
+      try {
+        const key = `mtg_scanner_viewzoom_${selectedDeviceId || 'default'}`;
+        if (z <= 1.01 && Math.abs(pan.x) < 0.005 && Math.abs(pan.y) < 0.005) {
+          localStorage.removeItem(key);
+        } else {
+          localStorage.setItem(key, JSON.stringify({ z, x: pan.x, y: pan.y }));
+        }
+      } catch {
+        // ignore
+      }
+    },
+    [selectedDeviceId]
+  );
+
+  const handleSetViewZoom = useCallback(
+    (nextZ: number, nextPan?: { x: number; y: number }) => {
+      const clampedZ = Math.round(Math.max(1, Math.min(6, nextZ)) * 10) / 10;
+      const pan =
+        clampedZ <= 1.01
+          ? { x: 0, y: 0 }
+          : nextPan
+            ? {
+                x: Math.max(-0.48, Math.min(0.48, nextPan.x)),
+                y: Math.max(-0.48, Math.min(0.48, nextPan.y)),
+              }
+            : viewPanRef.current;
+      viewZoomRef.current = clampedZ;
+      viewPanRef.current = pan;
+      setViewZoom(clampedZ);
+      setViewPan(pan);
+      saveViewZoomState(clampedZ, pan);
+    },
+    [saveViewZoomState]
+  );
+
+  const handleResetViewZoom = useCallback(() => {
+    handleSetViewZoom(1, { x: 0, y: 0 });
+  }, [handleSetViewZoom]);
+
+  // 1-Tap "Zoom to Box": magnifies the webcam/camera feed onto whatever card is framed inside the golden box!
+  const handleZoomToGuideBox = useCallback(() => {
+    const stage = videoStageRef.current;
+    const guide = guideFrameRef.current;
+    const video = videoRef.current;
+    if (!stage || !guide || !video || !video.videoWidth || !video.videoHeight) return;
+
+    const stageRect = stage.getBoundingClientRect();
+    const guideRect = guide.getBoundingClientRect();
+    if (stageRect.width < 40 || stageRect.height < 40 || guideRect.width < 16 || guideRect.height < 16) {
+      return;
+    }
+
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    const rot = rotationDegRef.current;
+    const effW = rot === 90 || rot === 270 ? vh : vw;
+    const effH = rot === 90 || rot === 270 ? vw : vh;
+    const fit = videoFitModeRef.current;
+    const baseScale =
+      fit === 'contain'
+        ? Math.min(stageRect.width / effW, stageRect.height / effH)
+        : Math.max(stageRect.width / effW, stageRect.height / effH);
+    const curScale = baseScale * viewZoomRef.current;
+    const curDispW = effW * curScale;
+    const curDispH = effH * curScale;
+    const curDispLeft = stageRect.width / 2 - viewPanRef.current.x * curDispW - curDispW / 2;
+    const curDispTop = stageRect.height / 2 - viewPanRef.current.y * curDispH - curDispH / 2;
+
+    // Guide box in screen-space rotated video pixels (0..effW, 0..effH)
+    const boxScreenX = (guideRect.left - stageRect.left - curDispLeft) / curScale;
+    const boxScreenY = (guideRect.top - stageRect.top - curDispTop) / curScale;
+    const boxSrcW = Math.max(24, guideRect.width / curScale);
+    const boxSrcH = Math.max(24, guideRect.height / curScale);
+    const boxCenterX = boxScreenX + boxSrcW / 2;
+    const boxCenterY = boxScreenY + boxSrcH / 2;
+
+    // Target zoomed scale so the framed card fills ~52% of stage height cleanly above the bottom card pill
+    const targetScale = Math.min((stageRect.height * 0.52) / boxSrcH, (stageRect.width * 0.72) / boxSrcW);
+    const targetZoom = Math.round(Math.max(1, Math.min(6, targetScale / baseScale)) * 10) / 10;
+    const finalScale = baseScale * targetZoom;
+    const finalDispW = effW * finalScale;
+    const finalDispH = effH * finalScale;
+
+    // Place card centered horizontally and slightly above vertical center (above bottom pills)
+    const desiredCenterX = stageRect.width / 2;
+    const desiredCenterY = Math.max(stageRect.height * 0.38, (stageRect.height - 132) / 2);
+    const rawPanX = (boxCenterX / effW - 0.5) - (desiredCenterX - stageRect.width / 2) / finalDispW;
+    const rawPanY = (boxCenterY / effH - 0.5) - (desiredCenterY - stageRect.height / 2) / finalDispH;
+    const nextPan = {
+      x: Math.max(-0.48, Math.min(0.48, Math.round(rawPanX * 1000) / 1000)),
+      y: Math.max(-0.48, Math.min(0.48, Math.round(rawPanY * 1000) / 1000)),
+    };
+
+    handleSetViewZoom(targetZoom, nextPan);
+
+    // Keep the golden bounding box glued pixel-for-pixel onto the magnified card!
+    const finalDispLeft = stageRect.width / 2 - nextPan.x * finalDispW - finalDispW / 2;
+    const finalDispTop = stageRect.height / 2 - nextPan.y * finalDispH - finalDispH / 2;
+    const newLeft = (finalDispLeft + boxScreenX * finalScale) / stageRect.width;
+    const newTop = (finalDispTop + boxScreenY * finalScale) / stageRect.height;
+    const newW = (boxSrcW * finalScale) / stageRect.width;
+    const newH = (boxSrcH * finalScale) / stageRect.height;
+    const clampedW = Math.max(0.04, Math.min(0.96, newW));
+    const clampedH = Math.max(0.05, Math.min(0.88, newH));
+    const nextBox = {
+      x: Math.round(Math.max(0.01, Math.min(0.99 - clampedW, newLeft)) * 1000) / 1000,
+      y: Math.round(Math.max(0.01, Math.min(0.99 - clampedH, newTop)) * 1000) / 1000,
+      w: Math.round(clampedW * 1000) / 1000,
+      h: Math.round(clampedH * 1000) / 1000,
+    };
+    guideBoxRef.current = nextBox;
+    setGuideBox(nextBox);
+    saveGuideBoxForCamera(selectedDeviceId || 'default', nextBox);
+    if (calibRef.current.autoDetectCard || calibRef.current.customCardBox) {
+      updateCalibration({ autoDetectCard: false, customCardBox: null });
+    }
+  }, [handleSetViewZoom, saveGuideBoxForCamera, selectedDeviceId, updateCalibration]);
+
+  // Drag anywhere outside the golden frame while zoomed (>1x) to pan the webcam view smoothly
+  const handleStagePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if (viewZoomRef.current <= 1.02 || !videoLayout) return;
+    panDragRef.current = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startPanX: viewPanRef.current.x,
+      startPanY: viewPanRef.current.y,
+      dispW: videoLayout.dispW,
+      dispH: videoLayout.dispH,
+      moved: false,
+    };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+  }, [videoLayout]);
+
+  const handleStagePointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = panDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const dx = e.clientX - drag.startClientX;
+    const dy = e.clientY - drag.startClientY;
+    if (!drag.moved) {
+      if (Math.hypot(dx, dy) < 6) return;
+      drag.moved = true;
+      setCropEditMode(true);
+    }
+    const nextPan = {
+      x: Math.max(-0.48, Math.min(0.48, Math.round((drag.startPanX - dx / Math.max(1, drag.dispW)) * 1000) / 1000)),
+      y: Math.max(-0.48, Math.min(0.48, Math.round((drag.startPanY - dy / Math.max(1, drag.dispH)) * 1000) / 1000)),
+    };
+    viewPanRef.current = nextPan;
+    setViewPan(nextPan);
+  }, []);
+
+  const handleStagePointerUp = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = panDragRef.current;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      panDragRef.current = null;
+      setCropEditMode(false);
+      try {
+        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+      if (drag.moved) {
+        dragSuppressClickAtRef.current = Date.now();
+        saveViewZoomState(viewZoomRef.current, viewPanRef.current);
+      }
+    },
+    [saveViewZoomState]
+  );
+
+  // Compute exact source pixel crop matching the visible golden card guide across Fit/Fill, Zoom/Pan, 0°/90°/180°/270° rotation, and Mirror
   const getVisibleGuideBox = useCallback(
     (
       source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
@@ -1342,19 +1558,20 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       if (!srcW || !srcH || !stage || !guide) return null;
       const stageRect = stage.getBoundingClientRect();
       const guideRect = guide.getBoundingClientRect();
-      if (stageRect.width <= 0 || stageRect.height <= 0 || guideRect.width <= 20 || guideRect.height <= 20) {
+      if (stageRect.width <= 0 || stageRect.height <= 0 || guideRect.width <= 16 || guideRect.height <= 16) {
         return null;
       }
 
       const fit = videoFitModeRef.current;
-      const scale =
+      const baseScale =
         fit === 'contain'
           ? Math.min(stageRect.width / srcW, stageRect.height / srcH)
           : Math.max(stageRect.width / srcW, stageRect.height / srcH);
+      const scale = baseScale * viewZoomRef.current;
       const dispW = srcW * scale;
       const dispH = srcH * scale;
-      const dispLeft = (stageRect.width - dispW) / 2;
-      const dispTop = (stageRect.height - dispH) / 2;
+      const dispLeft = stageRect.width / 2 - viewPanRef.current.x * dispW - dispW / 2;
+      const dispTop = stageRect.height / 2 - viewPanRef.current.y * dispH - dispH / 2;
 
       const gx = guideRect.left - stageRect.left - dispLeft;
       const gy = guideRect.top - stageRect.top - dispTop;
@@ -1445,9 +1662,10 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
     const dx = dxPx / drag.stageW;
     const dy = dyPx / drag.stageH;
-    const minW = 0.16;
-    const minH = 0.16;
-    const pad = 0.01;
+    // Allow shrinking very small (down to 3%x4% or 28px) for small cards under overhead webcams!
+    const minW = Math.max(0.03, 28 / Math.max(1, drag.stageW));
+    const minH = Math.max(0.04, 28 / Math.max(1, drag.stageH));
+    const pad = 0.005;
     let { x, y, w, h } = drag.startBox;
 
     if (drag.mode === 'move') {
@@ -1519,7 +1737,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     }
   }, [saveGuideBoxForCamera, selectedDeviceId, updateCalibration]);
 
-  // Track exact rendered video rectangle inside `videoStageRef` (supports Fit/Fill + 0°/90°/180°/270° webcam rotation)
+  // Track exact rendered video rectangle inside `videoStageRef` (supports Fit/Fill + Zoom/Pan + 0°/90°/180°/270° webcam rotation)
   const recomputeVideoDrawRect = useCallback(() => {
     const stage = videoStageRef.current;
     const video = videoRef.current;
@@ -1531,17 +1749,22 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     const vh = video.videoHeight;
     const effW = rotationDeg === 90 || rotationDeg === 270 ? vh : vw;
     const effH = rotationDeg === 90 || rotationDeg === 270 ? vw : vh;
-    const scale =
+    const baseScale =
       videoFitMode === 'contain'
         ? Math.min(stageW / effW, stageH / effH)
         : Math.max(stageW / effW, stageH / effH);
+    const scale = baseScale * viewZoom;
     const dispW = effW * scale;
     const dispH = effH * scale;
-    const dispLeft = (stageW - dispW) / 2;
-    const dispTop = (stageH - dispH) / 2;
+    const centerX = stageW / 2 - viewPan.x * dispW;
+    const centerY = stageH / 2 - viewPan.y * dispH;
+    const dispLeft = centerX - dispW / 2;
+    const dispTop = centerY - dispH / 2;
     setVideoLayout({
       cssW: vw * scale,
       cssH: vh * scale,
+      centerX,
+      centerY,
       dispLeft,
       dispTop,
       dispW,
@@ -1551,7 +1774,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       effH,
     });
     setVideoDrawRect({ left: dispLeft, top: dispTop, width: dispW, height: dispH });
-  }, [rotationDeg, videoFitMode]);
+  }, [rotationDeg, videoFitMode, viewZoom, viewPan]);
 
   useEffect(() => {
     if (!open || mode !== 'camera' || !cameraReady) return;
@@ -3200,6 +3423,15 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         e.preventDefault();
         unlockAudio();
         setAutoScan((v) => !v);
+      } else if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        handleSetViewZoom(viewZoomRef.current + 0.3);
+      } else if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        handleSetViewZoom(viewZoomRef.current - 0.3);
+      } else if (e.key === '0') {
+        e.preventDefault();
+        handleResetViewZoom();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -3269,10 +3501,30 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       {/* FULL-BLEED NON-SCROLLING CAMERA / PHOTO STAGE */}
       <div
         ref={videoStageRef}
+        onPointerDown={(e) => {
+          if (mode === 'camera') handleStagePointerDown(e);
+        }}
+        onPointerMove={(e) => {
+          if (mode === 'camera') handleStagePointerMove(e);
+        }}
+        onPointerUp={(e) => {
+          if (mode === 'camera') handleStagePointerUp(e);
+        }}
+        onPointerCancel={(e) => {
+          if (mode === 'camera') handleStagePointerUp(e);
+        }}
+        onWheel={(e) => {
+          if (mode !== 'camera' || !cameraReady || activeSheet !== 'none') return;
+          e.preventDefault();
+          const step = e.deltaY < 0 ? 0.25 : -0.25;
+          handleSetViewZoom(viewZoomRef.current + step);
+        }}
         onClick={(e) => {
           if (mode === 'camera') void handleViewfinderTapFocus(e);
         }}
-        className="relative flex-1 min-h-0 w-full overflow-hidden bg-[#0c0b09]"
+        className={`relative flex-1 min-h-0 w-full overflow-hidden bg-[#0c0b09] ${
+          mode === 'camera' && viewZoom > 1.02 ? 'cursor-move' : ''
+        }`}
       >
         {mode === 'camera' ? (
           <>
@@ -3286,8 +3538,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 videoLayout
                   ? {
                       position: 'absolute',
-                      left: '50%',
-                      top: '50%',
+                      left: `${videoLayout.centerX}px`,
+                      top: `${videoLayout.centerY}px`,
                       width: `${videoLayout.cssW}px`,
                       height: `${videoLayout.cssH}px`,
                       maxWidth: 'none',
@@ -3445,32 +3697,48 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                       : 'cursor-grab border-[#f5a623] shadow-[0_0_22px_rgba(245,166,35,0.32)]'
               }`}
             >
-              {/* Floating Reset Box pill when box has been moved or resized */}
+              {/* Floating Zoom-to-Box & Reset Box pills right above the golden frame */}
               {guideBox && (
-                <button
-                  type="button"
+                <div
+                  className="absolute -top-8 left-1/2 -translate-x-1/2 flex items-center gap-1 whitespace-nowrap"
                   onPointerDown={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    resetGuideBox();
-                  }}
-                  title="Reset bounding box to center"
-                  className="absolute -top-8 left-1/2 -translate-x-1/2 px-2.5 py-0.5 rounded-full bg-black/75 hover:bg-black/90 border border-[#f5a623]/70 text-[10px] font-arena font-bold text-[#fde68a] whitespace-nowrap cursor-pointer shadow-lg"
                 >
-                  Reset Box
-                </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleZoomToGuideBox();
+                    }}
+                    title="Zoom camera cleanly onto this bounding box"
+                    className="px-2.5 py-0.5 rounded-full bg-[#f5a623] hover:bg-[#ffba42] text-[10px] font-arena font-black text-[#1a1006] cursor-pointer shadow-lg flex items-center gap-1"
+                  >
+                    <ZoomIn className="w-3 h-3" />
+                    Zoom to Box
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      resetGuideBox();
+                    }}
+                    title="Reset bounding box to center"
+                    className="px-2.5 py-0.5 rounded-full bg-black/75 hover:bg-black/90 border border-[#f5a623]/70 text-[10px] font-arena font-bold text-[#fde68a] cursor-pointer shadow-lg"
+                  >
+                    Reset
+                  </button>
+                </div>
               )}
 
-              {/* 4 Corner Resize Handles (generous 36px touch targets + crisp gold brackets) */}
+              {/* 4 Corner Resize Handles (works cleanly even on very small boxes!) */}
               <div
                 onPointerDown={(e) => handleGuidePointerDown(e, 'nw')}
                 onPointerMove={handleGuidePointerMove}
                 onPointerUp={handleGuidePointerUp}
                 onPointerCancel={handleGuidePointerUp}
                 title="Drag corner to resize"
-                className="touch-none absolute -top-3 -left-3 w-9 h-9 flex items-center justify-center cursor-nwse-resize"
+                className="touch-none absolute -top-2.5 -left-2.5 w-7 h-7 flex items-center justify-center cursor-nwse-resize"
               >
-                <span className="w-4 h-4 rounded-tl-[7px] border-t-[4px] border-l-[4px] border-[#ffe066] shadow" />
+                <span className="w-3.5 h-3.5 rounded-tl-[6px] border-t-[3.5px] border-l-[3.5px] border-[#ffe066] shadow" />
               </div>
               <div
                 onPointerDown={(e) => handleGuidePointerDown(e, 'ne')}
@@ -3478,9 +3746,9 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 onPointerUp={handleGuidePointerUp}
                 onPointerCancel={handleGuidePointerUp}
                 title="Drag corner to resize"
-                className="touch-none absolute -top-3 -right-3 w-9 h-9 flex items-center justify-center cursor-nesw-resize"
+                className="touch-none absolute -top-2.5 -right-2.5 w-7 h-7 flex items-center justify-center cursor-nesw-resize"
               >
-                <span className="w-4 h-4 rounded-tr-[7px] border-t-[4px] border-r-[4px] border-[#ffe066] shadow" />
+                <span className="w-3.5 h-3.5 rounded-tr-[6px] border-t-[3.5px] border-r-[3.5px] border-[#ffe066] shadow" />
               </div>
               <div
                 onPointerDown={(e) => handleGuidePointerDown(e, 'sw')}
@@ -3488,9 +3756,9 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 onPointerUp={handleGuidePointerUp}
                 onPointerCancel={handleGuidePointerUp}
                 title="Drag corner to resize"
-                className="touch-none absolute -bottom-3 -left-3 w-9 h-9 flex items-center justify-center cursor-nesw-resize"
+                className="touch-none absolute -bottom-2.5 -left-2.5 w-7 h-7 flex items-center justify-center cursor-nesw-resize"
               >
-                <span className="w-4 h-4 rounded-bl-[7px] border-b-[4px] border-l-[4px] border-[#ffe066] shadow" />
+                <span className="w-3.5 h-3.5 rounded-bl-[6px] border-b-[3.5px] border-l-[3.5px] border-[#ffe066] shadow" />
               </div>
               <div
                 onPointerDown={(e) => handleGuidePointerDown(e, 'se')}
@@ -3498,9 +3766,9 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 onPointerUp={handleGuidePointerUp}
                 onPointerCancel={handleGuidePointerUp}
                 title="Drag corner to resize"
-                className="touch-none absolute -bottom-3 -right-3 w-9 h-9 flex items-center justify-center cursor-nwse-resize"
+                className="touch-none absolute -bottom-2.5 -right-2.5 w-7 h-7 flex items-center justify-center cursor-nwse-resize"
               >
-                <span className="w-4 h-4 rounded-br-[7px] border-b-[4px] border-r-[4px] border-[#ffe066] shadow" />
+                <span className="w-3.5 h-3.5 rounded-br-[6px] border-b-[3.5px] border-r-[3.5px] border-[#ffe066] shadow" />
               </div>
 
               {scanning && (
@@ -3652,6 +3920,44 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           >
             <Settings className="w-5 h-5" />
           </button>
+
+          {/* Direct Live Zoom Controls (+ / 1.0x / -) — Works on ALL webcams & phones! */}
+          {mode === 'camera' && cameraReady && (
+            <>
+              <div className="w-6 h-px bg-white/15 my-0.5" />
+              <button
+                type="button"
+                onClick={() => handleSetViewZoom(viewZoom + 0.4)}
+                disabled={viewZoom >= 6}
+                title="Zoom in (+ key or scroll wheel)"
+                className="w-9 h-9 rounded-full hover:bg-white/15 disabled:opacity-35 flex items-center justify-center text-white cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (viewZoom > 1.01) handleResetViewZoom();
+                  else handleSetViewZoom(2);
+                }}
+                title={viewZoom > 1.01 ? 'Click to reset zoom to 1.0× (0 key)' : 'Quick 2.0× zoom'}
+                className={`px-1 py-0.5 rounded-full text-[10px] font-mono-num font-bold cursor-pointer ${
+                  viewZoom > 1.01 ? 'text-[#fde047] bg-[#f5a623]/20' : 'text-white/80 hover:text-white'
+                }`}
+              >
+                {viewZoom.toFixed(1)}×
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSetViewZoom(viewZoom - 0.4)}
+                disabled={viewZoom <= 1}
+                title="Zoom out (- key or scroll wheel)"
+                className="w-9 h-9 rounded-full hover:bg-white/15 disabled:opacity-35 flex items-center justify-center text-white cursor-pointer"
+              >
+                <Minus className="w-4 h-4" />
+              </button>
+            </>
+          )}
         </div>
 
         {/* FLOATING BOTTOM OVERLAY STACK (DETECTED CARD PILL + QUICK ACTION PILL) */}
@@ -3988,7 +4294,54 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               {/* ---------- SHEET 1: SETTINGS & FOCUS ---------- */}
               {activeSheet === 'settings' && (
                 <div className="space-y-3.5 text-xs">
-                  {/* Zoom Slider (supports both phone lenses 1x-5x and UVC USB webcams 100-500) */}
+                  {/* Universal Viewfinder Zoom (works on EVERY USB webcam & phone, 1.0x - 6.0x!) */}
+                  <div className="parch-inset p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-arena font-bold text-[#4a2c0c] flex items-center gap-1.5">
+                        <ZoomIn className="w-4 h-4 text-[#7a5428]" />
+                        Viewfinder Zoom ({viewZoom.toFixed(1)}×)
+                      </span>
+                      <div className="flex gap-1">
+                        {[1, 1.5, 2, 3, 4].map((z) => (
+                          <button
+                            key={z}
+                            type="button"
+                            onClick={() => handleSetViewZoom(z)}
+                            className={`px-2 py-0.5 rounded font-mono-num font-bold border cursor-pointer ${
+                              Math.abs(viewZoom - z) < 0.15
+                                ? 'bg-[#2a1606] text-[#f3dc8f] border-[#6e5018]'
+                                : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f]'
+                            }`}
+                          >
+                            {z}×
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={1}
+                      max={6}
+                      step={0.1}
+                      value={viewZoom}
+                      onChange={(e) => handleSetViewZoom(Number(e.target.value))}
+                      className="w-full accent-[#7a5428]"
+                    />
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-[#5a4325]">
+                      <span>Scroll wheel or drag background to pan when zoomed; OCR still uses full native 1080p pixels.</span>
+                      {viewZoom > 1.01 && (
+                        <button
+                          type="button"
+                          onClick={handleResetViewZoom}
+                          className="font-bold text-[#9e2a1e] hover:underline shrink-0 cursor-pointer"
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Hardware Lens Zoom Slider (when supported by phone or UVC webcam) */}
                   {camCaps?.zoom && (() => {
                     const zoomBase = Math.max(1, camCaps.zoom.min);
                     const zoomDisplayMult = cameraZoom / zoomBase;
@@ -3996,8 +4349,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                     <div className="parch-inset p-3 space-y-2">
                       <div className="flex items-center justify-between">
                         <span className="font-arena font-bold text-[#4a2c0c] flex items-center gap-1.5">
-                          <ZoomIn className="w-4 h-4 text-[#7a5428]" />
-                          Camera Zoom ({zoomDisplayMult.toFixed(1)}×)
+                          <ZoomIn className="w-4 h-4 text-[#2b5276]" />
+                          Hardware Lens Zoom ({zoomDisplayMult.toFixed(1)}×)
                         </span>
                         <div className="flex gap-1">
                           {[1, 1.5, 2, 2.5]
@@ -4029,11 +4382,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                         step={camCaps.zoom.step}
                         value={cameraZoom}
                         onChange={(e) => void handleSetCameraZoom(Number(e.target.value))}
-                        className="w-full accent-[#7a5428]"
+                        className="w-full accent-[#2b5276]"
                       />
-                      <div className="text-[11px] text-[#5a4325]">
-                        Tip: hold camera ~8&quot; back at <strong>1.5×–2× zoom</strong> for razor-sharp close-up focus on phones &amp; USB webcams.
-                      </div>
                     </div>
                     );
                   })()}
@@ -4256,7 +4606,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                     )}
 
                     <div className="hidden sm:block text-[11px] text-[#5a4325] pt-1 border-t border-[#d4be8e]/60">
-                      Desktop shortcuts: <strong>Space</strong> Scan/Add • <strong>Enter</strong> +1 • <strong>S</strong> Skip • <strong>F</strong> Foil • <strong>R</strong> Rotate • <strong>A</strong> Auto-Scan
+                      Desktop shortcuts: <strong>Space</strong> Scan/Add • <strong>Enter</strong> +1 • <strong>S</strong> Skip • <strong>F</strong> Foil • <strong>R</strong> Rotate • <strong>A</strong> Auto • <strong>+/−/0</strong> Zoom
                     </div>
                   </div>
 
