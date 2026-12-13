@@ -151,6 +151,7 @@ interface DecksViewProps {
   ) => Promise<CommanderDeck>;
   onOpenDeckbuilder?: () => void;
   onOpenArchidektImport: () => void;
+  onOpenBulkInsertDeck?: () => void;
   onInspectCard: (card: CardData, tab?: 'details' | 'printings') => void;
   onInspectDeckCard: (card: CardData, tab: 'details' | 'printings', onSwap: (newCard: CardData) => void) => void;
   onSendMissingToWantList: (deck: CommanderDeck, missing: { entry: DeckCardEntry; needed: number }[]) => Promise<number>;
@@ -476,6 +477,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
   onCreateWhatIfWithSwaps,
   onOpenDeckbuilder,
   onOpenArchidektImport,
+  onOpenBulkInsertDeck,
   onInspectCard,
   onInspectDeckCard,
   onSendMissingToWantList,
@@ -1176,6 +1178,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
           }}
           onDeleteDeck={onDeleteDeck}
           onOpenArchidektImport={onOpenArchidektImport}
+          onOpenBulkInsertDeck={onOpenBulkInsertDeck}
           onOpenDeckbuilder={onOpenDeckbuilder}
           onOpenSynergyBuilder={() => setSynergyBuilderOpen(true)}
           onOpenPreconDeconstruct={() =>

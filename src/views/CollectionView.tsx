@@ -22,6 +22,7 @@ import {
   ChevronDown,
   Link2,
   FileText,
+  Gift,
 } from 'lucide-react';
 import { api } from '../api';
 import type { CardData, CollectionEntry, CommanderDeck } from '../types';
@@ -69,6 +70,7 @@ interface CollectionViewProps {
   onOpenCameraScanner: () => void;
   onOpenCollectionValidator?: () => void;
   onOpenArchidektImport: () => void;
+  onOpenBulkInsertDeck?: () => void;
   onExportBackup: () => void;
   onImportBackupFile: (file: File) => void;
 }
@@ -83,6 +85,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
   onOpenCameraScanner,
   onOpenCollectionValidator,
   onOpenArchidektImport,
+  onOpenBulkInsertDeck,
   onExportBackup,
   onImportBackupFile,
 }) => {
@@ -577,6 +580,26 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
                       </div>
                       <div className="text-[11px] text-[#5a4325]">
                         Add many cards at once from text
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setImportMenuOpen(false);
+                      (onOpenBulkInsertDeck || onOpenArchidektImport)();
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#dff2e1] transition-colors flex items-start gap-2.5 cursor-pointer"
+                  >
+                    <Gift className="w-4 h-4 text-[#2f6e3a] mt-0.5 shrink-0" />
+                    <div>
+                      <div className="font-arena text-xs font-bold text-[#1d4a25]">
+                        Bulk Insert a Gifted / Full Deck
+                      </div>
+                      <div className="text-[11px] text-[#5a4325]">
+                        Add all ~100 cards from a list, Precon, or link at once
                       </div>
                     </div>
                   </button>

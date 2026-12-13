@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   X,
   Link2,
@@ -14,34 +14,54 @@ import {
   FileText,
   Upload,
   AlertTriangle,
+  Gift,
+  Package,
+  Search,
 } from 'lucide-react';
 import { api } from '../../api';
 import type { ArchidektPreview, CollectionEntry, DeckKind } from '../../types';
 import { ColorIdentityPips } from '../common/ManaCost';
 import { canBeCommander, formatUsd, getOwnershipSummary } from '../../utils/mtg';
 
+export interface DeckImportConfirmOptions {
+  addMissingToWantList: boolean;
+  addAllToCollection: boolean;
+  createDeck: boolean;
+  totalPaidUsd?: number | null;
+  deckName: string;
+  kind: DeckKind;
+}
+
 interface ArchidektImportModalProps {
   open: boolean;
+  initialPreset?: 'import' | 'receive';
   collection: Record<string, CollectionEntry>;
   onClose: () => void;
   onConfirmImport: (
     preview: ArchidektPreview,
-    options: {
-      addMissingToWantList: boolean;
-      addAllToCollection: boolean;
-      deckName: string;
-      kind: DeckKind;
-    }
+    options: DeckImportConfirmOptions
   ) => Promise<void>;
+}
+
+interface PreconListItem {
+  code: string;
+  fileName: string;
+  name: string;
+  releaseDate: string;
+  type: string;
 }
 
 export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
   open,
+  initialPreset = 'import',
   collection,
   onClose,
   onConfirmImport,
 }) => {
-  const [importMode, setImportMode] = useState<'archidekt' | 'decklist'>('archidekt');
+  const isReceivePreset = initialPreset === 'receive';
+  const [importMode, setImportMode] = useState<'archidekt' | 'decklist' | 'precon'>(
+    isReceivePreset ? 'decklist' : 'archidekt'
+  );
   const [url, setUrl] = useState('');
   const [decklistText, setDecklistText] = useState('');
   const [loading, setLoading] = useState(false);
@@ -49,10 +69,54 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<ArchidektPreview | null>(null);
   const [deckName, setDeckName] = useState('');
-  const [deckKind, setDeckKind] = useState<DeckKind>('sandbox');
+  const [deckKind, setDeckKind] = useState<DeckKind>(isReceivePreset ? 'collection' : 'sandbox');
+  const [createDeck, setCreateDeck] = useState(true);
   const [addMissingToWantList, setAddMissingToWantList] = useState(false);
-  const [addAllToCollection, setAddAllToCollection] = useState(false);
+  const [addAllToCollection, setAddAllToCollection] = useState(isReceivePreset);
+  const [paidMode, setPaidMode] = useState<'gift' | 'custom' | 'blank'>(
+    isReceivePreset ? 'gift' : 'blank'
+  );
+  const [customPaidInput, setCustomPaidInput] = useState('');
   const txtFileInputRef = useRef<HTMLInputElement>(null);
+
+  // Official Commander Precons browser state
+  const [precons, setPrecons] = useState<PreconListItem[]>([]);
+  const [preconsLoading, setPreconsLoading] = useState(false);
+  const [preconSearch, setPreconSearch] = useState('');
+
+  // Reset defaults cleanly whenever modal opens or preset switches
+  useEffect(() => {
+    if (!open) return;
+    const receive = initialPreset === 'receive';
+    setImportMode(receive ? 'decklist' : 'archidekt');
+    setDeckKind(receive ? 'collection' : 'sandbox');
+    setCreateDeck(true);
+    setAddAllToCollection(receive);
+    setAddMissingToWantList(false);
+    setPaidMode(receive ? 'gift' : 'blank');
+    setCustomPaidInput('');
+    setError(null);
+    setPreview(null);
+  }, [open, initialPreset]);
+
+  // Lazy-fetch official Commander Precon catalog when Precon tab is opened
+  useEffect(() => {
+    if (!open || importMode !== 'precon' || precons.length > 0 || preconsLoading) return;
+    setPreconsLoading(true);
+    api
+      .getPrecons()
+      .then((res) => setPrecons(res.decks || []))
+      .catch(() => setError('Could not load Commander Precon list.'))
+      .finally(() => setPreconsLoading(false));
+  }, [open, importMode, precons.length, preconsLoading]);
+
+  const filteredPrecons = useMemo(() => {
+    const q = preconSearch.trim().toLowerCase();
+    if (!q) return precons.slice(0, 60);
+    return precons
+      .filter((p) => `${p.name} ${p.code} ${p.releaseDate}`.toLowerCase().includes(q))
+      .slice(0, 60);
+  }, [precons, preconSearch]);
 
   const previewSummary = useMemo(() => {
     if (!preview) return null;
@@ -94,10 +158,16 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
   const applyLoadedPreview = (loaded: ArchidektPreview) => {
     setPreview(loaded);
     setDeckName(loaded.name);
-    const hasMissing = loaded.cards
-      .filter((c) => !c.isMaybeboard)
-      .some((c) => getOwnershipSummary(c.card, collection).anyPrintingTotal < c.quantity);
-    setDeckKind(hasMissing ? 'sandbox' : 'collection');
+    if (isReceivePreset) {
+      setDeckKind('collection');
+      setAddAllToCollection(true);
+      setAddMissingToWantList(false);
+    } else {
+      const hasMissing = loaded.cards
+        .filter((c) => !c.isMaybeboard)
+        .some((c) => getOwnershipSummary(c.card, collection).anyPrintingTotal < c.quantity);
+      setDeckKind(hasMissing ? 'sandbox' : 'collection');
+    }
   };
 
   const handleFetchArchidekt = async (e?: React.FormEvent) => {
@@ -132,6 +202,29 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
     }
   };
 
+  const handleLoadPrecon = async (precon: PreconListItem) => {
+    setLoading(true);
+    setError(null);
+    setPreview(null);
+    try {
+      const res = await api.getPreconCards(precon.fileName);
+      applyLoadedPreview({
+        name: res.name || precon.name,
+        description: `Official Commander Precon (${res.code || precon.code}${res.releaseDate ? `, ${res.releaseDate}` : ''}).`,
+        sourceUrl: '',
+        archidektId: '',
+        owner: 'Wizards of the Coast Precon',
+        coverArt: res.coverArt || '',
+        cards: res.cards || [],
+        unresolved: res.unresolved || [],
+      });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to load Commander Precon');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleSelectCommander = (cardId: string) => {
     if (!preview) return;
     const target = preview.cards.find((c) => !c.isMaybeboard && c.card.id === cardId);
@@ -151,13 +244,31 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
     });
   };
 
+  const resolveTotalPaidUsd = (): number | null | undefined => {
+    if (!addAllToCollection) return undefined;
+    if (paidMode === 'gift') return 0;
+    if (paidMode === 'custom') {
+      const n = Number(customPaidInput.replace(/[$,\s]/g, ''));
+      if (Number.isFinite(n) && n >= 0) return Math.round(n * 100) / 100;
+      return null;
+    }
+    return undefined;
+  };
+
   const handleConfirm = async () => {
     if (!preview) return;
+    if (!createDeck && !addAllToCollection) {
+      setError('Select at least one destination: add cards to Collection or create a Deck.');
+      return;
+    }
     setImporting(true);
+    setError(null);
     try {
       await onConfirmImport(preview, {
-        addMissingToWantList,
+        addMissingToWantList: createDeck ? addMissingToWantList : false,
         addAllToCollection,
+        createDeck,
+        totalPaidUsd: resolveTotalPaidUsd(),
         deckName: deckName.trim() || preview.name,
         kind: addAllToCollection ? 'collection' : deckKind,
       });
@@ -167,7 +278,7 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
       setError(null);
       onClose();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to save imported deck');
+      setError(err instanceof Error ? err.message : 'Failed to save deck');
     } finally {
       setImporting(false);
     }
@@ -185,13 +296,17 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
         {/* Header */}
         <div className="px-5 py-3.5 wood-bar flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            {importMode === 'archidekt' ? (
+            {isReceivePreset ? (
+              <Gift className="w-5 h-5 text-[#f3dc8f]" />
+            ) : importMode === 'archidekt' ? (
               <Link2 className="w-5 h-5 text-[#f3dc8f]" />
+            ) : importMode === 'precon' ? (
+              <Package className="w-5 h-5 text-[#f3dc8f]" />
             ) : (
               <FileText className="w-5 h-5 text-[#f3dc8f]" />
             )}
             <h2 className="font-arena text-base sm:text-lg font-bold text-[#f3dc8f] tracking-wider">
-              IMPORT COMMANDER DECK
+              {isReceivePreset ? 'BULK INSERT / RECEIVE DECK' : 'IMPORT COMMANDER DECK'}
             </h2>
           </div>
 
@@ -200,32 +315,47 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  setImportMode('archidekt');
-                  setError(null);
-                }}
-                className={`px-2.5 py-1 rounded-[2px] flex items-center gap-1.5 cursor-pointer transition-colors ${
-                  importMode === 'archidekt'
-                    ? 'bg-gradient-to-b from-[#fff0b8] to-[#c9a24a] text-[#2a1c0d]'
-                    : 'text-[#e0cba0] hover:text-[#f3dc8f]'
-                }`}
-              >
-                <Link2 className="w-3.5 h-3.5" />
-                ARCHIDEKT LINK
-              </button>
-              <button
-                type="button"
-                onClick={() => {
                   setImportMode('decklist');
                   setError(null);
                 }}
-                className={`px-2.5 py-1 rounded-[2px] flex items-center gap-1.5 cursor-pointer transition-colors ${
+                className={`px-2.5 py-1 rounded-[2px] flex items-center gap-1 cursor-pointer transition-colors ${
                   importMode === 'decklist'
                     ? 'bg-gradient-to-b from-[#fff0b8] to-[#c9a24a] text-[#2a1c0d]'
                     : 'text-[#e0cba0] hover:text-[#f3dc8f]'
                 }`}
               >
                 <FileText className="w-3.5 h-3.5" />
-                PASTE DECKLIST
+                DECKLIST
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setImportMode('precon');
+                  setError(null);
+                }}
+                className={`px-2.5 py-1 rounded-[2px] flex items-center gap-1 cursor-pointer transition-colors ${
+                  importMode === 'precon'
+                    ? 'bg-gradient-to-b from-[#fff0b8] to-[#c9a24a] text-[#2a1c0d]'
+                    : 'text-[#e0cba0] hover:text-[#f3dc8f]'
+                }`}
+              >
+                <Package className="w-3.5 h-3.5" />
+                PRECON
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setImportMode('archidekt');
+                  setError(null);
+                }}
+                className={`px-2.5 py-1 rounded-[2px] flex items-center gap-1 cursor-pointer transition-colors ${
+                  importMode === 'archidekt'
+                    ? 'bg-gradient-to-b from-[#fff0b8] to-[#c9a24a] text-[#2a1c0d]'
+                    : 'text-[#e0cba0] hover:text-[#f3dc8f]'
+                }`}
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                ARCHIDEKT
               </button>
             </div>
 
@@ -237,6 +367,17 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
 
         {/* Body */}
         <div className="p-5 overflow-y-auto space-y-4">
+          {isReceivePreset && !preview && (
+            <div className="rounded-[3px] bg-[#e5f3e2] border border-[#2f6e3a]/70 px-3.5 py-2.5 text-xs text-[#1e4d26] flex items-start gap-2.5">
+              <Gift className="w-4 h-4 text-[#2f6e3a] shrink-0 mt-0.5" />
+              <div>
+                <strong>Received or bought a full Commander deck?</strong> Paste its card list, pick an official
+                Commander Precon, or paste an Archidekt link — this will bulk-insert all ~100 cards straight into
+                your <strong>Collection</strong> and save it as a <strong>Physical Deck</strong> in one step.
+              </div>
+            </div>
+          )}
+
           {importMode === 'archidekt' ? (
             <form onSubmit={handleFetchArchidekt} className="space-y-2">
               <label className="block text-xs font-arena font-bold uppercase tracking-wider text-[#4a2c0c]">
@@ -261,7 +402,7 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
                 </button>
               </div>
               <div className="flex items-center justify-between text-xs text-[#5a4325]">
-                <span>Preserves exact printings, Commander slot, foil flags, Maybeboard, and lets you re-sync later!</span>
+                <span>Preserves exact printings, Commander slot, foil flags, and lets you re-sync later.</span>
                 <button
                   type="button"
                   onClick={() => setUrl('https://archidekt.com/decks/28756186/blue_green_boi')}
@@ -271,11 +412,65 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
                 </button>
               </div>
             </form>
+          ) : importMode === 'precon' ? (
+            <div className="space-y-2.5">
+              <label className="block text-xs font-arena font-bold uppercase tracking-wider text-[#4a2c0c]">
+                Pick an Official Commander Precon (Loads Exact 100-Card Printings)
+              </label>
+              <div className="relative">
+                <Search className="w-4 h-4 text-[#6e5018] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  autoFocus
+                  value={preconSearch}
+                  onChange={(e) => setPreconSearch(e.target.value)}
+                  placeholder='Search precon name or set code (e.g. "Veloci-ramp-tor", "Explorers of the Deep", "BLC")...'
+                  className="parch-input w-full pl-9 pr-4 py-2 text-sm"
+                />
+              </div>
+
+              {preconsLoading ? (
+                <div className="py-8 flex items-center justify-center gap-2 text-xs text-[#5a4325]">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Loading Commander Precon catalog...
+                </div>
+              ) : (
+                <div className="max-h-56 overflow-y-auto rounded-[3px] border border-[#a9874f] bg-[#fbf3dc] divide-y divide-[#d4be8e]/70">
+                  {filteredPrecons.length === 0 ? (
+                    <div className="p-4 text-center text-xs italic text-[#7c623d]">
+                      No precons matched &ldquo;{preconSearch}&rdquo;.
+                    </div>
+                  ) : (
+                    filteredPrecons.map((p) => (
+                      <button
+                        key={p.fileName}
+                        type="button"
+                        disabled={loading}
+                        onClick={() => handleLoadPrecon(p)}
+                        className="w-full px-3 py-2 text-left hover:bg-[#f0dba8] transition-colors flex items-center justify-between gap-3 cursor-pointer disabled:opacity-50"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-arena text-xs font-bold text-[#2a1606] truncate">
+                            {p.name}
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            {p.code} • {p.releaseDate}
+                          </div>
+                        </div>
+                        <span className="px-2 py-0.5 rounded-[2px] bg-[#c9a24a] text-[#2a1606] font-arena text-[10px] font-bold shrink-0">
+                          Load 100
+                        </span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
           ) : (
             <form onSubmit={handleParseDecklist} className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="block text-xs font-arena font-bold uppercase tracking-wider text-[#4a2c0c]">
-                  Paste Decklist (Moxfield, Archidekt, EDHREC, Arena, MTGO, or Plain)
+                  Paste Decklist (Moxfield, Archidekt, EDHREC, Arena, MTGO, or Plain Text)
                 </label>
                 <div className="flex items-center gap-2">
                   <button
@@ -314,8 +509,7 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs text-[#5a4325]">
                   Supports <code className="font-mono-num">1 Card (SET) 123 *F*</code>,{' '}
-                  <code className="font-mono-num">// Commander</code>,{' '}
-                  <code className="font-mono-num">*CMDR*</code>, and <code className="font-mono-num">Sideboard / Maybeboard</code>.
+                  <code className="font-mono-num">// Commander</code>, and <code className="font-mono-num">*CMDR*</code>.
                 </span>
                 <button
                   type="submit"
@@ -342,7 +536,9 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
               <div className="font-arena text-xs font-bold tracking-widest text-[#4a2c0c]">
                 {importMode === 'archidekt'
                   ? 'SYNCING ARCHIDEKT & RESOLVING EXACT SCRYFALL PRINTINGS...'
-                  : 'PARSING DECKLIST & RESOLVING CARDS ON SCRYFALL...'}
+                  : importMode === 'precon'
+                    ? 'LOADING OFFICIAL COMMANDER PRECON CARDS...'
+                    : 'PARSING DECKLIST & RESOLVING CARDS ON SCRYFALL...'}
               </div>
             </div>
           )}
@@ -432,9 +628,9 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
                     </div>
                   </div>
                   <div className="parch-inset p-2.5">
-                    <div className="font-arena text-[10px] font-bold uppercase text-[#5a4325]">Missing from Collection</div>
-                    <div className="font-mono-num font-bold text-[#9e2a1e] text-sm mt-1">
-                      {previewSummary.missingCount} cards
+                    <div className="font-arena text-[10px] font-bold uppercase text-[#5a4325]">New to Collection</div>
+                    <div className="font-mono-num font-bold text-[#2b5276] text-sm mt-1">
+                      +{previewSummary.missingCount} new cards
                     </div>
                   </div>
                 </div>
@@ -463,47 +659,9 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
                 </div>
               </div>
 
-              {/* Destination Category: My Decks vs Brews/Sandbox */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setDeckKind('sandbox')}
-                  className={`p-3 rounded-[3px] border text-left transition-all cursor-pointer ${
-                    deckKind === 'sandbox' && !addAllToCollection
-                      ? 'bg-[#dce8f5] border-[#2b5276] text-[#172b3e] ring-1 ring-[#2b5276]'
-                      : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325] hover:bg-[#f2e4bf]'
-                  }`}
-                >
-                  <div className="font-arena text-xs font-bold flex items-center gap-1.5 text-[#1d3c5c]">
-                    <FlaskConical className="w-3.5 h-3.5 text-[#2b5276]" />
-                    SAVE AS WHAT-IF DECK
-                  </div>
-                  <div className="text-xs text-[#4a3518] mt-0.5">
-                    Keep in What-If Decks while experimenting or collecting cards
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDeckKind('collection')}
-                  className={`p-3 rounded-[3px] border text-left transition-all cursor-pointer ${
-                    deckKind === 'collection' || addAllToCollection
-                      ? 'bg-[#f8e7b8] border-[#6b4c14] text-[#2a1c0d] ring-1 ring-[#c9a24a]'
-                      : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325] hover:bg-[#f2e4bf]'
-                  }`}
-                >
-                  <div className="font-arena text-xs font-bold flex items-center gap-1.5 text-[#4a2c0c]">
-                    <Swords className="w-3.5 h-3.5 text-[#8a6518]" />
-                    SAVE AS PHYSICAL DECK
-                  </div>
-                  <div className="text-xs text-[#4a3518] mt-0.5">
-                    Your real paper Commander deck (owned cards only)
-                  </div>
-                </button>
-              </div>
-
-              {/* Import Options */}
-              <div className="space-y-2 parch-inset p-3.5 text-sm text-[#2a1c0d]">
-                <label className="flex items-center gap-2.5 cursor-pointer select-none">
+              {/* Bulk Insert / Collection + Deck Destination Options */}
+              <div className="space-y-3 parch-inset p-3.5 text-sm text-[#2a1c0d]">
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
                     checked={addAllToCollection}
@@ -514,25 +672,127 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
                         setDeckKind('collection');
                       }
                     }}
-                    className="accent-[#2f6e3a]"
+                    className="accent-[#2f6e3a] mt-0.5 w-4 h-4"
                   />
-                  <Layers className="w-4 h-4 text-[#2f6e3a]" />
-                  <span>
-                    <strong>I already own this deck in paper</strong> — also add all {previewSummary.totalCards} exact printings to my Collection
-                  </span>
+                  <Layers className="w-4 h-4 text-[#2f6e3a] mt-0.5 shrink-0" />
+                  <div>
+                    <strong>Bulk-insert all {previewSummary.totalCards} cards into my Collection</strong>
+                    <div className="text-xs text-[#5a4325]">
+                      Adds every card from this deck directly to your owned Collection quantities.
+                    </div>
+                  </div>
                 </label>
 
-                {previewSummary.missingCount > 0 && !addAllToCollection && (
-                  <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                {/* Paid Cost Selector (when adding all cards to Collection) */}
+                {addAllToCollection && (
+                  <div className="ml-6 pl-3 border-l-2 border-[#c9a24a] space-y-2 text-xs">
+                    <div className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325]">
+                      How Much Did You Pay For This Deck?
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {[
+                        { id: 'gift' as const, label: 'Gift ($0.00)' },
+                        { id: 'custom' as const, label: 'Bought / Paid ($)' },
+                        { id: 'blank' as const, label: 'Leave Blank' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setPaidMode(opt.id)}
+                          className={`px-2.5 py-1 rounded-[2px] font-semibold border cursor-pointer ${
+                            paidMode === opt.id
+                              ? 'bg-[#2a1606] text-[#f3dc8f] border-[#6e5018]'
+                              : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+
+                      {paidMode === 'custom' && (
+                        <input
+                          type="text"
+                          value={customPaidInput}
+                          onChange={(e) => setCustomPaidInput(e.target.value)}
+                          placeholder="e.g. 45.00"
+                          className="parch-input w-28 px-2 py-1 text-xs font-mono-num"
+                        />
+                      )}
+                    </div>
+                    {paidMode === 'gift' && (
+                      <div className="text-[11px] text-[#2f6e3a]">
+                        Logs $0.00 paid per card so your collection value gain tracks gifted decks accurately.
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <label className="flex items-start gap-2.5 cursor-pointer select-none pt-1 border-t border-[#d4be8e]/70">
+                  <input
+                    type="checkbox"
+                    checked={createDeck}
+                    onChange={(e) => setCreateDeck(e.target.checked)}
+                    className="accent-[#7a5428] mt-0.5 w-4 h-4"
+                  />
+                  <Swords className="w-4 h-4 text-[#8a6518] mt-0.5 shrink-0" />
+                  <div>
+                    <strong>Also save as a Commander Deck</strong>
+                    <div className="text-xs text-[#5a4325]">
+                      Uncheck if you only want to dump the {previewSummary.totalCards} cards straight into your Collection without creating a deck.
+                    </div>
+                  </div>
+                </label>
+
+                {createDeck && !addAllToCollection && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setDeckKind('sandbox')}
+                      className={`p-2.5 rounded-[3px] border text-left transition-all cursor-pointer ${
+                        deckKind === 'sandbox'
+                          ? 'bg-[#dce8f5] border-[#2b5276] text-[#172b3e] ring-1 ring-[#2b5276]'
+                          : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325] hover:bg-[#f2e4bf]'
+                      }`}
+                    >
+                      <div className="font-arena text-xs font-bold flex items-center gap-1.5 text-[#1d3c5c]">
+                        <FlaskConical className="w-3.5 h-3.5 text-[#2b5276]" />
+                        Save as What-If Deck
+                      </div>
+                      <div className="text-[11px] text-[#4a3518] mt-0.5">
+                        Test freely without owning all cards
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeckKind('collection')}
+                      className={`p-2.5 rounded-[3px] border text-left transition-all cursor-pointer ${
+                        deckKind === 'collection'
+                          ? 'bg-[#f8e7b8] border-[#6b4c14] text-[#2a1c0d] ring-1 ring-[#c9a24a]'
+                          : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325] hover:bg-[#f2e4bf]'
+                      }`}
+                    >
+                      <div className="font-arena text-xs font-bold flex items-center gap-1.5 text-[#4a2c0c]">
+                        <Swords className="w-3.5 h-3.5 text-[#8a6518]" />
+                        Save as Physical Deck
+                      </div>
+                      <div className="text-[11px] text-[#4a3518] mt-0.5">
+                        Real paper deck (cards already owned)
+                      </div>
+                    </button>
+                  </div>
+                )}
+
+                {createDeck && previewSummary.missingCount > 0 && !addAllToCollection && (
+                  <label className="flex items-center gap-2.5 cursor-pointer select-none pt-1">
                     <input
                       type="checkbox"
                       checked={addMissingToWantList}
                       onChange={(e) => setAddMissingToWantList(e.target.checked)}
-                      className="accent-[#9e2a1e]"
+                      className="accent-[#9e2a1e] w-4 h-4"
                     />
                     <Heart className="w-4 h-4 text-[#9e2a1e]" />
-                    <span>
-                      Auto-add the <strong>{previewSummary.missingCount} missing cards</strong> to my &ldquo;Cards I Want&rdquo; list
+                    <span className="text-xs">
+                      Auto-add the <strong>{previewSummary.missingCount} missing cards</strong> to my Want List
                     </span>
                   </label>
                 )}
@@ -544,19 +804,23 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
                   onClick={onClose}
                   className="arena-btn-secondary px-4 py-2 text-xs cursor-pointer"
                 >
-                  CANCEL
+                  Cancel
                 </button>
                 <button
                   onClick={handleConfirm}
-                  disabled={importing}
-                  className="arena-btn-primary px-6 py-2.5 text-xs flex items-center gap-2 cursor-pointer"
+                  disabled={importing || (!createDeck && !addAllToCollection)}
+                  className="arena-btn-primary px-6 py-2.5 text-xs flex items-center gap-2 cursor-pointer disabled:opacity-45"
                 >
                   {importing ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
                   ) : (
                     <CheckCircle2 className="w-4 h-4" />
                   )}
-                  IMPORT COMMANDER DECK
+                  {addAllToCollection && !createDeck
+                    ? `Add ${previewSummary.totalCards} Cards to Collection`
+                    : addAllToCollection
+                      ? `Bulk Insert Deck + ${previewSummary.totalCards} Cards`
+                      : 'Import Commander Deck'}
                 </button>
               </div>
             </div>

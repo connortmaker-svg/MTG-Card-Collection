@@ -15,6 +15,7 @@ interface DeckGalleryProps {
   onCreateWhatIfDeck: (sourceDeck: CommanderDeck) => Promise<void>;
   onDeleteDeck: (deckId: string) => Promise<void>;
   onOpenArchidektImport: () => void;
+  onOpenBulkInsertDeck?: () => void;
   onOpenDeckbuilder?: () => void;
   onOpenSynergyBuilder: () => void;
   onOpenPreconDeconstruct: () => void;
@@ -43,6 +44,7 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
   onCreateWhatIfDeck,
   onDeleteDeck,
   onOpenArchidektImport,
+  onOpenBulkInsertDeck,
   onOpenDeckbuilder,
   onOpenSynergyBuilder,
   onOpenPreconDeconstruct,
@@ -177,6 +179,28 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
                       <X className="w-4 h-4" />
                     </button>
                   </div>
+
+                  {onOpenBulkInsertDeck && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setToolsOpen(false);
+                        onOpenBulkInsertDeck();
+                      }}
+                      className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#dff2e1] transition-colors flex items-start gap-2.5 cursor-pointer"
+                    >
+                      <Gift className="w-4 h-4 text-[#2f6e3a] mt-0.5 shrink-0" />
+                      <div>
+                        <div className="font-arena text-xs font-bold text-[#1d4a25]">
+                          Bulk Insert / Gifted Deck
+                        </div>
+                        <div className="text-[11px] text-[#5a4325]">
+                          Receive a deck via list, Precon, or link &amp; add all cards
+                        </div>
+                      </div>
+                    </button>
+                  )}
 
                   {onOpenDeckbuilder && (
                     <button

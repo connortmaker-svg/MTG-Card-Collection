@@ -130,6 +130,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('home');
   const [selectedDeckId, setSelectedDeckId] = useState<string | null>(null);
   const [archidektOpen, setArchidektOpen] = useState(false);
+  const [importPreset, setImportPreset] = useState<'import' | 'receive'>('import');
   const [scannerOpen, setScannerOpen] = useState(false);
   const [validateDeckTarget, setValidateDeckTarget] = useState<CommanderDeck | null>(null);
   const [validateCollectionMode, setValidateCollectionMode] = useState(false);
@@ -839,28 +840,23 @@ export function App() {
     return res.added;
   };
 
-  // Archidekt import confirm
+  // Archidekt / Decklist / Precon / Bulk Insert import confirm
   const handleConfirmArchidektImport = async (
     preview: ArchidektPreview,
     options: {
       addMissingToWantList: boolean;
       addAllToCollection: boolean;
+      createDeck: boolean;
+      totalPaidUsd?: number | null;
       deckName: string;
       kind: DeckKind;
     }
   ) => {
-    const createdRes = await api.createDeck({
-      name: options.deckName,
-      kind: options.kind,
-      description: preview.description,
-      sourceUrl: preview.sourceUrl,
-      archidektId: preview.archidektId,
-      coverArt: preview.coverArt,
-      cards: preview.cards,
-    });
-    const newDeck = createdRes.deck;
+    let nextDecks = vault.decks;
+    let newDeck: CommanderDeck | null = null;
     let nextCollection = vault.collection;
     let nextWantList = vault.wantList;
+    let addedColCount = 0;
 
     if (options.addAllToCollection) {
       const items = preview.cards
@@ -870,52 +866,77 @@ export function App() {
           quantity: c.isFoil ? 0 : c.quantity,
           foilQuantity: c.isFoil ? c.quantity : 0,
         }));
-      const colRes = await api.bulkAddCollectionItems(items);
+      const colRes = await api.bulkAddCollectionItems(items, options.totalPaidUsd);
       nextCollection = colRes.collection;
-    } else if (options.addMissingToWantList) {
-      const missingItems: {
-        card: CardData;
-        quantity: number;
-        preferFoil: boolean;
-        anyPrinting: boolean;
-        priority: 'medium';
-        targetDeckId: string;
-        targetDeckName: string;
-      }[] = [];
-      for (const entry of preview.cards.filter((c) => !c.isMaybeboard)) {
-        const own = getOwnershipSummary(entry.card, nextCollection);
-        const need = Math.max(0, entry.quantity - own.anyPrintingTotal);
-        if (need > 0) {
-          missingItems.push({
-            card: entry.card,
-            quantity: need,
-            preferFoil: Boolean(entry.isFoil),
-            anyPrinting: true,
-            priority: 'medium',
-            targetDeckId: newDeck.id,
-            targetDeckName: newDeck.name,
-          });
+      addedColCount = colRes.addedCount;
+    }
+
+    if (options.createDeck) {
+      const createdRes = await api.createDeck({
+        name: options.deckName,
+        kind: options.kind,
+        description: preview.description,
+        sourceUrl: preview.sourceUrl,
+        archidektId: preview.archidektId,
+        coverArt: preview.coverArt,
+        cards: preview.cards,
+      });
+      newDeck = createdRes.deck;
+      nextDecks = createdRes.decks;
+
+      if (!options.addAllToCollection && options.addMissingToWantList) {
+        const missingItems: {
+          card: CardData;
+          quantity: number;
+          preferFoil: boolean;
+          anyPrinting: boolean;
+          priority: 'medium';
+          targetDeckId: string;
+          targetDeckName: string;
+        }[] = [];
+        for (const entry of preview.cards.filter((c) => !c.isMaybeboard)) {
+          const own = getOwnershipSummary(entry.card, nextCollection);
+          const need = Math.max(0, entry.quantity - own.anyPrintingTotal);
+          if (need > 0) {
+            missingItems.push({
+              card: entry.card,
+              quantity: need,
+              preferFoil: Boolean(entry.isFoil),
+              anyPrinting: true,
+              priority: 'medium',
+              targetDeckId: newDeck.id,
+              targetDeckName: newDeck.name,
+            });
+          }
         }
-      }
-      if (missingItems.length > 0) {
-        const wRes = await api.bulkAddToWantList(missingItems);
-        nextWantList = wRes.wantList;
+        if (missingItems.length > 0) {
+          const wRes = await api.bulkAddToWantList(missingItems);
+          nextWantList = wRes.wantList;
+        }
       }
     }
 
     setVault((prev) => ({
       ...prev,
-      decks: createdRes.decks,
+      decks: nextDecks,
       collection: nextCollection,
       wantList: nextWantList,
     }));
-    setSelectedDeckId(newDeck.id);
-    setActiveTab('decks');
-    flashToast(
-      preview.sourceUrl
-        ? `Imported "${newDeck.name}" from Archidekt!`
-        : `Imported "${newDeck.name}" from decklist!`
-    );
+
+    if (newDeck) {
+      setSelectedDeckId(newDeck.id);
+      setActiveTab('decks');
+      flashToast(
+        options.addAllToCollection
+          ? `Bulk inserted "${newDeck.name}" & added ${addedColCount} cards to your Collection!`
+          : preview.sourceUrl
+            ? `Imported "${newDeck.name}" from Archidekt!`
+            : `Imported "${newDeck.name}"!`
+      );
+    } else {
+      setActiveTab('collection');
+      flashToast(`Bulk inserted ${addedColCount} cards from "${options.deckName}" into your Collection!`);
+    }
   };
 
   // Backup export/import
@@ -1018,7 +1039,14 @@ export function App() {
                   setBuildPhysicalDeckTarget(null);
                   setScannerOpen(true);
                 }}
-                onOpenArchidektImport={() => setArchidektOpen(true)}
+                onOpenArchidektImport={() => {
+                  setImportPreset('import');
+                  setArchidektOpen(true);
+                }}
+                onOpenBulkInsertDeck={() => {
+                  setImportPreset('receive');
+                  setArchidektOpen(true);
+                }}
                 onExportBackup={handleExportBackup}
                 onImportBackupFile={handleImportBackupFile}
               />
@@ -1039,7 +1067,14 @@ export function App() {
                 onGiveAwayDeck={handleGiveAwayDeck}
                 onCreateWhatIfWithSwaps={handleCreateWhatIfWithSwaps}
                 onOpenDeckbuilder={() => setActiveTab('deckbuilding')}
-                onOpenArchidektImport={() => setArchidektOpen(true)}
+                onOpenArchidektImport={() => {
+                  setImportPreset('import');
+                  setArchidektOpen(true);
+                }}
+                onOpenBulkInsertDeck={() => {
+                  setImportPreset('receive');
+                  setArchidektOpen(true);
+                }}
                 onInspectCard={(card, tab = 'details') => setInspected({ card, tab })}
                 onInspectDeckCard={(card, tab, onSwap) =>
                   setInspected({ card, tab, onSwapPrinting: onSwap })
@@ -1147,6 +1182,7 @@ export function App() {
         {archidektOpen && (
           <ArchidektImportModal
             open={archidektOpen}
+            initialPreset={importPreset}
             collection={vault.collection}
             onClose={() => setArchidektOpen(false)}
             onConfirmImport={handleConfirmArchidektImport}
