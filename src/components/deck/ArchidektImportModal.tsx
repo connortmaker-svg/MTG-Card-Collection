@@ -17,6 +17,7 @@ import {
   Gift,
   Package,
   Search,
+  Camera,
 } from 'lucide-react';
 import { api } from '../../api';
 import type { ArchidektPreview, CollectionEntry, DeckKind } from '../../types';
@@ -32,6 +33,12 @@ export interface DeckImportConfirmOptions {
   kind: DeckKind;
 }
 
+export interface ScanDeckLaunchOptions {
+  deckName: string;
+  collectionSync: 'ensure' | 'add-all' | 'none';
+  totalPaidUsd?: number | null;
+}
+
 interface ArchidektImportModalProps {
   open: boolean;
   initialPreset?: 'import' | 'receive';
@@ -41,6 +48,7 @@ interface ArchidektImportModalProps {
     preview: ArchidektPreview,
     options: DeckImportConfirmOptions
   ) => Promise<void>;
+  onLaunchScanDeck?: (options: ScanDeckLaunchOptions) => void;
 }
 
 interface PreconListItem {
@@ -57,10 +65,14 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
   collection,
   onClose,
   onConfirmImport,
+  onLaunchScanDeck,
 }) => {
   const isReceivePreset = initialPreset === 'receive';
-  const [importMode, setImportMode] = useState<'archidekt' | 'decklist' | 'precon'>(
+  const [importMode, setImportMode] = useState<'archidekt' | 'decklist' | 'precon' | 'scan'>(
     isReceivePreset ? 'decklist' : 'archidekt'
+  );
+  const [scanSyncMode, setScanSyncMode] = useState<'ensure' | 'add-all' | 'none'>(
+    isReceivePreset ? 'add-all' : 'ensure'
   );
   const [url, setUrl] = useState('');
   const [decklistText, setDecklistText] = useState('');
@@ -94,7 +106,9 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
     setAddAllToCollection(receive);
     setAddMissingToWantList(false);
     setPaidMode(receive ? 'gift' : 'blank');
+    setScanSyncMode(receive ? 'add-all' : 'ensure');
     setCustomPaidInput('');
+    setDeckName('');
     setError(null);
     setPreview(null);
   }, [open, initialPreset]);
@@ -302,6 +316,8 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
               <Link2 className="w-5 h-5 text-[#f3dc8f]" />
             ) : importMode === 'precon' ? (
               <Package className="w-5 h-5 text-[#f3dc8f]" />
+            ) : importMode === 'scan' ? (
+              <Camera className="w-5 h-5 text-[#f3dc8f]" />
             ) : (
               <FileText className="w-5 h-5 text-[#f3dc8f]" />
             )}
@@ -357,6 +373,24 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
                 <Link2 className="w-3.5 h-3.5" />
                 ARCHIDEKT
               </button>
+              {onLaunchScanDeck && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImportMode('scan');
+                    setPreview(null);
+                    setError(null);
+                  }}
+                  className={`px-2.5 py-1 rounded-[2px] flex items-center gap-1 cursor-pointer transition-colors ${
+                    importMode === 'scan'
+                      ? 'bg-gradient-to-b from-[#fff0b8] to-[#c9a24a] text-[#2a1c0d]'
+                      : 'text-[#e0cba0] hover:text-[#f3dc8f]'
+                  }`}
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  SCAN CARDS
+                </button>
+              )}
             </div>
 
             <button onClick={onClose} className="text-[#f0e4c6] hover:text-[#f3dc8f] cursor-pointer">
@@ -378,7 +412,150 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
             </div>
           )}
 
-          {importMode === 'archidekt' ? (
+          {importMode === 'scan' && onLaunchScanDeck ? (
+            <div className="space-y-4">
+              <div className="parch-inset p-4 space-y-3">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-[3px] bg-[#2b5276] border border-[#1d3c5c] flex items-center justify-center shrink-0">
+                    <Camera className="w-5 h-5 text-[#e8f4ff]" />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="font-arena text-sm font-bold text-[#2a1606]">
+                      Scan All Cards in This Deck With Your Camera
+                    </div>
+                    <p className="text-xs text-[#5a4325]">
+                      Point your phone or webcam at each card (or tap <strong>Phone Cam</strong>) to queue all ~100 cards,
+                      auto-tag the Commander, add every card to your Collection, and save the Physical Deck in one go.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 pt-1">
+                  <label className="block text-[10px] font-arena font-bold uppercase tracking-wider text-[#5a4325]">
+                    Deck Name (Optional — can also auto-fill from Commander)
+                  </label>
+                  <input
+                    type="text"
+                    value={deckName}
+                    onChange={(e) => setDeckName(e.target.value)}
+                    placeholder='e.g. "Friend’s Vampire Deck" or leave blank'
+                    className="parch-input w-full px-3 py-1.5 text-sm"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="text-[10px] font-arena font-bold uppercase tracking-wider text-[#5a4325]">
+                    Collection Sync
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                    {[
+                      {
+                        id: 'add-all' as const,
+                        title: 'Add All to Collection',
+                        desc: 'Best for a gifted or newly bought deck',
+                      },
+                      {
+                        id: 'ensure' as const,
+                        title: 'Ensure Owned',
+                        desc: 'Only adds copies missing from Collection',
+                      },
+                      {
+                        id: 'none' as const,
+                        title: 'Deck Only',
+                        desc: 'Cards are already counted in Collection',
+                      },
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setScanSyncMode(opt.id)}
+                        className={`p-2.5 rounded-[3px] border text-left cursor-pointer ${
+                          scanSyncMode === opt.id
+                            ? 'bg-[#e5f3e2] border-[#2f6e3a] ring-1 ring-[#2f6e3a]'
+                            : 'bg-[#fbf3dc] border-[#a9874f] hover:bg-[#f2e2b8]'
+                        }`}
+                      >
+                        <div className="font-arena text-[11px] font-bold text-[#2a1606]">
+                          {opt.title}
+                        </div>
+                        <div className="text-[10px] text-[#5a4325] mt-0.5">{opt.desc}</div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {scanSyncMode !== 'none' && (
+                  <div className="space-y-1.5 pt-1 border-t border-[#d4be8e]/70 text-xs">
+                    <div className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#5a4325]">
+                      How Much Did You Pay For This Deck?
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {[
+                        { id: 'gift' as const, label: 'Gift ($0.00)' },
+                        { id: 'custom' as const, label: 'Bought / Paid ($)' },
+                        { id: 'blank' as const, label: 'Leave Blank' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setPaidMode(opt.id)}
+                          className={`px-2.5 py-1 rounded-[2px] font-semibold border cursor-pointer ${
+                            paidMode === opt.id
+                              ? 'bg-[#2a1606] text-[#f3dc8f] border-[#6e5018]'
+                              : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                      {paidMode === 'custom' && (
+                        <input
+                          type="text"
+                          value={customPaidInput}
+                          onChange={(e) => setCustomPaidInput(e.target.value)}
+                          placeholder="e.g. 45.00"
+                          className="parch-input w-28 px-2 py-1 text-xs font-mono-num"
+                        />
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="arena-btn-secondary px-4 py-2 text-xs cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    let totalPaidUsd: number | null | undefined = undefined;
+                    if (scanSyncMode !== 'none') {
+                      if (paidMode === 'gift') totalPaidUsd = 0;
+                      else if (paidMode === 'custom') {
+                        const n = Number(customPaidInput.replace(/[$,\s]/g, ''));
+                        if (Number.isFinite(n) && n >= 0) totalPaidUsd = Math.round(n * 100) / 100;
+                      }
+                    }
+                    onClose();
+                    onLaunchScanDeck({
+                      deckName: deckName.trim(),
+                      collectionSync: scanSyncMode,
+                      totalPaidUsd,
+                    });
+                  }}
+                  className="arena-btn-primary px-5 py-2.5 text-xs flex items-center gap-2 cursor-pointer"
+                >
+                  <Camera className="w-4 h-4" />
+                  Start Scanning Deck Cards →
+                </button>
+              </div>
+            </div>
+          ) : importMode === 'archidekt' ? (
             <form onSubmit={handleFetchArchidekt} className="space-y-2">
               <label className="block text-xs font-arena font-bold uppercase tracking-wider text-[#4a2c0c]">
                 Archidekt Deck URL or ID

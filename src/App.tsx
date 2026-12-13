@@ -136,6 +136,11 @@ export function App() {
   const [validateCollectionMode, setValidateCollectionMode] = useState(false);
   const [buildPhysicalDeckMode, setBuildPhysicalDeckMode] = useState(false);
   const [buildPhysicalDeckTarget, setBuildPhysicalDeckTarget] = useState<CommanderDeck | null>(null);
+  const [buildDeckPreset, setBuildDeckPreset] = useState<{
+    name?: string;
+    collectionSync?: 'ensure' | 'add-all' | 'none';
+    totalPaidUsd?: number | null;
+  } | null>(null);
   const [arenaInitialDeck, setArenaInitialDeck] = useState<CommanderDeck | null>(null);
   const [cardMeta, setCardMeta] = useState<Record<string, ArchidektCardMeta>>({});
 
@@ -1093,6 +1098,7 @@ export function App() {
                   setValidateCollectionMode(false);
                   setBuildPhysicalDeckMode(true);
                   setBuildPhysicalDeckTarget(targetDeck || null);
+                  setBuildDeckPreset(null);
                   setScannerOpen(true);
                 }}
                 onOpenBattleArena={(deck) => {
@@ -1186,6 +1192,18 @@ export function App() {
             collection={vault.collection}
             onClose={() => setArchidektOpen(false)}
             onConfirmImport={handleConfirmArchidektImport}
+            onLaunchScanDeck={(opts) => {
+              setValidateDeckTarget(null);
+              setValidateCollectionMode(false);
+              setBuildPhysicalDeckMode(true);
+              setBuildPhysicalDeckTarget(null);
+              setBuildDeckPreset({
+                name: opts.deckName,
+                collectionSync: opts.collectionSync,
+                totalPaidUsd: opts.totalPaidUsd,
+              });
+              setScannerOpen(true);
+            }}
           />
         )}
 
@@ -1197,12 +1215,14 @@ export function App() {
             validateCollection={validateCollectionMode}
             buildPhysicalDeckMode={buildPhysicalDeckMode}
             buildPhysicalDeckTarget={buildPhysicalDeckTarget}
+            buildDeckPreset={buildDeckPreset}
             onClose={() => {
               setScannerOpen(false);
               setValidateDeckTarget(null);
               setValidateCollectionMode(false);
               setBuildPhysicalDeckMode(false);
               setBuildPhysicalDeckTarget(null);
+              setBuildDeckPreset(null);
             }}
             onAddCollection={handleQuickAddCollection}
             onBulkAddCollection={handleBulkAddScannedItems}

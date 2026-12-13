@@ -1989,14 +1989,22 @@ export const DecksView: React.FC<DecksViewProps> = ({
                 </button>
               </div>
             ) : (
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Layers className="w-4 h-4 text-[#7a5428]" />
                 <span className="font-arena text-xs font-bold tracking-wider text-[#4a2c0c]">
                   MY COLLECTION ({Object.keys(collection).length} OWNED PRINTINGS)
                 </span>
-                <span className="text-xs text-[#5a4325] hidden sm:inline">
-                  — Click any card to add/remove (1-of). Use -/+ on Basic Lands up to owned copies.
-                </span>
+                {onOpenScanPhysicalDeck && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenScanPhysicalDeck(activeDeck)}
+                    title="Scan paper cards with your camera straight into this deck (and sync to Collection)"
+                    className="arena-btn-cyan px-2.5 py-1 text-[11px] flex items-center gap-1 cursor-pointer"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    Scan Cards In
+                  </button>
+                )}
               </div>
             )}
 

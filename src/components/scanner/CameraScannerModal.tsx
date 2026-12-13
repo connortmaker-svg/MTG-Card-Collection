@@ -119,6 +119,12 @@ interface CameraScannerModalProps {
   buildPhysicalDeckMode?: boolean;
   /** Optional: scan cards directly into an existing physical deck */
   buildPhysicalDeckTarget?: CommanderDeck | null;
+  /** Optional: preset name, collection sync mode, and paid price (e.g. from Bulk Insert -> Scan Cards) */
+  buildDeckPreset?: {
+    name?: string;
+    collectionSync?: 'ensure' | 'add-all' | 'none';
+    totalPaidUsd?: number | null;
+  } | null;
   /** Save handler invoked when committing a scanned Physical Deck */
   onSaveScannedPhysicalDeck?: (payload: {
     targetDeckId?: string | null;
@@ -156,6 +162,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   validateCollection = false,
   buildPhysicalDeckMode = false,
   buildPhysicalDeckTarget = null,
+  buildDeckPreset = null,
   onSaveScannedPhysicalDeck,
 }) => {
   const isDeckValidateMode = Boolean(validateDeck || validateCollection);
@@ -456,12 +463,19 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   useEffect(() => {
     if (!open || !isDeckBuildMode) return;
     setScanWorkflow('bulk');
-    setDeckBuildName(buildPhysicalDeckTarget?.name || '');
-    setDeckBuildNameEdited(Boolean(buildPhysicalDeckTarget));
+    const presetName = buildPhysicalDeckTarget?.name || buildDeckPreset?.name || '';
+    setDeckBuildName(presetName);
+    setDeckBuildNameEdited(Boolean(presetName));
+    setDeckBuildSync(buildDeckPreset?.collectionSync || 'ensure');
+    setBulkTotalPriceInput(
+      buildDeckPreset?.totalPaidUsd !== undefined && buildDeckPreset?.totalPaidUsd !== null
+        ? buildDeckPreset.totalPaidUsd.toFixed(2)
+        : ''
+    );
     setDeckBuildDuplicateNotice(null);
     setBulkError(null);
     setBulkSuccessBanner(null);
-  }, [open, isDeckBuildMode, buildPhysicalDeckTarget?.id]);
+  }, [open, isDeckBuildMode, buildPhysicalDeckTarget?.id, buildDeckPreset]);
 
   const parsedBulkQty = useMemo(() => {
     const n = Math.floor(Number(bulkQtyInput));
