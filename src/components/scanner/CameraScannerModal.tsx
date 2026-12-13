@@ -166,8 +166,27 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const [indexError, setIndexError] = useState<string | null>(null);
   const lastMossProbesRef = useRef<MossRgbHash[]>([]);
 
-  // Per-camera stage & full-screen bottom-sheet state
-  const [cropEditMode] = useState(false);
+  // Per-camera stage, movable/resizable golden guide box & full-screen bottom-sheet state
+  const [cropEditMode, setCropEditMode] = useState(false);
+  const [guideBox, setGuideBox] = useState<{
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  } | null>(null);
+  const guideBoxRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
+  guideBoxRef.current = guideBox;
+  const guideDragRef = useRef<{
+    mode: 'move' | 'nw' | 'ne' | 'sw' | 'se';
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    stageW: number;
+    stageH: number;
+    startBox: { x: number; y: number; w: number; h: number };
+    moved: boolean;
+  } | null>(null);
+  const dragSuppressClickAtRef = useRef(0);
   const [videoDrawRect, setVideoDrawRect] = useState<{
     left: number;
     top: number;
@@ -180,6 +199,54 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     'none' | 'queue' | 'settings' | 'printings' | 'lookup'
   >('none');
   const [selectedFoil, setSelectedFoil] = useState(false);
+
+  const loadSavedGuideBox = useCallback((deviceId: string) => {
+    try {
+      const raw = localStorage.getItem(`mtg_scanner_guide_box_${deviceId || 'default'}`);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { x?: number; y?: number; w?: number; h?: number };
+      if (
+        typeof parsed.x === 'number' &&
+        typeof parsed.y === 'number' &&
+        typeof parsed.w === 'number' &&
+        typeof parsed.h === 'number' &&
+        Number.isFinite(parsed.x) &&
+        Number.isFinite(parsed.y) &&
+        Number.isFinite(parsed.w) &&
+        Number.isFinite(parsed.h) &&
+        parsed.w >= 0.14 &&
+        parsed.h >= 0.14 &&
+        parsed.w <= 0.98 &&
+        parsed.h <= 0.92
+      ) {
+        return {
+          x: Math.max(0.01, Math.min(0.99 - parsed.w, parsed.x)),
+          y: Math.max(0.01, Math.min(0.99 - parsed.h, parsed.y)),
+          w: parsed.w,
+          h: parsed.h,
+        };
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return null;
+  }, []);
+
+  const saveGuideBoxForCamera = useCallback(
+    (deviceId: string, box: { x: number; y: number; w: number; h: number } | null) => {
+      try {
+        const key = `mtg_scanner_guide_box_${deviceId || 'default'}`;
+        if (!box) {
+          localStorage.removeItem(key);
+        } else {
+          localStorage.setItem(key, JSON.stringify(box));
+        }
+      } catch {
+        // ignore storage errors
+      }
+    },
+    []
+  );
 
   // Physical Deck Validator state (check off cards in `validateDeck` as you scan!)
   const [deckCheckedMap, setDeckCheckedMap] = useState<Record<string, number>>({});
@@ -437,7 +504,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
   // 2-Line Bottom-of-Card Code Lookup (matches the 2 physical lines printed on the bottom-left of MTG cards)
   const [bottomLine1, setBottomLine1] = useState(''); // e.g. "0278" or "L 0278" or "M 0255"
-  const [bottomLine2, setBottomLine2] = useState(''); // e.g. "BLB" or "BLB â€¢ EN"
+  const [bottomLine2, setBottomLine2] = useState(''); // e.g. "BLB" or "BLB • EN"
   const [bottomLookupError, setBottomLookupError] = useState<string | null>(null);
   const lastCardSigRef = useRef<CardVisualSignature | null>(null);
 
@@ -681,7 +748,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       try {
         if (!navigator.mediaDevices?.getUserMedia) {
           setCameraError(
-            'Live browser camera requires HTTPS or localhost. Tap "Use Phone Camera" below to snap cards with your phoneâ€™s native camera!'
+            'Live browser camera requires HTTPS or localhost. Tap "Use Phone Camera" below to snap cards with your phone’s native camera!'
           );
           return;
         }
@@ -726,6 +793,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         }
         const loadedCalib = loadCameraCalibration(activeId);
         setCalibration(loadedCalib);
+        setGuideBox(loadSavedGuideBox(activeId));
 
         setCamCaps(caps);
         setManualFocusEnabled(false);
@@ -817,7 +885,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
   const handleViewfinderTapFocus = useCallback(
     async (e: React.MouseEvent<HTMLDivElement>) => {
-      if (cropEditMode || !cameraReady || !videoStageRef.current) return;
+      if (
+        cropEditMode ||
+        Date.now() - dragSuppressClickAtRef.current < 260 ||
+        !cameraReady ||
+        !videoStageRef.current
+      ) {
+        return;
+      }
       const stageRect = videoStageRef.current.getBoundingClientRect();
       const relX = e.clientX - stageRect.left;
       const relY = e.clientY - stageRect.top;
@@ -1033,13 +1108,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       const ry = (guideRect.top - stageRect.top) / stageRect.height;
       const rw = guideRect.width / stageRect.width;
       const rh = guideRect.height / stageRect.height;
+      const effRx = mirrorPreview ? 1 - rx - rw : rx;
 
       const inset = (calib.cardInsetPct || 0) + (calib.sleeveMode ? 0.024 : 0);
       const rawW = rw * visW;
       const rawH = rh * visH;
       const dx = rawW * inset;
       const dy = rawH * inset;
-      const cardX = Math.max(0, Math.min(srcW - 32, Math.round(visX + rx * visW + dx)));
+      const cardX = Math.max(0, Math.min(srcW - 32, Math.round(visX + effRx * visW + dx)));
       const cardY = Math.max(0, Math.min(srcH - 32, Math.round(visY + ry * visH + dy)));
       const cardW = Math.max(32, Math.min(srcW - cardX, Math.round(rawW - dx * 2)));
       const cardH = Math.max(32, Math.min(srcH - cardY, Math.round(rawH - dy * 2)));
@@ -1055,8 +1131,141 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         confidence: 1,
       };
     },
+    [mirrorPreview]
+  );
+
+  // Direct touch/mouse drag & 4-corner resize for the golden card bounding box
+  const handleGuidePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLElement>, dragMode: 'move' | 'nw' | 'ne' | 'sw' | 'se') => {
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      const stage = videoStageRef.current;
+      const guide = guideFrameRef.current;
+      if (!stage || !guide) return;
+      e.stopPropagation();
+
+      const stageRect = stage.getBoundingClientRect();
+      const guideRect = guide.getBoundingClientRect();
+      if (stageRect.width < 40 || stageRect.height < 40) return;
+
+      const startBox = guideBoxRef.current || {
+        x: (guideRect.left - stageRect.left) / stageRect.width,
+        y: (guideRect.top - stageRect.top) / stageRect.height,
+        w: guideRect.width / stageRect.width,
+        h: guideRect.height / stageRect.height,
+      };
+
+      guideDragRef.current = {
+        mode: dragMode,
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        stageW: stageRect.width,
+        stageH: stageRect.height,
+        startBox,
+        moved: dragMode !== 'move',
+      };
+
+      if (dragMode !== 'move') {
+        setCropEditMode(true);
+      }
+
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore if unsupported
+      }
+    },
     []
   );
+
+  const handleGuidePointerMove = useCallback((e: React.PointerEvent<HTMLElement>) => {
+    const drag = guideDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+
+    const dxPx = e.clientX - drag.startClientX;
+    const dyPx = e.clientY - drag.startClientY;
+    if (!drag.moved) {
+      if (Math.hypot(dxPx, dyPx) < 6) return;
+      drag.moved = true;
+      setCropEditMode(true);
+    }
+
+    const dx = dxPx / drag.stageW;
+    const dy = dyPx / drag.stageH;
+    const minW = 0.16;
+    const minH = 0.16;
+    const pad = 0.01;
+    let { x, y, w, h } = drag.startBox;
+
+    if (drag.mode === 'move') {
+      x = Math.max(pad, Math.min(1 - pad - w, x + dx));
+      y = Math.max(pad, Math.min(1 - pad - h, y + dy));
+    } else {
+      const right = x + w;
+      const bottom = y + h;
+      if (drag.mode === 'nw' || drag.mode === 'sw') {
+        const nextX = Math.max(pad, Math.min(right - minW, x + dx));
+        w = right - nextX;
+        x = nextX;
+      } else {
+        w = Math.max(minW, Math.min(1 - pad - x, w + dx));
+      }
+      if (drag.mode === 'nw' || drag.mode === 'ne') {
+        const nextY = Math.max(pad, Math.min(bottom - minH, y + dy));
+        h = bottom - nextY;
+        y = nextY;
+      } else {
+        h = Math.max(minH, Math.min(1 - pad - y, h + dy));
+      }
+    }
+
+    const nextBox = {
+      x: Math.round(x * 1000) / 1000,
+      y: Math.round(y * 1000) / 1000,
+      w: Math.round(w * 1000) / 1000,
+      h: Math.round(h * 1000) / 1000,
+    };
+    guideBoxRef.current = nextBox;
+    setGuideBox(nextBox);
+  }, []);
+
+  const handleGuidePointerUp = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      const drag = guideDragRef.current;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      guideDragRef.current = null;
+      setCropEditMode(false);
+      try {
+        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+
+      if (drag.moved) {
+        dragSuppressClickAtRef.current = Date.now();
+        if (guideBoxRef.current) {
+          saveGuideBoxForCamera(selectedDeviceId || 'default', guideBoxRef.current);
+        }
+        // Make sure scanning follows this moved/resized frame rather than legacy custom/auto crop
+        if (calibRef.current.autoDetectCard || calibRef.current.customCardBox) {
+          updateCalibration({ autoDetectCard: false, customCardBox: null });
+        }
+      }
+    },
+    [saveGuideBoxForCamera, selectedDeviceId, updateCalibration]
+  );
+
+  const resetGuideBox = useCallback(() => {
+    setGuideBox(null);
+    guideBoxRef.current = null;
+    saveGuideBoxForCamera(selectedDeviceId || 'default', null);
+    if (calibRef.current.customCardBox) {
+      updateCalibration({ customCardBox: null });
+    }
+  }, [saveGuideBoxForCamera, selectedDeviceId, updateCalibration]);
 
   // Track exact rendered video rectangle inside `videoStageRef` (object-cover) for tap-to-focus mapping
   const recomputeVideoDrawRect = useCallback(() => {
@@ -1246,14 +1455,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           setDeckLastVerdict({
             status: 'exact',
             card: scannedCard,
-            message: `Verified in ${targetNoun}! (${nextCount}/${exactEntry.quantity} â€” exact printing)`,
+            message: `Verified in ${targetNoun}! (${nextCount}/${exactEntry.quantity} — exact printing)`,
           });
           playAuditPing('exact');
         } else {
           setDeckLastVerdict({
             status: 'already-checked',
             card: scannedCard,
-            message: `Already verified (${prevChecked}/${exactEntry.quantity}) â€” possible extra copy`,
+            message: `Already verified (${prevChecked}/${exactEntry.quantity}) — possible extra copy`,
           });
           playAuditPing('already-checked');
         }
@@ -1282,7 +1491,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           setDeckLastVerdict({
             status: 'already-checked',
             card: scannedCard,
-            message: `Already verified (${prevChecked}/${nameEntry.quantity}) â€” alt printing ${scannedCard.setCode} #${scannedCard.collectorNumber}`,
+            message: `Already verified (${prevChecked}/${nameEntry.quantity}) — alt printing ${scannedCard.setCode} #${scannedCard.collectorNumber}`,
           });
           playAuditPing('already-checked');
         }
@@ -1604,12 +1813,12 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       setScanning(true);
       if (!fromAuto) setScanFeedback(null);
       try {
-        // Exact golden card-guide frame crop by default (0ms, zero jitter!), or Auto-Crop / Custom Crop if enabled
-        const guideBox =
-          !fullImageMode && !calibration.customCardBox && !calibration.autoDetectCard
+        // Exact golden card-guide frame crop by default (0ms, zero jitter!), or Auto-Crop if explicitly enabled
+        const guideBoxCrop =
+          !fullImageMode && !calibration.autoDetectCard
             ? getVisibleGuideBox(source, calibration)
             : null;
-        const rawBaseBox = guideBox || detectCardBounds(source, fullImageMode, calibration);
+        const rawBaseBox = guideBoxCrop || detectCardBounds(source, fullImageMode, calibration);
         const isRawAuto =
           rawBaseBox.method === 'auto-lock' ||
           rawBaseBox.method === 'auto-edge' ||
@@ -1759,14 +1968,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               if (!fullImageMode) updateStackScale(topHit.matchedScale);
               return finalizeAcceptedCard(
                 topHit.card,
-                `Instant Visual (${topHit.similarityPct}% â€¢ ${cardSig?.colorProfile.frameLabel || 'Auto'} â€¢ +${marginPct.toFixed(1)}%)`,
+                `Instant Visual (${topHit.similarityPct}% • ${cardSig?.colorProfile.frameLabel || 'Auto'} • +${marginPct.toFixed(1)}%)`,
                 auditMatches.map((m) => ({
                   card: m.card,
                   reason: `Deck Visual ${m.similarityPct}%`,
                   artScore: m.similarityPct,
                 })),
                 `[Instant Deck Visual ${box.method}] ${topHit.card.name}`,
-                `${topHit.card.setCode} #${topHit.card.collectorNumber} â€¢ Sim ${topHit.similarityPct}% (d=${topHit.hammingDistance}/768)`,
+                `${topHit.card.setCode} #${topHit.card.collectorNumber} • Sim ${topHit.similarityPct}% (d=${topHit.hammingDistance}/768)`,
                 true
               );
             }
@@ -1804,14 +2013,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               if (!fullImageMode) updateStackScale(topHit.matchedScale);
               return finalizeAcceptedCard(
                 topHit.card,
-                `Visual + Color (${topHit.similarityPct}% â€¢ ${cardSig?.colorProfile.frameLabel || 'Auto'} â€¢ +${marginPct.toFixed(1)}%)`,
+                `Visual + Color (${topHit.similarityPct}% • ${cardSig?.colorProfile.frameLabel || 'Auto'} • +${marginPct.toFixed(1)}%)`,
                 dbMatches.map((m) => ({
                   card: m.card,
                   reason: `Moss pHash ${m.similarityPct}%`,
                   artScore: m.similarityPct,
                 })),
                 `[Moss pHash ${box.method}] ${topHit.card.name}`,
-                `${topHit.card.setCode} #${topHit.card.collectorNumber} â€¢ Sim ${topHit.similarityPct}% (d=${topHit.hammingDistance}/768)`,
+                `${topHit.card.setCode} #${topHit.card.collectorNumber} • Sim ${topHit.similarityPct}% (d=${topHit.hammingDistance}/768)`,
                 topHit.similarityPct >= 78
               );
             }
@@ -1821,7 +2030,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         // Stage 1: Sequential live-calibrated OCR (fallback when card is not yet in local Visual DB)
         if (!workerRef.current) {
           if (!fromAuto) {
-            setScanFeedback('OCR engine is still loading â€” wait a moment or pre-index your deck/set.');
+            setScanFeedback('OCR engine is still loading — wait a moment or pre-index your deck/set.');
           }
           return 'unclear';
         }
@@ -1839,7 +2048,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           return 'unclear';
         }
 
-        // Stage 1.5 (Local Audit Title + Visual Shortcut â€” zero Scryfall latency!)
+        // Stage 1.5 (Local Audit Title + Visual Shortcut — zero Scryfall latency!)
         if (isDeckValidateMode && cleanTitleAlnum.length >= 3 && deckMainEntries.length > 0) {
           const titleScored = auditUniqueCards
             .map((card) => ({
@@ -1885,7 +2094,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               return finalizeAcceptedCard(
                 bestLocal,
                 bestLocalVisual !== undefined
-                  ? `Local Title + Visual (${Math.round(topTitle.titleSim * 100)}% name â€¢ ${bestLocalVisual}% art)`
+                  ? `Local Title + Visual (${Math.round(topTitle.titleSim * 100)}% name • ${bestLocalVisual}% art)`
                   : `Local Title Match (${Math.round(topTitle.titleSim * 100)}%)`,
                 sameNameGroup.map((x) => ({
                   card: x.card,
@@ -1941,7 +2150,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             rankedTopScore = ranked[0].artScore;
             finalReason =
               ranked[0].artScore !== undefined
-                ? `Visual + OCR (${ranked[0].artScore}%) â€¢ ${ranked[0].card.setCode} #${ranked[0].card.collectorNumber}`
+                ? `Visual + OCR (${ranked[0].artScore}%) • ${ranked[0].card.setCode} #${ranked[0].card.collectorNumber}`
                 : ranked[0].reason;
           }
         }
@@ -2124,15 +2333,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
       tickCount++;
       const calib = calibRef.current;
-      // Always sample the motion gate on the exact visible golden card guide (or custom crop) so it's 100% stable!
-      if (!cachedBaseBox || tickCount % 8 === 1 || calib.customCardBox) {
-        cachedBaseBox =
-          (!calib.customCardBox ? getVisibleGuideBox(video, calib) : null) ||
-          detectCardBounds(video, false, {
-            ...calib,
-            autoDetectCard: false,
-          });
-      }
+      // Always sample the motion gate on the exact visible golden card guide so moving/resizing updates immediately!
+      cachedBaseBox =
+        getVisibleGuideBox(video, calib) ||
+        cachedBaseBox ||
+        detectCardBounds(video, false, {
+          ...calib,
+          autoDetectCard: false,
+        });
       const box = scaleCardBox(cachedBaseBox, stackScaleRef.current);
       const thumb = sampleCardMotionThumb(video, box.cardX, box.cardY, box.cardW, box.cardH);
       if (!thumb) return;
@@ -2430,7 +2638,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         const video = videoRef.current;
         if (video && video.videoWidth && video.videoHeight) {
           const baseBox =
-            (!calibRef.current.customCardBox ? getVisibleGuideBox(video, calibRef.current) : null) ||
+            getVisibleGuideBox(video, calibRef.current) ||
             detectCardBounds(video, false, { ...calibRef.current, autoDetectCard: false });
           const box = scaleCardBox(baseBox, stackScaleRef.current);
           const snap = sampleCardMotionThumb(video, box.cardX, box.cardY, box.cardW, box.cardH);
@@ -2608,7 +2816,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         setBestMatch(mapped[0].card);
         setBestReason(
           mapped[0].artScore !== undefined
-            ? `Visual match (${mapped[0].artScore}%) â€¢ ${mapped[0].card.setCode} #${mapped[0].card.collectorNumber}`
+            ? `Visual match (${mapped[0].artScore}%) • ${mapped[0].card.setCode} #${mapped[0].card.collectorNumber}`
             : `Matched ${mapped[0].card.setCode} #${mapped[0].card.collectorNumber}`
         );
       }
@@ -2788,21 +2996,104 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           />
         )}
 
-        {/* CENTERED MANABOX-STYLE ROUNDED GOLDEN MTG CARD GUIDE FRAME */}
+        {/* MOVABLE & RESIZABLE GOLDEN MTG CARD BOUNDING BOX */}
         {mode === 'camera' && !cameraError && (
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center pb-[152px] pt-[56px] px-8">
+          <div
+            className={
+              guideBox
+                ? 'pointer-events-none absolute inset-0 z-10'
+                : 'pointer-events-none absolute inset-0 z-10 flex items-center justify-center pb-[152px] pt-[56px] px-8'
+            }
+          >
             <div
               ref={guideFrameRef}
-              className={`relative aspect-[488/680] h-full max-h-[54dvh] max-w-[78vw] rounded-[18px] border-[3.5px] transition-colors duration-200 ${
-                bestMatchValueHit
-                  ? 'border-[#fde047] shadow-[0_0_32px_rgba(253,224,71,0.75)]'
-                  : bestMatch && awaitingConfirm
-                    ? 'border-[#4ade80] shadow-[0_0_24px_rgba(74,222,128,0.5)]'
-                    : 'border-[#f5a623] shadow-[0_0_22px_rgba(245,166,35,0.32)]'
+              onPointerDown={(e) => handleGuidePointerDown(e, 'move')}
+              onPointerMove={handleGuidePointerMove}
+              onPointerUp={handleGuidePointerUp}
+              onPointerCancel={handleGuidePointerUp}
+              style={
+                guideBox
+                  ? {
+                      position: 'absolute',
+                      left: `${guideBox.x * 100}%`,
+                      top: `${guideBox.y * 100}%`,
+                      width: `${guideBox.w * 100}%`,
+                      height: `${guideBox.h * 100}%`,
+                    }
+                  : undefined
+              }
+              className={`pointer-events-auto touch-none relative rounded-[18px] border-[3.5px] transition-colors duration-150 ${
+                guideBox ? '' : 'aspect-[488/680] h-full max-h-[54dvh] max-w-[78vw]'
+              } ${
+                cropEditMode
+                  ? 'cursor-grabbing border-[#ffe066] shadow-[0_0_28px_rgba(255,224,102,0.75)] bg-[#f5a623]/10'
+                  : bestMatchValueHit
+                    ? 'cursor-grab border-[#fde047] shadow-[0_0_32px_rgba(253,224,71,0.75)]'
+                    : bestMatch && awaitingConfirm
+                      ? 'cursor-grab border-[#4ade80] shadow-[0_0_24px_rgba(74,222,128,0.5)]'
+                      : 'cursor-grab border-[#f5a623] shadow-[0_0_22px_rgba(245,166,35,0.32)]'
               }`}
             >
+              {/* Floating Reset Box pill when box has been moved or resized */}
+              {guideBox && (
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    resetGuideBox();
+                  }}
+                  title="Reset bounding box to center"
+                  className="absolute -top-8 left-1/2 -translate-x-1/2 px-2.5 py-0.5 rounded-full bg-black/75 hover:bg-black/90 border border-[#f5a623]/70 text-[10px] font-arena font-bold text-[#fde68a] whitespace-nowrap cursor-pointer shadow-lg"
+                >
+                  Reset Box
+                </button>
+              )}
+
+              {/* 4 Corner Resize Handles (generous 36px touch targets + crisp gold brackets) */}
+              <div
+                onPointerDown={(e) => handleGuidePointerDown(e, 'nw')}
+                onPointerMove={handleGuidePointerMove}
+                onPointerUp={handleGuidePointerUp}
+                onPointerCancel={handleGuidePointerUp}
+                title="Drag corner to resize"
+                className="touch-none absolute -top-3 -left-3 w-9 h-9 flex items-center justify-center cursor-nwse-resize"
+              >
+                <span className="w-4 h-4 rounded-tl-[7px] border-t-[4px] border-l-[4px] border-[#ffe066] shadow" />
+              </div>
+              <div
+                onPointerDown={(e) => handleGuidePointerDown(e, 'ne')}
+                onPointerMove={handleGuidePointerMove}
+                onPointerUp={handleGuidePointerUp}
+                onPointerCancel={handleGuidePointerUp}
+                title="Drag corner to resize"
+                className="touch-none absolute -top-3 -right-3 w-9 h-9 flex items-center justify-center cursor-nesw-resize"
+              >
+                <span className="w-4 h-4 rounded-tr-[7px] border-t-[4px] border-r-[4px] border-[#ffe066] shadow" />
+              </div>
+              <div
+                onPointerDown={(e) => handleGuidePointerDown(e, 'sw')}
+                onPointerMove={handleGuidePointerMove}
+                onPointerUp={handleGuidePointerUp}
+                onPointerCancel={handleGuidePointerUp}
+                title="Drag corner to resize"
+                className="touch-none absolute -bottom-3 -left-3 w-9 h-9 flex items-center justify-center cursor-nesw-resize"
+              >
+                <span className="w-4 h-4 rounded-bl-[7px] border-b-[4px] border-l-[4px] border-[#ffe066] shadow" />
+              </div>
+              <div
+                onPointerDown={(e) => handleGuidePointerDown(e, 'se')}
+                onPointerMove={handleGuidePointerMove}
+                onPointerUp={handleGuidePointerUp}
+                onPointerCancel={handleGuidePointerUp}
+                title="Drag corner to resize"
+                className="touch-none absolute -bottom-3 -right-3 w-9 h-9 flex items-center justify-center cursor-nwse-resize"
+              >
+                <span className="w-4 h-4 rounded-br-[7px] border-b-[4px] border-r-[4px] border-[#ffe066] shadow" />
+              </div>
+
               {scanning && (
-                <div className="absolute inset-x-3 top-1/2 h-[2px] bg-[#f5a623]/90 shadow-[0_0_12px_#f5a623] animate-pulse" />
+                <div className="pointer-events-none absolute inset-x-3 top-1/2 h-[2px] bg-[#f5a623]/90 shadow-[0_0_12px_#f5a623] animate-pulse" />
               )}
             </div>
           </div>
@@ -2997,11 +3288,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                       {selectedFoil ? 'FOIL' : 'MARKET'}
                     </span>
                     <span className="font-mono-num font-bold text-white text-sm">
-                      {activePrice !== null ? formatUsd(activePrice) : 'â€”'}
+                      {activePrice !== null ? formatUsd(activePrice) : '—'}
                     </span>
                     {bestReason && (
                       <span className="text-[10px] text-white/55 truncate hidden sm:inline">
-                        â€¢ {bestReason}
+                        • {bestReason}
                       </span>
                     )}
                   </div>
@@ -3025,14 +3316,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                   )}
                   <span className="truncate">
                     {scanning
-                      ? 'Recognizing cardâ€¦'
+                      ? 'Recognizing card…'
                       : !ocrReady && !canScanVisualOrOcr
-                        ? 'Loading OCR engineâ€¦'
+                        ? 'Loading OCR engine…'
                         : slingerState === 'moving'
-                          ? 'Hold steadyâ€¦'
+                          ? 'Hold steady…'
                           : slingerState === 'settling'
-                            ? 'Focusingâ€¦'
-                            : 'Line up card in frame â€¢ Tap to focus'}
+                            ? 'Focusing…'
+                            : 'Drag box to move • Corners to resize • Tap to focus'}
                   </span>
                 </div>
                 <button
@@ -3070,7 +3361,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                   : 'text-white/90 hover:bg-white/10'
               }`}
             >
-              {selectedFoil ? 'â˜… Foil' : 'Normal'}
+              {selectedFoil ? '★ Foil' : 'Normal'}
             </button>
 
             {/* Set / Collector # (opens Printings Picker) */}
@@ -3132,7 +3423,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         </div>
       </div>
 
-      {/* SLIM FIXED BOTTOM NAV BAR (MATCHES MANABOX BOTTOM BAR â€” ZERO SCROLL!) */}
+      {/* SLIM FIXED BOTTOM NAV BAR (MATCHES MANABOX BOTTOM BAR — ZERO SCROLL!) */}
       <div className="bg-[#12100d] border-t border-white/10 pb-safe px-2 py-1.5 grid grid-cols-4 gap-1 shrink-0 z-30">
         <button
           type="button"
@@ -3223,7 +3514,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                   : activeSheet === 'settings'
                     ? 'Scanner Settings & Focus'
                     : activeSheet === 'printings'
-                      ? `Select Printing${bestMatch ? ` â€” ${bestMatch.name}` : ''}`
+                      ? `Select Printing${bestMatch ? ` — ${bestMatch.name}` : ''}`
                       : 'Manual Lookup & Photo Upload'}
               </h3>
               <button
@@ -3246,7 +3537,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                       <div className="flex items-center justify-between">
                         <span className="font-arena font-bold text-[#4a2c0c] flex items-center gap-1.5">
                           <ZoomIn className="w-4 h-4 text-[#7a5428]" />
-                          Camera Zoom ({cameraZoom.toFixed(1)}Ã—)
+                          Camera Zoom ({cameraZoom.toFixed(1)}×)
                         </span>
                         <div className="flex gap-1">
                           {[1, 1.5, 2, 2.5]
@@ -3262,7 +3553,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                                     : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f]'
                                 }`}
                               >
-                                {z}Ã—
+                                {z}×
                               </button>
                             ))}
                         </div>
@@ -3277,7 +3568,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                         className="w-full accent-[#7a5428]"
                       />
                       <div className="text-[11px] text-[#5a4325]">
-                        Tip for Galaxy A15 / Android: hold phone ~8&quot; back at <strong>1.5Ã—â€“2Ã— zoom</strong> for razor-sharp focus.
+                        Tip for Galaxy A15 / Android: hold phone ~8&quot; back at <strong>1.5×–2× zoom</strong> for razor-sharp focus.
                       </div>
                     </div>
                   )}
@@ -3393,7 +3684,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                               : 'bg-[#fbf3dc] text-[#4a2c0c] border-[#a9874f]'
                           }`}
                         >
-                          {quickSling ? 'Hands-Free: ON' : 'Tap-to-Add âœ“'}
+                          {quickSling ? 'Hands-Free: ON' : 'Tap-to-Add ✓'}
                         </button>
                       )}
 
@@ -3437,6 +3728,16 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                         Auto-Crop: {calibration.autoDetectCard ? 'ON' : 'OFF'}
                       </button>
                     </div>
+
+                    {guideBox && (
+                      <button
+                        type="button"
+                        onClick={() => resetGuideBox()}
+                        className="w-full py-1.5 px-3 rounded font-arena text-xs font-bold border border-[#a9874f] bg-[#fbf3dc] hover:bg-[#f2e2ba] text-[#4a2c0c] cursor-pointer"
+                      >
+                        Reset Bounding Box to Center
+                      </button>
+                    )}
                   </div>
 
                   {/* Bulk $$$ High-Value Sound Alert */}
@@ -3544,7 +3845,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                         className="arena-btn-primary px-3 py-1.5 text-xs cursor-pointer disabled:opacity-45"
                       >
                         {indexingState
-                          ? `${indexingState.done}/${indexingState.total || 'â€¦'}`
+                          ? `${indexingState.done}/${indexingState.total || '…'}`
                           : 'Index Set'}
                       </button>
                     </div>
@@ -3653,7 +3954,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                                 {cand.setCode} #{cand.collectorNumber}
                               </div>
                               <div className="text-[#2f6e3a] font-mono-num font-bold">
-                                {cand.priceUsd ? formatUsd(cand.priceUsd) : 'â€”'}
+                                {cand.priceUsd ? formatUsd(cand.priceUsd) : '—'}
                               </div>
                             </div>
                           </button>
@@ -3695,7 +3996,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                     className="parch-inset p-3 space-y-2"
                   >
                     <div className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#4a2c0c]">
-                      Exact Printing â€” 2 Bottom-Left Lines
+                      Exact Printing — 2 Bottom-Left Lines
                     </div>
                     <div className="grid grid-cols-2 gap-2">
                       <input
@@ -3814,7 +4115,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                                 className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[#f8d7d0] border border-[#9e2a1e]/60 text-xs"
                               >
                                 <span className="font-semibold truncate">
-                                  Ã—{u.count} {u.card.name} ({u.card.setCode})
+                                  ×{u.count} {u.card.name} ({u.card.setCode})
                                 </span>
                                 <button
                                   type="button"
@@ -3866,7 +4167,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                                       }
                                       className="px-2 py-0.5 rounded bg-[#2f6e3a] text-white text-[10px] font-bold cursor-pointer shrink-0"
                                     >
-                                      {checked >= e.quantity ? 'Undo' : 'Check âœ“'}
+                                      {checked >= e.quantity ? 'Undo' : 'Check ✓'}
                                     </button>
                                   </div>
                                 );
@@ -3920,7 +4221,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                             Queued Cards
                           </div>
                           <div className="font-mono-num text-base font-bold text-[#2a1606]">
-                            {bulkTotalCards} cards â€¢{' '}
+                            {bulkTotalCards} cards •{' '}
                             <span className="text-[#2f6e3a]">{formatUsd(bulkMarketTotal)}</span>
                           </div>
                         </div>
@@ -3975,7 +4276,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                                 )}
                                 <span className="font-semibold truncate">
                                   {it.card.name}
-                                  {it.isFoil ? ' â˜…' : ''}
+                                  {it.isFoil ? ' ★' : ''}
                                 </span>
                                 <span className="text-[10px] font-mono-num text-[#5a4325] shrink-0">
                                   {it.card.setCode}
@@ -4051,7 +4352,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                           >
                             <span className="font-semibold truncate">
                               {s.card.name}
-                              {s.isFoil ? ' â˜… Foil' : ''} ({s.card.setCode})
+                              {s.isFoil ? ' ★ Foil' : ''} ({s.card.setCode})
                             </span>
                             <span className="text-[11px] font-mono-num text-[#5a4325]">
                               {s.time}
