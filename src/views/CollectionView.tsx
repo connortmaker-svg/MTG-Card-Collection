@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Layers,
   Plus,
@@ -74,6 +74,171 @@ interface CollectionViewProps {
   onExportBackup: () => void;
   onImportBackupFile: (file: File) => void;
 }
+
+interface CollectionGridTileProps {
+  entry: CollectionEntry;
+  sellSelectMode: boolean;
+  isSelectedToSell: boolean;
+  onToggleSellSelect: (cardId: string) => void;
+  onInspectCard: (card: CardData, tab?: 'details' | 'printings') => void;
+  onAdjustEntry: (card: CardData, deltaNonFoil: number, deltaFoil: number) => void;
+  onRequestCardByCardAdd: (card: CardData, isFoil: boolean) => void;
+}
+
+const CollectionGridTile = memo<CollectionGridTileProps>(
+  ({
+    entry,
+    sellSelectMode,
+    isSelectedToSell,
+    onToggleSellSelect,
+    onInspectCard,
+    onAdjustEntry,
+    onRequestCardByCardAdd,
+  }) => {
+    const c = entry.card;
+    const hasFoilOnly = entry.quantity === 0 && entry.foilQuantity > 0;
+    const special = getCardSpecialTag(c);
+    const avgPaid = getEntryAvgPaid(entry);
+    const totalPaid = getEntryTotalPaid(entry);
+    const showPaid = avgPaid !== null && totalPaid !== null;
+    const diffTotal = showPaid
+      ? entry.quantity * (c.priceUsd || 0) +
+        entry.foilQuantity * (c.priceUsdFoil ?? c.priceUsd ?? 0) -
+        totalPaid
+      : 0;
+    const varied = showPaid ? hasVariedCopyPrices(entry) : false;
+
+    return (
+      <div className="flex flex-col gap-1.5 group card-tile-opt">
+        <div
+          onClick={() => {
+            if (sellSelectMode) {
+              onToggleSellSelect(c.id);
+            } else {
+              onInspectCard(c, 'details');
+            }
+          }}
+          className={`mtg-card-frame relative rounded-[11px] overflow-hidden aspect-[488/680] bg-[#140c06] border cursor-pointer shadow-md ${
+            isSelectedToSell
+              ? 'border-[#f3dc8f] ring-2 ring-[#f3dc8f]'
+              : hasFoilOnly
+                ? 'border-[#f3dc8f] foil-shimmer'
+                : 'border-[#6e5018]'
+          }`}
+        >
+          {(c.imageNormal || c.imageSmall) && (
+            <img
+              src={c.imageNormal || c.imageSmall}
+              alt={c.name}
+              loading="lazy"
+              decoding="async"
+              className="w-full h-full object-cover"
+            />
+          )}
+
+          {isSelectedToSell && (
+            <span className="absolute bottom-1.5 left-1.5 px-2 py-0.5 text-[10px] font-arena font-bold uppercase rounded-[2px] bg-[#c9a24a] text-[#2a1c0d] border border-[#5a4012] shadow flex items-center gap-1">
+              <Check className="w-3 h-3" /> SELL
+            </span>
+          )}
+
+          {special && (
+            <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 text-[9px] font-bold uppercase rounded-[2px] bg-[#1d3c5c]/95 text-[#e8f4ff] border border-[#9cc7ea]">
+              {special}
+            </span>
+          )}
+
+          <div className="absolute top-1.5 right-1.5 flex flex-col gap-1 items-end">
+            {entry.quantity > 0 && (
+              <span className="px-2 py-0.5 text-[11px] font-mono-num font-bold rounded-[2px] bg-[#1f130a]/95 text-[#f0e4c6] border border-[#c9a24a] shadow">
+                ×{entry.quantity}
+              </span>
+            )}
+            {entry.foilQuantity > 0 && (
+              <span className="px-2 py-0.5 text-[11px] font-mono-num font-bold rounded-[2px] bg-[#c9a24a] text-[#2a1c0d] border border-[#5a4012] shadow flex items-center gap-0.5">
+                <Sparkles className="w-2.5 h-2.5" />
+                {entry.foilQuantity}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Card info + inline +/- */}
+        <div className="rounded-[3px] bg-[#1f130a]/92 border border-[#6e5018] p-2 space-y-1.5 shadow">
+          <div className="flex items-center justify-between gap-1 text-[11px] font-mono-num">
+            <span className="font-bold text-[#f3dc8f] truncate">
+              {c.setCode} #{c.collectorNumber}
+            </span>
+            <span className="text-[#a3f0ae] font-semibold shrink-0" title="Market price (each)">
+              {formatUsd(hasFoilOnly ? c.priceUsdFoil ?? c.priceUsd : c.priceUsd)}
+            </span>
+          </div>
+
+          {showPaid && (
+            <div className="flex items-center justify-between gap-1 text-[10px] font-mono-num border-t border-[#6e5018]/45 pt-1">
+              <span className="text-[#e0cba0]">
+                {varied ? 'Avg ' : 'Paid '}
+                {formatUsd(avgPaid)}
+              </span>
+              <span
+                className={`font-bold ${
+                  diffTotal >= 0 ? 'text-[#8ee69c]' : 'text-[#f2998e]'
+                }`}
+              >
+                {diffTotal >= 0 ? '+' : '-'}
+                {formatUsd(Math.abs(diffTotal))}
+              </span>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-1 text-[10px]">
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => onAdjustEntry(c, -1, 0)}
+                disabled={entry.quantity <= 0}
+                className="w-5 h-5 rounded-[2px] bg-[#3b2413] hover:bg-[#5c3a1c] disabled:opacity-30 text-[#f0e4c6] flex items-center justify-center cursor-pointer"
+                title="Remove 1 Non-Foil"
+              >
+                <Minus className="w-3 h-3" />
+              </button>
+              <span className="min-w-[18px] text-center font-mono-num font-bold text-[#f0e4c6]">
+                {entry.quantity}
+              </span>
+              <button
+                onClick={() => onRequestCardByCardAdd(c, false)}
+                className="w-5 h-5 rounded-[2px] bg-[#2f6e3a] hover:bg-[#3f8b4c] text-white flex items-center justify-center cursor-pointer"
+                title="Add 1 Non-Foil (set paid price for this copy)"
+              >
+                <Plus className="w-3 h-3" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => onAdjustEntry(c, 0, -1)}
+                disabled={entry.foilQuantity <= 0}
+                className="w-5 h-5 rounded-[2px] bg-[#3b2413] hover:bg-[#5c3a1c] disabled:opacity-30 text-[#f0e4c6] flex items-center justify-center cursor-pointer"
+                title="Remove 1 Foil"
+              >
+                <Minus className="w-3 h-3" />
+              </button>
+              <span className="min-w-[20px] text-center font-mono-num font-bold text-[#f3dc8f]">
+                ★{entry.foilQuantity}
+              </span>
+              <button
+                onClick={() => onRequestCardByCardAdd(c, true)}
+                className="w-5 h-5 rounded-[2px] bg-[#c9a24a] hover:bg-[#dfba62] text-[#2a1c0d] flex items-center justify-center cursor-pointer"
+                title="Add 1 Foil (set paid price for this copy)"
+              >
+                <Plus className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+);
 
 export const CollectionView: React.FC<CollectionViewProps> = ({
   collection,
@@ -154,14 +319,14 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
 
   const getSpareCount = (entry: CollectionEntry) => looseByCardId.get(entry.card.id) || 0;
 
-  const toggleSellSelect = (cardId: string) => {
+  const toggleSellSelect = useCallback((cardId: string) => {
     setSellSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(cardId)) next.delete(cardId);
       else next.add(cardId);
       return next;
     });
-  };
+  }, []);
 
   // Dynamic Quick-Add Drawer
   const [quickAddOpen, setQuickAddOpen] = useState(false);
@@ -214,7 +379,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
 
   const entries = useMemo(() => Object.values(collection), [collection]);
   const deferredFilters = useDeferredValue(filters);
-  const PAGE_STEP = 120;
+  const PAGE_STEP = 48;
   const [visibleCount, setVisibleCount] = useState(PAGE_STEP);
   const loadMoreRef = useRef<HTMLDivElement>(null);
 
@@ -366,26 +531,34 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
     return () => obs.disconnect();
   }, [hasMoreEntries, filteredEntries.length]);
 
-  const adjustEntry = async (
-    card: CardData,
-    deltaNonFoil: number,
-    deltaFoil: number,
-    addedPaidUsd?: number | null
-  ) => {
-    const existing = collection[card.id];
-    const nextQ = Math.max(0, (existing?.quantity || 0) + deltaNonFoil);
-    const nextF = Math.max(0, (existing?.foilQuantity || 0) + deltaFoil);
-    await onUpdateCollection(
-      card,
-      nextQ,
-      nextF,
-      addedPaidUsd !== undefined ? { addedCopyPriceUsd: addedPaidUsd } : undefined
-    );
-  };
+  const collectionRef = useRef(collection);
+  collectionRef.current = collection;
+  const onUpdateCollectionRef = useRef(onUpdateCollection);
+  onUpdateCollectionRef.current = onUpdateCollection;
 
-  const requestCardByCardAdd = (card: CardData, isFoil: boolean) => {
+  const adjustEntry = useCallback(
+    async (
+      card: CardData,
+      deltaNonFoil: number,
+      deltaFoil: number,
+      addedPaidUsd?: number | null
+    ) => {
+      const existing = collectionRef.current[card.id];
+      const nextQ = Math.max(0, (existing?.quantity || 0) + deltaNonFoil);
+      const nextF = Math.max(0, (existing?.foilQuantity || 0) + deltaFoil);
+      await onUpdateCollectionRef.current(
+        card,
+        nextQ,
+        nextF,
+        addedPaidUsd !== undefined ? { addedCopyPriceUsd: addedPaidUsd } : undefined
+      );
+    },
+    []
+  );
+
+  const requestCardByCardAdd = useCallback((card: CardData, isFoil: boolean) => {
     setPendingPaidAdd({ card, isFoil });
-  };
+  }, []);
 
   const handleBulkSubmit = async () => {
     if (!bulkText.trim()) return;
@@ -1290,151 +1463,18 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
       ) : viewMode === 'grid' ? (
         /* GRAPHICAL BINDER GRID ON WOVEN FELT */
         <div className="felt-table p-4 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
-          {visibleEntries.map((entry) => {
-            const c = entry.card;
-            const hasFoilOnly = entry.quantity === 0 && entry.foilQuantity > 0;
-            const special = getCardSpecialTag(c);
-            const isSelectedToSell = sellSelectedIds.has(c.id);
-            return (
-              <div key={c.id} className="flex flex-col gap-1.5 group card-tile-opt">
-                <div
-                  onClick={() => {
-                    if (sellSelectMode) {
-                      toggleSellSelect(c.id);
-                    } else {
-                      onInspectCard(c, 'details');
-                    }
-                  }}
-                  className={`mtg-card-frame relative rounded-[11px] overflow-hidden aspect-[488/680] bg-[#140c06] border cursor-pointer shadow-lg ${
-                    isSelectedToSell
-                      ? 'border-[#f3dc8f] ring-2 ring-[#f3dc8f]'
-                      : hasFoilOnly
-                        ? 'border-[#f3dc8f] foil-shimmer'
-                        : 'border-[#6e5018]'
-                  }`}
-                >
-                  {c.imageNormal && (
-                    <img
-                      src={c.imageNormal}
-                      alt={c.name}
-                      loading="lazy"
-                      decoding="async"
-                      className="w-full h-full object-cover"
-                    />
-                  )}
-
-                  {isSelectedToSell && (
-                    <span className="absolute bottom-1.5 left-1.5 px-2 py-0.5 text-[10px] font-arena font-bold uppercase rounded-[2px] bg-[#c9a24a] text-[#2a1c0d] border border-[#5a4012] shadow flex items-center gap-1">
-                      <Check className="w-3 h-3" /> SELL
-                    </span>
-                  )}
-
-                  {special && (
-                    <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 text-[9px] font-bold uppercase rounded-[2px] bg-[#1d3c5c]/95 text-[#e8f4ff] border border-[#9cc7ea]">
-                      {special}
-                    </span>
-                  )}
-
-                  <div className="absolute top-1.5 right-1.5 flex flex-col gap-1 items-end">
-                    {entry.quantity > 0 && (
-                      <span className="px-2 py-0.5 text-[11px] font-mono-num font-bold rounded-[2px] bg-[#1f130a]/95 text-[#f0e4c6] border border-[#c9a24a] shadow">
-                        ×{entry.quantity}
-                      </span>
-                    )}
-                    {entry.foilQuantity > 0 && (
-                      <span className="px-2 py-0.5 text-[11px] font-mono-num font-bold rounded-[2px] bg-[#c9a24a] text-[#2a1c0d] border border-[#5a4012] shadow flex items-center gap-0.5">
-                        <Sparkles className="w-2.5 h-2.5" />
-                        {entry.foilQuantity}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                {/* Card info + inline +/- */}
-                <div className="rounded-[3px] bg-[#1f130a]/92 border border-[#6e5018] p-2 space-y-1.5 shadow">
-                  <div className="flex items-center justify-between gap-1 text-[11px] font-mono-num">
-                    <span className="font-bold text-[#f3dc8f] truncate">
-                      {c.setCode} #{c.collectorNumber}
-                    </span>
-                    <span className="text-[#a3f0ae] font-semibold shrink-0" title="Market price (each)">
-                      {formatUsd(hasFoilOnly ? c.priceUsdFoil ?? c.priceUsd : c.priceUsd)}
-                    </span>
-                  </div>
-
-                  {(() => {
-                    const avgPaid = getEntryAvgPaid(entry);
-                    const totalPaid = getEntryTotalPaid(entry);
-                    if (avgPaid === null || totalPaid === null) return null;
-                    const entryMkt =
-                      entry.quantity * (c.priceUsd || 0) +
-                      entry.foilQuantity * (c.priceUsdFoil ?? c.priceUsd ?? 0);
-                    const diffTotal = entryMkt - totalPaid;
-                    const varied = hasVariedCopyPrices(entry);
-                    return (
-                      <div className="flex items-center justify-between gap-1 text-[10px] font-mono-num border-t border-[#6e5018]/45 pt-1">
-                        <span className="text-[#e0cba0]">
-                          {varied ? 'Avg ' : 'Paid '}
-                          {formatUsd(avgPaid)}
-                        </span>
-                        <span
-                          className={`font-bold ${
-                            diffTotal >= 0 ? 'text-[#8ee69c]' : 'text-[#f2998e]'
-                          }`}
-                        >
-                          {diffTotal >= 0 ? '+' : '-'}
-                          {formatUsd(Math.abs(diffTotal))}
-                        </span>
-                      </div>
-                    );
-                  })()}
-
-                  <div className="flex items-center justify-between gap-1 text-[10px]">
-                    <div className="flex items-center gap-1">
-                      <button
-                        onClick={() => adjustEntry(c, -1, 0)}
-                        disabled={entry.quantity <= 0}
-                        className="w-5 h-5 rounded-[2px] bg-[#3b2413] hover:bg-[#5c3a1c] disabled:opacity-30 text-[#f0e4c6] flex items-center justify-center cursor-pointer"
-                        title="Remove 1 Non-Foil"
-                      >
-                        <Minus className="w-3 h-3" />
-                      </button>
-                      <span className="min-w-[18px] text-center font-mono-num font-bold text-[#f0e4c6]">
-                        {entry.quantity}
-                      </span>
-                      <button
-                        onClick={() => requestCardByCardAdd(c, false)}
-                        className="w-5 h-5 rounded-[2px] bg-[#2f6e3a] hover:bg-[#3f8b4c] text-white flex items-center justify-center cursor-pointer"
-                        title="Add 1 Non-Foil (set paid price for this copy)"
-                      >
-                        <Plus className="w-3 h-3" />
-                      </button>
-                    </div>
-
-                    <div className="flex items-center gap-1">
-                      <button
-                        onClick={() => adjustEntry(c, 0, -1)}
-                        disabled={entry.foilQuantity <= 0}
-                        className="w-5 h-5 rounded-[2px] bg-[#3b2413] hover:bg-[#5c3a1c] disabled:opacity-30 text-[#f0e4c6] flex items-center justify-center cursor-pointer"
-                        title="Remove 1 Foil"
-                      >
-                        <Minus className="w-3 h-3" />
-                      </button>
-                      <span className="min-w-[20px] text-center font-mono-num font-bold text-[#f3dc8f]">
-                        ★{entry.foilQuantity}
-                      </span>
-                      <button
-                        onClick={() => requestCardByCardAdd(c, true)}
-                        className="w-5 h-5 rounded-[2px] bg-[#c9a24a] hover:bg-[#dfba62] text-[#2a1c0d] flex items-center justify-center cursor-pointer"
-                        title="Add 1 Foil (set paid price for this copy)"
-                      >
-                        <Plus className="w-3 h-3" />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
+          {visibleEntries.map((entry) => (
+            <CollectionGridTile
+              key={entry.card.id}
+              entry={entry}
+              sellSelectMode={sellSelectMode}
+              isSelectedToSell={sellSelectedIds.has(entry.card.id)}
+              onToggleSellSelect={toggleSellSelect}
+              onInspectCard={onInspectCard}
+              onAdjustEntry={adjustEntry}
+              onRequestCardByCardAdd={requestCardByCardAdd}
+            />
+          ))}
         </div>
       ) : (
         /* PARCHMENT LEDGER TABLE VIEW */

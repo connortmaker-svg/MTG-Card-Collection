@@ -5,6 +5,7 @@ import path from 'path';
 import crypto from 'crypto';
 import zlib from 'zlib';
 import { fileURLToPath } from 'url';
+import { Worker as WorkerThread } from 'worker_threads';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -674,9 +675,19 @@ app.put('/api/vault/collection/:cardId', async (req, res) => {
     if (cardObj?.id) {
       const cached = archidektMetaCache[cardObj.id];
       if (!cached || cached.priceFetchedAt === undefined) {
-        await fetchArchidektMetaForUids([cardObj.id]);
+        // Never block a user's +1/-1 click on an external HTTP call — warm Archidekt price in background!
+        void fetchArchidektMetaForUids([cardObj.id])
+          .then(() => {
+            const liveEntry = vault.collection[cardId];
+            if (liveEntry?.card?.id && archidektMetaCache[liveEntry.card.id]) {
+              applyArchidektPriceToCard(liveEntry.card, archidektMetaCache[liveEntry.card.id]);
+              saveVault(vault);
+            }
+          })
+          .catch(() => {});
+      } else {
+        applyArchidektPriceToCard(cardObj, cached);
       }
-      applyArchidektPriceToCard(cardObj, archidektMetaCache[cardObj.id]);
     }
     vault.collection[cardId] = {
       card: cardObj,
@@ -690,7 +701,8 @@ app.put('/api/vault/collection/:cardId', async (req, res) => {
     };
   }
   saveVault(vault);
-  res.json({ ok: true, entry: vault.collection[cardId] || null, collection: vault.collection });
+  // Delta response (~1.5 KB instead of serializing/gzipping the entire 1.3 MB vault.collection on every +1/-1 click!)
+  res.json({ ok: true, cardId, entry: vault.collection[cardId] || null });
 });
 
 app.post('/api/vault/collection/swap-printing', (req, res) => {
@@ -743,7 +755,7 @@ app.post('/api/vault/collection/swap-printing', (req, res) => {
   }
 
   saveVault(vault);
-  res.json({ ok: true, entry: vault.collection[toCard.id], collection: vault.collection });
+  res.json({ ok: true, fromCardId: fromCardId || null, entry: vault.collection[toCard.id] });
 });
 
 app.post('/api/vault/collection/bulk-add', async (req, res) => {
@@ -986,7 +998,7 @@ app.put('/api/vault/decks/:deckId', (req, res) => {
   };
   vault.decks[idx] = updated;
   saveVault(vault);
-  res.json({ ok: true, deck: updated, decks: vault.decks });
+  res.json({ ok: true, deck: updated });
 });
 
 app.delete('/api/vault/decks/:deckId', (req, res) => {
@@ -3978,16 +3990,99 @@ app.post('/api/decks/optimize-suggestions', async (req, res) => {
 });
 
 // =========================================================================
-// BATTLE ARENA (BROWSER-NATIVE IRONSMITH WEBASSEMBLY — ZERO JAVA / SIDECAR)
+// BATTLE ARENA (SERVER-SIDE IRONSMITH WORKER THREAD — 0 MB CLIENT WASM!)
 // =========================================================================
 const ARENA_WEB_DIR = path.join(ROOT_DIR, 'arena', 'web');
 const ARENA_VENDOR_DIR = path.join(ARENA_WEB_DIR, 'vendor', 'ironsmith');
 const ARENA_WASM_FILE = path.join(ARENA_VENDOR_DIR, 'engine_bg.wasm');
 const ARENA_WASM_GZ_FILE = path.join(ARENA_VENDOR_DIR, 'engine_bg.wasm.gz');
 const ARENA_VERSION_FILE = path.join(ARENA_VENDOR_DIR, '.version');
+const ARENA_WORKER_SCRIPT = path.join(__dirname, 'arenaWorker.mjs');
 
-app.get('/api/arena/status', (_req, res) => {
-  const ready = fs.existsSync(ARENA_WASM_FILE);
+let arenaWorker = null;
+let arenaWorkerReadyPromise = null;
+let arenaReqSeq = 0;
+const arenaPendingReqs = new Map();
+
+function isArenaEngineInstalled() {
+  return (
+    fs.existsSync(ARENA_WORKER_SCRIPT) &&
+    (fs.existsSync(ARENA_WASM_FILE) || fs.existsSync(ARENA_WASM_GZ_FILE))
+  );
+}
+
+function resetArenaWorker(reason) {
+  for (const [, p] of arenaPendingReqs) {
+    p.reject(new Error(reason || 'Arena worker restarted'));
+  }
+  arenaPendingReqs.clear();
+  arenaWorker = null;
+  arenaWorkerReadyPromise = null;
+}
+
+function ensureArenaWorker() {
+  if (!isArenaEngineInstalled()) {
+    return Promise.reject(new Error('Battle Arena engine not installed. Run "npm run arena:setup" on the server.'));
+  }
+  if (arenaWorkerReadyPromise) return arenaWorkerReadyPromise;
+
+  arenaWorkerReadyPromise = new Promise((resolve, reject) => {
+    try {
+      const w = new WorkerThread(ARENA_WORKER_SCRIPT, {
+        workerData: { port: PORT, arenaWebDir: ARENA_WEB_DIR },
+        execArgv: [],
+      });
+      arenaWorker = w;
+      let booted = false;
+
+      w.on('message', (msg) => {
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.kind === 'ready') {
+          booted = true;
+          resolve(w);
+          return;
+        }
+        const pending = arenaPendingReqs.get(msg.id);
+        if (pending) {
+          arenaPendingReqs.delete(msg.id);
+          pending.resolve(msg.res);
+        }
+      });
+
+      w.on('error', (err) => {
+        console.error('[ArenaWorker] Error:', err);
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!booted) reject(new Error(msg));
+        resetArenaWorker(msg);
+      });
+
+      w.on('exit', (code) => {
+        if (code !== 0) {
+          console.error(`[ArenaWorker] Exited with code ${code}`);
+        }
+        if (!booted) reject(new Error(`Arena worker exited with code ${code}`));
+        resetArenaWorker(`Arena worker exited (${code})`);
+      });
+    } catch (err) {
+      resetArenaWorker(err instanceof Error ? err.message : String(err));
+      reject(err);
+    }
+  });
+
+  return arenaWorkerReadyPromise;
+}
+
+async function callArenaWorker(reqPayload, siteUrl) {
+  const w = await ensureArenaWorker();
+  const id = ++arenaReqSeq;
+  return new Promise((resolve, reject) => {
+    arenaPendingReqs.set(id, { resolve, reject });
+    w.postMessage({ id, req: reqPayload, siteUrl });
+  });
+}
+
+app.get('/api/arena/status', (req, res) => {
+  const ready = isArenaEngineInstalled();
   let version = '1.0.4';
   if (ready && fs.existsSync(ARENA_VERSION_FILE)) {
     try {
@@ -3996,12 +4091,79 @@ app.get('/api/arena/status', (_req, res) => {
       // ignore version read error
     }
   }
+  // Pre-warm the server-side Arena worker in the background when user opens the Arena tab (~375ms)
+  if (ready && String(req.query.warm || '') === '1') {
+    void ensureArenaWorker().catch(() => {});
+  }
   return res.json({
     ok: true,
     ready,
-    engine: 'ironsmith-wasm',
+    engine: 'ironsmith-server',
+    mode: 'server',
+    workerWarm: Boolean(arenaWorker),
     version,
     arenaUrl: '/arena/',
+  });
+});
+
+// Server-side Battle Arena HTTP+JSON API proxy -> dedicated Node worker thread (keeps Express 100% responsive!)
+app.all(/^\/api\/arena\/engine(\/.*)?$/, async (req, res) => {
+  try {
+    const subPath = req.path.replace(/^\/api\/arena\/engine/, '') || '/';
+    const headers = {};
+    for (const [k, v] of Object.entries(req.headers || {})) {
+      if (typeof v === 'string') headers[k.toLowerCase()] = v;
+      else if (Array.isArray(v)) headers[k.toLowerCase()] = v.join(', ');
+    }
+    const query = {};
+    for (const [k, v] of Object.entries(req.query || {})) {
+      if (typeof v === 'string') query[k] = v;
+      else if (Array.isArray(v) && typeof v[0] === 'string') query[k] = v[0];
+    }
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.get('host') || `localhost:${PORT}`).split(',')[0].trim();
+    const siteUrl = `${proto}://${host}/arena`;
+
+    const out = await callArenaWorker(
+      {
+        method: req.method.toUpperCase(),
+        path: subPath,
+        query,
+        headers,
+        body: req.method === 'GET' || req.method === 'HEAD' ? null : req.body ?? null,
+      },
+      siteUrl
+    );
+
+    const status = Number(out?.status) || 200;
+    if (out?.headers && typeof out.headers === 'object') {
+      for (const [hk, hv] of Object.entries(out.headers)) {
+        if (hv != null) res.setHeader(hk, String(hv));
+      }
+    }
+    if (status === 302 && out?.headers?.Location) {
+      return res.redirect(302, String(out.headers.Location));
+    }
+    if (status === 204) {
+      return res.status(204).end();
+    }
+    if (out?.type) {
+      res.setHeader('Content-Type', String(out.type));
+      return res.status(status).send(out.body ?? '');
+    }
+    return res.status(status).json(out?.body ?? {});
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Server Arena engine error' });
+  }
+});
+
+// Dynamic /arena/config.json: tells shim.js to run Battle Arena on the server (0 MB browser WASM!)
+app.get('/arena/config.json', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-cache');
+  res.json({
+    server_mode: isArenaEngineInstalled(),
+    server_api_base: '/api/arena/engine',
+    enable_p2p: false,
   });
 });
 

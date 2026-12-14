@@ -78,26 +78,22 @@ body::before {
 /* Signature MTG Agent Arena Parchment Panel */
 .arena-panel {
   color: var(--ink);
-  background: radial-gradient(ellipse at 30% 20%, #f6ebd1, var(--parch) 55%, var(--parch2));
+  background: linear-gradient(160deg, #f6ebd1 0%, var(--parch) 55%, var(--parch2) 100%);
   border: 1px solid #5c4318;
   outline: 1px solid var(--gilt);
   outline-offset: -5px;
   border-radius: 3px;
-  box-shadow:
-    0 8px 24px rgba(0, 0, 0, 0.52),
-    inset 0 0 28px rgba(120, 80, 30, 0.22);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
 }
 
 .arena-panel-gold {
   color: var(--ink);
-  background: radial-gradient(ellipse at 25% 15%, #fff7df, var(--parch) 52%, var(--parch2));
+  background: linear-gradient(160deg, #fff7df 0%, var(--parch) 52%, var(--parch2) 100%);
   border: 1px solid #4a3410;
   outline: 1px solid var(--gilt);
   outline-offset: -5px;
   border-radius: 3px;
-  box-shadow:
-    0 10px 28px rgba(0, 0, 0, 0.6),
-    inset 0 0 30px rgba(120, 80, 30, 0.25);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.52);
 }
 
 /* Signature Forest-Green Tabletop Felt Canvas (GPU-lightweight for smooth 60fps+ scrolling) */
@@ -106,13 +102,15 @@ body::before {
   background: radial-gradient(ellipse at 50% 35%, var(--felt-hi) 0%, var(--felt) 58%, var(--felt-lo) 100%);
   border: 2px solid var(--gilt-lo);
   border-radius: 4px;
-  box-shadow: inset 0 0 22px rgba(0, 0, 0, 0.55), 0 4px 14px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
   contain: layout style;
 }
 
-/* Paint/layout containment for large card grids */
+/* Paint/layout containment + off-screen skipping for large card grids (huge 60fps scroll win!) */
 .card-tile-opt {
   contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: 230px 380px;
 }
 
 /* Carved Walnut Wood Bar / Header */

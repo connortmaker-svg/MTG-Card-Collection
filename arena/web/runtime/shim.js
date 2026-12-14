@@ -22,29 +22,36 @@
   /** The address other people open: config.json's public_url, else this page's own address. */
   const siteUrl = () => String(config.public_url || new URL(".", location.href).href).replace(/\/+$/, "");
 
-  // ------------------------------------------------------------------------------------------ the local arena
-  const worker = new Worker(new URL("worker.js", here), { type: "module", credentials: "same-origin" });
+  // ------------------------------------------------------------------------------------------ the local arena (lazy; skipped in server_mode!)
+  let worker = null;
   const waiting = new Map();
-  let seq = 0, readyResolve, workerFailed = null;
-  const ready = new Promise((r) => (readyResolve = r));
-  worker.onmessage = (e) => {
-    const m = e.data || {};
-    if (m.kind === "ready") readyResolve();
-    else if (m.kind === "res") { const w = waiting.get(m.id); waiting.delete(m.id); w?.(m.res); }
+  let seq = 0, readyResolve = null, workerFailed = null;
+  let ready = null;
+  const sendEnv = () => {
+    if (worker) worker.postMessage({ kind: "env", env: { siteUrl: siteUrl(), peerId } });
   };
-  worker.onerror = (e) => {
-    const msg = e?.message || "Battle Arena Web Worker failed to start.";
-    console.error("arena worker", msg, e);
-    workerFailed = msg;
-    readyResolve();
-    for (const [, w] of waiting) w({ status: 500, body: { error: msg } });
-    waiting.clear();
-  };
-  const sendEnv = () => worker.postMessage({ kind: "env", env: { siteUrl: siteUrl(), peerId } });
-  sendEnv();
-  configP.then(sendEnv);
+  function ensureLocalWorker() {
+    if (worker) return ready;
+    ready = new Promise((r) => (readyResolve = r));
+    worker = new Worker(new URL("worker.js", here), { type: "module", credentials: "same-origin" });
+    worker.onmessage = (e) => {
+      const m = e.data || {};
+      if (m.kind === "ready") readyResolve();
+      else if (m.kind === "res") { const w = waiting.get(m.id); waiting.delete(m.id); w?.(m.res); }
+    };
+    worker.onerror = (e) => {
+      const msg = e?.message || "Battle Arena Web Worker failed to start.";
+      console.error("arena worker", msg, e);
+      workerFailed = msg;
+      readyResolve();
+      for (const [, w] of waiting) w({ status: 500, body: { error: msg } });
+      waiting.clear();
+    };
+    sendEnv();
+    return ready;
+  }
   async function local(req) {
-    await ready;
+    await ensureLocalWorker();
     if (workerFailed) return { status: 500, body: { error: workerFailed } };
     const id = ++seq;
     return new Promise((resolve) => { waiting.set(id, resolve); worker.postMessage({ kind: "req", id, req }); });
@@ -132,6 +139,15 @@
   window.fetch = async function (input, init) {
     const url = new URL(typeof input === "string" ? input : input.url, location.href);
     if (url.origin !== location.origin || !url.pathname.startsWith("/api/")) return realFetch(input, init);
+    // Avoid intercepting requests already aimed at our Vault/Server Arena endpoints
+    if (url.pathname.startsWith("/api/arena/") || url.pathname.startsWith("/api/vault/") || url.pathname.startsWith("/api/scryfall/")) {
+      return realFetch(input, init);
+    }
+    const cfg = await configP;
+    if (cfg && cfg.server_mode && cfg.server_api_base) {
+      const targetUrl = String(cfg.server_api_base).replace(/\/+$/, "") + url.pathname + url.search;
+      return realFetch(targetUrl, { ...(init || {}), credentials: "same-origin" });
+    }
     init = init || {};
     const headers = {};
     const h = new Headers(init.headers || (typeof input === "object" ? input.headers : undefined));
@@ -162,9 +178,12 @@
     primary = true;
     peerId = homePeer || peerId;
     sessionStorage.setItem("mtgai-peer-id", peerId);
-    sendEnv();
-    ready.then(() => worker.postMessage({ kind: "restore" }));
-    if (Object.keys(store("mtgai-keys", {})).length) startHosting();
+    configP.then((cfg) => {
+      // In server_mode, games live on the Vault server — no browser Web Worker or IndexedDB restore needed!
+      if (cfg && cfg.server_mode) return;
+      ensureLocalWorker().then(() => worker.postMessage({ kind: "restore" }));
+      if (Object.keys(store("mtgai-keys", {})).length) startHosting();
+    });
   };
   if (navigator.locks?.request) {
     navigator.locks.request("mtg-arena-host", { ifAvailable: true }, (lock) => {

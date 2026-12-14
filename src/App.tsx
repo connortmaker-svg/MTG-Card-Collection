@@ -1,4 +1,4 @@
-import React, { Component, Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Component, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, AlertCircle, RotateCcw } from 'lucide-react';
 import { api } from './api';
 import type {
@@ -155,6 +155,13 @@ export function App() {
   const toastTimerRef = useRef<number | null>(null);
   const attemptedMetaUidsRef = useRef<Set<string>>(new Set());
 
+  const handleInspectCard = useCallback(
+    (card: CardData, tab: 'details' | 'printings' = 'details') => {
+      setInspected({ card, tab });
+    },
+    []
+  );
+
   const flashToast = (msg: string) => {
     setGlobalToast(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -165,24 +172,30 @@ export function App() {
   };
 
   useEffect(() => {
+    let priceSyncTimer: number | null = null;
     api
       .getVault()
       .then((data) => {
         setVault(data);
-        // Sync Card Kingdom (Archidekt default) market prices in the background
-        api
-          .syncArchidektPrices(false)
-          .then((res) => {
-            if (res.ok && res.updatedCards > 0 && res.vault) {
-              setVault(res.vault);
-            }
-          })
-          .catch(() => {
-            // graceful fallback if offline
-          });
+        // Defer background market price sync so initial load & first clicks stay 100% responsive
+        priceSyncTimer = window.setTimeout(() => {
+          api
+            .syncArchidektPrices(false)
+            .then((res) => {
+              if (res.ok && res.updatedCards > 0 && res.vault) {
+                setVault(res.vault);
+              }
+            })
+            .catch(() => {
+              // graceful fallback if offline
+            });
+        }, 3000);
       })
       .catch((err) => setLoadError(err.message || 'Could not reach local Vault server'))
       .finally(() => setLoading(false));
+    return () => {
+      if (priceSyncTimer !== null) window.clearTimeout(priceSyncTimer);
+    };
   }, []);
 
   // Fetch & cache exact EDHREC/Archidekt salt + bracket metadata for all cards in decks
@@ -224,7 +237,15 @@ export function App() {
     [vault.collection]
   );
 
-  // Collection handlers
+  const replaceSingleDeck = (list: CommanderDeck[], deck: CommanderDeck): CommanderDeck[] => {
+    const idx = list.findIndex((d) => d.id === deck.id);
+    if (idx === -1) return [deck, ...list];
+    const next = [...list];
+    next[idx] = deck;
+    return next;
+  };
+
+  // Collection handlers (optimistic 0ms UI + tiny ~1.5 KB delta response!)
   const handleUpdateCollection = async (
     card: CardData,
     quantity: number,
@@ -235,24 +256,72 @@ export function App() {
       addedCopyPriceUsd?: number | null;
     }
   ) => {
-    const res = await api.updateCollection(card.id, {
-      card,
-      quantity,
-      foilQuantity,
-      ...(options?.purchasePriceUsd !== undefined
-        ? { purchasePriceUsd: options.purchasePriceUsd }
-        : {}),
-      ...(options?.copyPrices !== undefined ? { copyPrices: options.copyPrices } : {}),
-      ...(options?.addedCopyPriceUsd !== undefined
-        ? { addedCopyPriceUsd: options.addedCopyPriceUsd }
-        : {}),
+    const prevEntry = vault.collection[card.id];
+    const now = new Date().toISOString();
+    setVault((prev) => {
+      const nextCol = { ...prev.collection };
+      if (quantity <= 0 && foilQuantity <= 0) {
+        delete nextCol[card.id];
+      } else {
+        const cur = prev.collection[card.id];
+        nextCol[card.id] = {
+          card: cur?.card || card,
+          quantity: Math.max(0, quantity),
+          foilQuantity: Math.max(0, foilQuantity),
+          purchasePriceUsd:
+            options?.purchasePriceUsd !== undefined
+              ? options.purchasePriceUsd
+              : cur?.purchasePriceUsd ?? null,
+          copyPrices: options?.copyPrices ?? cur?.copyPrices,
+          notes: cur?.notes || '',
+          addedAt: cur?.addedAt || now,
+          updatedAt: now,
+        };
+      }
+      return { ...prev, collection: nextCol };
     });
-    setVault((prev) => ({ ...prev, collection: res.collection }));
+
+    try {
+      const res = await api.updateCollection(card.id, {
+        card,
+        quantity,
+        foilQuantity,
+        ...(options?.purchasePriceUsd !== undefined
+          ? { purchasePriceUsd: options.purchasePriceUsd }
+          : {}),
+        ...(options?.copyPrices !== undefined ? { copyPrices: options.copyPrices } : {}),
+        ...(options?.addedCopyPriceUsd !== undefined
+          ? { addedCopyPriceUsd: options.addedCopyPriceUsd }
+          : {}),
+      });
+      setVault((prev) => {
+        if (res.collection) return { ...prev, collection: res.collection };
+        const nextCol = { ...prev.collection };
+        if (res.entry) nextCol[card.id] = res.entry;
+        else delete nextCol[card.id];
+        return { ...prev, collection: nextCol };
+      });
+    } catch (err) {
+      // Rollback on failure
+      setVault((prev) => {
+        const nextCol = { ...prev.collection };
+        if (prevEntry) nextCol[card.id] = prevEntry;
+        else delete nextCol[card.id];
+        return { ...prev, collection: nextCol };
+      });
+      throw err;
+    }
   };
 
   const handleSwapCollectionPrinting = async (fromCardId: string | null, toCard: CardData) => {
     const res = await api.swapCollectionPrinting(fromCardId, toCard);
-    setVault((prev) => ({ ...prev, collection: res.collection }));
+    setVault((prev) => {
+      if (res.collection) return { ...prev, collection: res.collection };
+      const nextCol = { ...prev.collection };
+      if (fromCardId && fromCardId !== toCard.id) delete nextCol[fromCardId];
+      if (res.entry) nextCol[toCard.id] = res.entry;
+      return { ...prev, collection: nextCol };
+    });
     flashToast(
       fromCardId
         ? `Collection printing switched to ${toCard.setCode} #${toCard.collectorNumber}`
@@ -467,7 +536,10 @@ export function App() {
         cards: payload.cards,
         preconDeconstruct: payload.preconDeconstruct,
       });
-      setVault((prev) => ({ ...prev, decks: res.decks }));
+      setVault((prev) => ({
+        ...prev,
+        decks: res.decks || replaceSingleDeck(prev.decks, res.deck),
+      }));
       setSelectedDeckId(res.deck.id);
       setActiveTab('decks');
       flashToast(`Updated Precon Giveaway What-If deck "${res.deck.name}"!`);
@@ -588,7 +660,10 @@ export function App() {
         patch.coverArt = payload.coverArt;
       }
       const res = await api.updateDeck(existingDeck.id, patch);
-      setVault((prev) => ({ ...prev, decks: res.decks }));
+      setVault((prev) => ({
+        ...prev,
+        decks: res.decks || replaceSingleDeck(prev.decks, res.deck),
+      }));
       setSelectedDeckId(existingDeck.id);
       setActiveTab('decks');
       const syncSuffix =
@@ -612,8 +687,28 @@ export function App() {
   };
 
   const handleUpdateDeck = async (deckId: string, patch: Partial<CommanderDeck>) => {
-    const res = await api.updateDeck(deckId, patch);
-    setVault((prev) => ({ ...prev, decks: res.decks }));
+    const prevDeck = vault.decks.find((d) => d.id === deckId);
+    if (prevDeck) {
+      const optimistic: CommanderDeck = {
+        ...prevDeck,
+        ...patch,
+        id: prevDeck.id,
+        updatedAt: new Date().toISOString(),
+      };
+      setVault((prev) => ({ ...prev, decks: replaceSingleDeck(prev.decks, optimistic) }));
+    }
+    try {
+      const res = await api.updateDeck(deckId, patch);
+      setVault((prev) => ({
+        ...prev,
+        decks: res.decks || replaceSingleDeck(prev.decks, res.deck),
+      }));
+    } catch (err) {
+      if (prevDeck) {
+        setVault((prev) => ({ ...prev, decks: replaceSingleDeck(prev.decks, prevDeck) }));
+      }
+      throw err;
+    }
   };
 
   const handleDeleteDeck = async (deckId: string) => {
@@ -810,13 +905,41 @@ export function App() {
   };
 
   const handleUpdateWantItem = async (itemId: string, patch: Partial<WantListItem>) => {
-    const res = await api.updateWantListItem(itemId, patch);
-    setVault((prev) => ({ ...prev, wantList: res.wantList }));
+    const prevList = vault.wantList;
+    setVault((prev) => ({
+      ...prev,
+      wantList: prev.wantList.map((w) => {
+        if (w.id !== itemId) return w;
+        const next = { ...w, ...patch };
+        if (next.targetDeckId === '') {
+          delete next.targetDeckId;
+          delete next.targetDeckName;
+        }
+        return next;
+      }),
+    }));
+    try {
+      const res = await api.updateWantListItem(itemId, patch);
+      setVault((prev) => ({ ...prev, wantList: res.wantList }));
+    } catch (err) {
+      setVault((prev) => ({ ...prev, wantList: prevList }));
+      throw err;
+    }
   };
 
   const handleDeleteWantItem = async (itemId: string) => {
-    const res = await api.deleteWantListItem(itemId);
-    setVault((prev) => ({ ...prev, wantList: res.wantList }));
+    const prevList = vault.wantList;
+    setVault((prev) => ({
+      ...prev,
+      wantList: prev.wantList.filter((w) => w.id !== itemId),
+    }));
+    try {
+      const res = await api.deleteWantListItem(itemId);
+      setVault((prev) => ({ ...prev, wantList: res.wantList }));
+    } catch (err) {
+      setVault((prev) => ({ ...prev, wantList: prevList }));
+      throw err;
+    }
   };
 
   const handleAcquireWantItem = async (itemId: string, purchasePriceUsd?: number | null) => {
@@ -1024,7 +1147,7 @@ export function App() {
               <CollectionView
                 collection={vault.collection}
                 decks={vault.decks}
-                onInspectCard={(card, tab = 'details') => setInspected({ card, tab })}
+                onInspectCard={handleInspectCard}
                 onUpdateCollection={handleUpdateCollection}
                 onCollectionReplaced={(nextCol) =>
                   setVault((prev) => ({ ...prev, collection: nextCol }))

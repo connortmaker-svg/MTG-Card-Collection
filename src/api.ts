@@ -43,16 +43,26 @@ export const api = {
       notes?: string;
     }
   ) =>
-    apiJson<{ ok: boolean; entry: CollectionEntry | null; collection: Record<string, CollectionEntry> }>(
-      `/api/vault/collection/${encodeURIComponent(cardId)}`,
-      { method: 'PUT', body: JSON.stringify(payload) }
-    ),
+    apiJson<{
+      ok: boolean;
+      cardId?: string;
+      entry: CollectionEntry | null;
+      collection?: Record<string, CollectionEntry>;
+    }>(`/api/vault/collection/${encodeURIComponent(cardId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
 
   swapCollectionPrinting: (fromCardId: string | null, toCard: CardData) =>
-    apiJson<{ ok: boolean; entry: CollectionEntry; collection: Record<string, CollectionEntry> }>(
-      '/api/vault/collection/swap-printing',
-      { method: 'POST', body: JSON.stringify({ fromCardId, toCard }) }
-    ),
+    apiJson<{
+      ok: boolean;
+      fromCardId?: string | null;
+      entry: CollectionEntry;
+      collection?: Record<string, CollectionEntry>;
+    }>('/api/vault/collection/swap-printing', {
+      method: 'POST',
+      body: JSON.stringify({ fromCardId, toCard }),
+    }),
 
   bulkAddCollectionText: (lines: string) =>
     apiJson<{
@@ -95,7 +105,7 @@ export const api = {
     }),
 
   updateDeck: (deckId: string, payload: Partial<CommanderDeck>) =>
-    apiJson<{ ok: boolean; deck: CommanderDeck; decks: CommanderDeck[] }>(
+    apiJson<{ ok: boolean; deck: CommanderDeck; decks?: CommanderDeck[] }>(
       `/api/vault/decks/${encodeURIComponent(deckId)}`,
       { method: 'PUT', body: JSON.stringify(payload) }
     ),
@@ -376,13 +386,15 @@ export const api = {
       body: JSON.stringify({ items, totalCost }),
     }),
 
-  // Battle Arena (Browser-native Ironsmith WebAssembly engine)
+  // Battle Arena (Server-side Ironsmith worker engine)
   getArenaStatus: () =>
     apiJson<{
       ok: boolean;
       ready: boolean;
       engine: string;
+      mode?: string;
+      workerWarm?: boolean;
       version: string;
       arenaUrl: string;
-    }>('/api/arena/status'),
+    }>('/api/arena/status?warm=1'),
 };

@@ -370,6 +370,8 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
     }
     setFullScreen(false);
     setShowTabletop(false);
+    setIframeMounted(false);
+    iframeReadyRef.current = false;
     setStarting(false);
     setActiveMatch(null);
     setCompileProgress(null);
@@ -401,7 +403,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                     {activeMatch
                       ? `LIVE BATTLE ARENA — ${activeMatch.format.toUpperCase()}`
                       : starting
-                        ? 'COMPILING DECKS IN WEBASSEMBLY...'
+                        ? 'STARTING MATCH ON SERVER...'
                         : 'BATTLE ARENA'}
                   </span>
                   {activeMatch && (
@@ -411,7 +413,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                   )}
                 </div>
                 <p className="text-[11px] text-[#5a4325]">
-                  Running 100% locally on your device via Ironsmith WebAssembly — compiled cards stay cached for instant rematches.
+                  Running on your Vault Server — zero browser WASM download, warm compiled cards stay cached across matches &amp; devices.
                 </p>
               </div>
             </div>
@@ -487,13 +489,13 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                   <Loader2 className="w-8 h-8 animate-spin text-[#7a5414] mx-auto" />
                   <h2 className="font-arena text-base font-black text-[#2a1606] tracking-wider">
                     {compileProgress?.phase === 'compiling'
-                      ? 'COMPILING CARD RULES IN WEBASSEMBLY'
+                      ? 'COMPILING CARD RULES ON SERVER'
                       : compileProgress?.phase === 'starting'
                         ? 'DEALING OPENING HANDS...'
-                        : 'LOADING IRONSMITH WEBASSEMBLY ENGINE'}
+                        : 'CONNECTING TO SERVER ARENA ENGINE'}
                   </h2>
                   <p className="text-xs font-semibold text-[#4a2c0c]">
-                    {compileProgress?.message || 'Starting WebAssembly rules engine...'}
+                    {compileProgress?.message || 'Starting server rules engine...'}
                   </p>
                   {compileProgress && compileProgress.total > 0 && compileProgress.phase === 'compiling' && (
                     <div className="space-y-1">
@@ -511,7 +513,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                     </div>
                   )}
                   <p className="text-[11px] text-[#5a4325] leading-relaxed">
-                    Running locally on your device — first match compiles each unique card once (~20–35s for 100-card decks); rematches &amp; subsequent games start nearly instantly!
+                    Running on your server CPU (zero browser WASM download) — cards stay cached in server memory so rematches &amp; phone games start fast!
                   </p>
                 </div>
               </div>
@@ -551,7 +553,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
             VIRTUAL BATTLE ARENA
           </h1>
           <p className="text-sm text-[#e0cba0] mt-1">
-            Pit your Physical &amp; What-If decks against each other or Built-in AI — running 100% in your browser via WebAssembly (no Java or background service needed).
+            Pit your Physical &amp; What-If decks against each other or Built-in AI — running on your Vault Server so phones &amp; browsers download 0 MB of WASM.
           </p>
         </div>
 
