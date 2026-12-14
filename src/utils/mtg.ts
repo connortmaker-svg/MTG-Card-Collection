@@ -268,40 +268,48 @@ export function getOwnershipSummary(
   };
 }
 
-// Official WotC Commander Bracket Game Changers list (53 cards — synced with Scryfall is:gamechanger, updated Feb 2026)
+// Official WotC Commander Bracket Game Changers list (59 cards — updated Dec 14, 2026 CFP announcement)
+// Added Dec 14, 2026: Griselbrand, Sylvan Primordial, Entomb, Demonic Consultation, Tainted Pact,
+//                     Displacer Kitten, Mana Drain, Mox Opal, Mox Amber, Gemstone Caverns
+// Removed Dec 14, 2026: Biorhythm, Coalition Victory, Consecrated Sphinx, Panoptic Mirror
 const GAME_CHANGERS = new Set<string>([
   'ad nauseam',
   'ancient tomb',
   'aura shards',
-  'biorhythm',
   'bolas\'s citadel',
   'braids, cabal minion',
   'chrome mox',
-  'coalition victory',
-  'consecrated sphinx',
   'crop rotation',
   'cyclonic rift',
+  'demonic consultation',
   'demonic tutor',
+  'displacer kitten',
   'drannith magistrate',
   'enlightened tutor',
+  'entomb',
   'farewell',
   'field of the dead',
   'fierce guardianship',
   'force of will',
   'gaea\'s cradle',
   'gamble',
+  'gemstone caverns',
   'gifts ungiven',
   'glacial chasm',
   'grand arbiter augustin iv',
   'grim monolith',
+  'griselbrand',
   'humility',
   'imperial seal',
   'intuition',
   'jeska\'s will',
   'lion\'s eye diamond',
+  'mana drain',
   'mana vault',
   'mishra\'s workshop',
+  'mox amber',
   'mox diamond',
+  'mox opal',
   'mystical tutor',
   'narset, parter of veils',
   'natural order',
@@ -309,12 +317,13 @@ const GAME_CHANGERS = new Set<string>([
   'notion thief',
   'opposition agent',
   'orcish bowmasters',
-  'panoptic mirror',
   'rhystic study',
   'seedborn muse',
   'serra\'s sanctum',
   'smothering tithe',
   'survival of the fittest',
+  'sylvan primordial',
+  'tainted pact',
   'teferi\'s protection',
   'tergrid, god of fright',
   'thassa\'s oracle',
@@ -323,6 +332,49 @@ const GAME_CHANGERS = new Set<string>([
   'underworld breach',
   'vampiric tutor',
   'worldly tutor',
+]);
+
+// Official Dec 14, 2026 "Permanent Fast Mana" Game Changers sub-category (12 cards):
+// Banned in Bracket 3 (Clash), max 3 in Bracket 4 (High-Power), unlimited in Bracket 5 (Unlimited / cEDH).
+export const FAST_MANA_GAME_CHANGERS = new Set<string>([
+  'ancient tomb',
+  'chrome mox',
+  'gaea\'s cradle',
+  'gemstone caverns',
+  'grim monolith',
+  'lion\'s eye diamond',
+  'mana vault',
+  'mishra\'s workshop',
+  'mox amber',
+  'mox diamond',
+  'mox opal',
+  'serra\'s sanctum',
+]);
+
+// Authoritative Dec 14, 2026 overrides so stale 7-day Archidekt/Scryfall caches reflect today's update immediately
+const ADDED_GAME_CHANGERS_DEC2026 = new Set<string>([
+  'griselbrand',
+  'sylvan primordial',
+  'entomb',
+  'demonic consultation',
+  'tainted pact',
+  'displacer kitten',
+  'mana drain',
+  'mox opal',
+  'mox amber',
+  'gemstone caverns',
+]);
+
+const REMOVED_GAME_CHANGERS_DEC2026 = new Set<string>([
+  'biorhythm',
+  'coalition victory',
+  'consecrated sphinx',
+  'panoptic mirror',
+]);
+
+const UNBANNED_COMMANDER_DEC2026 = new Set<string>([
+  'griselbrand',
+  'sylvan primordial',
 ]);
 
 // Curated EDHREC-style per-card salt values (0.0 to 4.0)
@@ -400,11 +452,23 @@ export function isGameChangerCard(
   card: Pick<CardData, 'id' | 'name'>,
   cardMeta?: Record<string, ArchidektCardMeta>
 ): boolean {
-  const live = cardMeta?.[card.id];
-  if (live !== undefined) return Boolean(live.gameChanger);
   const fullName = (card.name || '').trim().toLowerCase();
   const frontName = fullName.split(' // ')[0].trim();
+  if (ADDED_GAME_CHANGERS_DEC2026.has(fullName) || ADDED_GAME_CHANGERS_DEC2026.has(frontName)) {
+    return true;
+  }
+  if (REMOVED_GAME_CHANGERS_DEC2026.has(fullName) || REMOVED_GAME_CHANGERS_DEC2026.has(frontName)) {
+    return false;
+  }
+  const live = cardMeta?.[card.id];
+  if (live !== undefined) return Boolean(live.gameChanger);
   return GAME_CHANGERS.has(fullName) || GAME_CHANGERS.has(frontName);
+}
+
+export function isFastManaGameChanger(card: Pick<CardData, 'name'>): boolean {
+  const fullName = (card.name || '').trim().toLowerCase();
+  const frontName = fullName.split(' // ')[0].trim();
+  return FAST_MANA_GAME_CHANGERS.has(fullName) || FAST_MANA_GAME_CHANGERS.has(frontName);
 }
 
 export function isMassLandDenial(textLower: string): boolean {
@@ -462,6 +526,7 @@ export interface DeckBracketEstimate {
   level: 1 | 2 | 3 | 4 | 5;
   name: string;
   gameChangers: string[];
+  fastManaGameChangers?: string[];
   extraTurnsCount: number;
   extraTurnCards: string[];
   mldCount: number;
@@ -603,6 +668,7 @@ export function computeDeckStats(
   const offColorCards: DeckCardEntry[] = [];
   const bannedCards: DeckCardEntry[] = [];
   const gameChangersFound: string[] = [];
+  const fastManaGameChangersFound: string[] = [];
   const extraTurnCardsFound: string[] = [];
   const mldCardsFound: string[] = [];
   const tutorCardsFound: string[] = [];
@@ -807,18 +873,27 @@ export function computeDeckStats(
       missingEntries.push({ entry, needed: need });
     }
 
-    // Commander legality per-card check
-    if (entry.card.commanderLegal && entry.card.commanderLegal !== 'legal') {
+    // Commander legality per-card check (honors Dec 14, 2026 Griselbrand & Sylvan Primordial unbans immediately!)
+    const cardFullLow = (entry.card.name || '').trim().toLowerCase();
+    const cardFrontLow = cardFullLow.split(' // ')[0].trim();
+    const isUnbannedDec2026 =
+      UNBANNED_COMMANDER_DEC2026.has(cardFullLow) || UNBANNED_COMMANDER_DEC2026.has(cardFrontLow);
+    if (entry.card.commanderLegal && entry.card.commanderLegal !== 'legal' && !isUnbannedDec2026) {
       bannedCards.push(entry);
     }
 
-    // Salt Score + Game Changers + Bracket signals (prefers exact live EDHREC/Archidekt metadata)
+    // Salt Score + Game Changers + Fast Mana GC + Bracket signals
+    const isGC = isGameChangerCard(entry.card, cardMeta);
+    if (isGC && !gameChangersFound.includes(entry.card.name)) {
+      gameChangersFound.push(entry.card.name);
+    }
+    if (isFastManaGameChanger(entry.card) && !fastManaGameChangersFound.includes(entry.card.name)) {
+      fastManaGameChangersFound.push(entry.card.name);
+    }
+
     const live = cardMeta?.[entry.card.id];
     if (live) {
       hasLiveMeta = true;
-      if (live.gameChanger && !gameChangersFound.includes(entry.card.name)) {
-        gameChangersFound.push(entry.card.name);
-      }
       if (live.extraTurns) {
         extraTurnsCount += entry.quantity;
         if (!extraTurnCardsFound.includes(entry.card.name)) {
@@ -843,13 +918,6 @@ export function computeDeckStats(
         saltyCardsList.push({ name: entry.card.name, score: Math.round(liveSalt * 100) / 100 });
       }
     } else {
-      const frontNameLower = (entry.card.name || '').split(' // ')[0].trim().toLowerCase();
-      const fullNameLower = (entry.card.name || '').trim().toLowerCase();
-      if (GAME_CHANGERS.has(fullNameLower) || GAME_CHANGERS.has(frontNameLower)) {
-        if (!gameChangersFound.includes(entry.card.name)) {
-          gameChangersFound.push(entry.card.name);
-        }
-      }
       if (isExtraTurnCard(textLower)) {
         extraTurnsCount += entry.quantity;
         if (!extraTurnCardsFound.includes(entry.card.name)) {
@@ -967,8 +1035,14 @@ export function computeDeckStats(
   const bracketCombosCount = earlyGameCombos.length + lateGameCombos.length;
   const earlyGameCombosCount = earlyGameCombos.length;
 
-  // Estimated Commander Bracket (Official WotC Commander Brackets 1–5)
+  // Estimated Commander Bracket (Official WotC Dec 14, 2026 Commander Brackets 1–5)
+  // B1 Exhibition: 0 GC, 0 Fast Mana GC, 0 MLD, 0 Extra Turns, 0 2-Card Combos, low disruption
+  // B2 Core:       0 GC, 0 Fast Mana GC, 0 MLD, 0 Extra Turns, 0 2-Card Combos
+  // B3 Clash:      1–3 GC, 0 Fast Mana GC, 0 2-Card Combos, 0 MLD, <=2 non-chaining Extra Turns
+  // B4 High-Power: 4–6 GC, max 3 Fast Mana GC, 2-Card Combos allowed, 0 MLD
+  // B5 Unlimited:  7+ GC, 4+ Fast Mana GC, MLD, or cEDH lean tutor/interaction density
   const gcCount = gameChangersFound.length;
+  const fastManaGcCount = fastManaGameChangersFound.length;
   const effectiveTutors = hasLiveMeta ? metaTutorsCount : roles.tutors;
   const effectiveTutorCards = hasLiveMeta ? tutorCardsFound : fallbackTutorCardsFound;
   const avgCmcVal = nonLandCount > 0 ? cmcSum / nonLandCount : 0;
@@ -980,6 +1054,9 @@ export function computeDeckStats(
   if (gcCount > 0) {
     bracketReasons.push(`${gcCount} Game Changer${gcCount === 1 ? '' : 's'} (${gameChangersFound.slice(0, 3).join(', ')})`);
   }
+  if (fastManaGcCount > 0) {
+    bracketReasons.push(`${fastManaGcCount} Fast Mana GC (${fastManaGameChangersFound.slice(0, 3).join(', ')})`);
+  }
   if (mldCount > 0) {
     bracketReasons.push(`${mldCount} Mass Land Denial`);
   }
@@ -989,48 +1066,56 @@ export function computeDeckStats(
   if (earlyGameCombosCount > 0) {
     bracketReasons.push(`${earlyGameCombosCount} Early-Game 2-Card Combo${earlyGameCombosCount === 1 ? '' : 's'}`);
   } else if (lateGameCombos.length > 0) {
-    bracketReasons.push(`${lateGameCombos.length} Late-Game 2-Card Combo${lateGameCombos.length === 1 ? '' : 's'}`);
+    bracketReasons.push(`${lateGameCombos.length} 2-Card Combo${lateGameCombos.length === 1 ? '' : 's'}`);
   }
 
   if (
-    (gcCount >= 6 && effectiveTutors >= 3) ||
+    gcCount >= 7 ||
+    fastManaGcCount >= 4 ||
+    mldCount > 0 ||
     (gcCount >= 5 && avgCmcVal > 0 && avgCmcVal <= 2.35 && effectiveTutors >= 3 && roles.counterspells >= 4)
   ) {
     bracketLevel = 5;
-    bracketName = 'cEDH';
-    summaryExplanation = `Placed in Bracket 5 (cEDH) because it combines high Game Changer density (${gcCount}) with ${effectiveTutors} tutors and a lean competitive curve (${avgCmcVal.toFixed(2)} avg MV).`;
+    bracketName = 'Unlimited';
+    const triggers: string[] = [];
+    if (gcCount >= 7) triggers.push(`${gcCount} Game Changers (7+ exceeds Bracket 4 cap of 6)`);
+    if (fastManaGcCount >= 4) triggers.push(`${fastManaGcCount} Permanent Fast Mana Game Changers (4+ exceeds Bracket 4 cap of 3)`);
+    if (mldCount > 0) triggers.push(`${mldCount} Mass Land Denial effect(s) (restricted to Bracket 5)`);
+    if (triggers.length === 0) {
+      triggers.push(`cEDH-density package (${gcCount} GC, ${effectiveTutors} tutors, ${avgCmcVal.toFixed(2)} avg MV)`);
+    }
+    summaryExplanation = `Placed in Bracket 5 (Unlimited / cEDH) because it exceeds Bracket 4 limits: ${triggers.join('; ')}.`;
   } else if (
     gcCount >= 4 ||
-    mldCount > 0 ||
-    extraTurnsCount >= 3 ||
-    earlyGameCombosCount > 0
+    fastManaGcCount >= 1 ||
+    bracketCombosCount >= 1 ||
+    extraTurnsCount >= 3
   ) {
     bracketLevel = 4;
-    bracketName = 'Optimized';
+    bracketName = 'High-Power';
     const triggers: string[] = [];
-    if (gcCount >= 4) triggers.push(`${gcCount} Game Changers (4+ triggers Bracket 4)`);
-    if (mldCount > 0) triggers.push(`${mldCount} Mass Land Denial effect(s)`);
+    if (gcCount >= 4) triggers.push(`${gcCount} Game Changers (4–6 allowed in Bracket 4)`);
+    if (fastManaGcCount >= 1) triggers.push(`${fastManaGcCount} Permanent Fast Mana GC (prohibited in Bracket 3; max 3 in Bracket 4)`);
+    if (bracketCombosCount >= 1) triggers.push(`${bracketCombosCount} two-card infinite combo(s) (prohibited in Bracket 3)`);
     if (extraTurnsCount >= 3) triggers.push(`${extraTurnsCount} Extra Turn spells (chaining / 3+ triggers Bracket 4)`);
-    if (earlyGameCombosCount > 0) triggers.push(`${earlyGameCombosCount} early-game 2-card infinite combo(s)`);
-    summaryExplanation = `Placed in Bracket 4 (Optimized) because it exceeds Bracket 3 limits: ${triggers.join('; ')}.`;
-  } else if (gcCount >= 1 || extraTurnsCount >= 1 || bracketCombosCount >= 1) {
+    summaryExplanation = `Placed in Bracket 4 (High-Power) because it exceeds Bracket 3 (Clash) limits: ${triggers.join('; ')}.`;
+  } else if (gcCount >= 1 || extraTurnsCount >= 1) {
     bracketLevel = 3;
-    bracketName = 'Upgraded';
+    bracketName = 'Clash';
     const triggers: string[] = [];
-    if (gcCount >= 1) triggers.push(`${gcCount} Game Changer${gcCount === 1 ? '' : 's'} (1–3 allowed in Bracket 3)`);
+    if (gcCount >= 1) triggers.push(`${gcCount} Game Changer${gcCount === 1 ? '' : 's'} (up to 3 non-fast-mana allowed in Bracket 3)`);
     if (extraTurnsCount >= 1) triggers.push(`${extraTurnsCount} Extra Turn effect${extraTurnsCount === 1 ? '' : 's'}`);
-    if (lateGameCombos.length >= 1) triggers.push(`${lateGameCombos.length} late-game 2-card combo${lateGameCombos.length === 1 ? '' : 's'}`);
-    summaryExplanation = `Placed in Bracket 3 (Upgraded) because it includes ${triggers.join(', ')}, while staying under Bracket 4 thresholds (4+ Game Changers, Mass Land Denial, early-game 2-card combos, or chaining Extra Turns).`;
+    summaryExplanation = `Placed in Bracket 3 (Clash) because it includes ${triggers.join(', ')}, with 0 Permanent Fast Mana Game Changers, 0 two-card infinite combos, and 0 Mass Land Denial.`;
   } else if (roundedSalt < 15 && roles.wipes <= 1 && roles.counterspells <= 1) {
     bracketLevel = 1;
     bracketName = 'Exhibition';
-    bracketReasons.push('0 Game Changers, 0 MLD, 0 Extra Turns, 0 2-Card Combos, minimal disruption');
+    bracketReasons.push('0 Game Changers, 0 Fast Mana GC, 0 MLD, 0 Extra Turns, 0 2-Card Combos, minimal disruption');
     summaryExplanation = `Placed in Bracket 1 (Exhibition) because it has 0 Game Changers, 0 MLD, 0 Extra Turns, 0 two-card infinite combos, low salt (${roundedSalt.toFixed(2)}), and minimal board wipes/counterspells.`;
   } else {
     bracketLevel = 2;
     bracketName = 'Core';
     if (bracketReasons.length === 0) {
-      bracketReasons.push('0 Game Changers, 0 MLD, 0 Extra Turns, 0 2-Card Combos');
+      bracketReasons.push('0 Game Changers, 0 Fast Mana GC, 0 MLD, 0 Extra Turns, 0 2-Card Combos');
     }
     summaryExplanation = `Placed in Bracket 2 (Core) because it has 0 Game Changers, 0 Mass Land Denial, 0 Extra Turns, and 0 two-card infinite combos, with standard casual interaction (${roles.wipes} wipes, ${roles.counterspells} counters, ${roundedSalt.toFixed(2)} salt).`;
   }
@@ -1039,6 +1124,7 @@ export function computeDeckStats(
     level: bracketLevel,
     name: bracketName,
     gameChangers: gameChangersFound,
+    fastManaGameChangers: fastManaGameChangersFound,
     extraTurnsCount,
     extraTurnCards: extraTurnCardsFound,
     mldCount,

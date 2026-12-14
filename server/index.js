@@ -356,6 +356,57 @@ process.on('SIGTERM', () => {
 
 let vault = loadVault();
 
+// Official WotC Commander Format Panel Dec 14, 2026 overrides
+// (Ensures accuracy even before Scryfall/Archidekt finish propagating or while 7-day caches expire)
+const DEC2026_UNBANNED_COMMANDER = new Set([
+  'griselbrand',
+  'sylvan primordial',
+]);
+
+const DEC2026_ADDED_GAME_CHANGERS = new Set([
+  'griselbrand',
+  'sylvan primordial',
+  'entomb',
+  'demonic consultation',
+  'tainted pact',
+  'displacer kitten',
+  'mana drain',
+  'mox opal',
+  'mox amber',
+  'gemstone caverns',
+]);
+
+const DEC2026_REMOVED_GAME_CHANGERS = new Set([
+  'biorhythm',
+  'coalition victory',
+  'consecrated sphinx',
+  'panoptic mirror',
+]);
+
+function applyCommanderLegalityOverride(cardName, rawLegality) {
+  const full = String(cardName || '').trim().toLowerCase();
+  const front = full.split(' // ')[0].trim();
+  if (
+    rawLegality === 'banned' &&
+    (DEC2026_UNBANNED_COMMANDER.has(full) || DEC2026_UNBANNED_COMMANDER.has(front))
+  ) {
+    return 'legal';
+  }
+  return rawLegality || 'not_legal';
+}
+
+function applyGameChangerOverride(cardName, rawFlag) {
+  const full = String(cardName || '').trim().toLowerCase();
+  const front = full.split(' // ')[0].trim();
+  if (DEC2026_ADDED_GAME_CHANGERS.has(full) || DEC2026_ADDED_GAME_CHANGERS.has(front)) {
+    return true;
+  }
+  if (DEC2026_REMOVED_GAME_CHANGERS.has(full) || DEC2026_REMOVED_GAME_CHANGERS.has(front)) {
+    return false;
+  }
+  return Boolean(rawFlag);
+}
+
 // Normalize a raw Scryfall card object into our compact CardData format
 function normalizeScryfallCard(raw) {
   if (!raw) return null;
@@ -441,7 +492,7 @@ function normalizeScryfallCard(raw) {
     promoTypes: Array.isArray(raw.promo_types) ? raw.promo_types : undefined,
     borderColor: raw.border_color || 'black',
     fullArt: Boolean(raw.full_art),
-    commanderLegal: raw.legalities?.commander || 'not_legal',
+    commanderLegal: applyCommanderLegalityOverride(raw.name, raw.legalities?.commander),
     scryfallUri: raw.scryfall_uri || undefined,
     printsSearchUri: raw.prints_search_uri || undefined,
   };
@@ -1410,19 +1461,35 @@ app.get('/api/scryfall/card-stats/:cardId', async (req, res) => {
     }
 
     const validRaw = rawCard && !rawCard.notFound ? rawCard : null;
+    const rawName = validRaw?.name || '';
+    const resolvedLegalities =
+      validRaw && validRaw.legalities && typeof validRaw.legalities === 'object'
+        ? {
+            ...validRaw.legalities,
+            commander: applyCommanderLegalityOverride(rawName, validRaw.legalities.commander),
+          }
+        : {};
+    const resolvedGameChanger = applyGameChangerOverride(
+      rawName,
+      Boolean(validRaw?.game_changer || archidektMeta?.gameChanger)
+    );
+    const resolvedArchidektMeta = archidektMeta
+      ? {
+          ...archidektMeta,
+          gameChanger: applyGameChangerOverride(rawName, archidektMeta.gameChanger),
+        }
+      : null;
+
     const payload = {
       ok: true,
       cardId,
       edhrecRank: validRaw && typeof validRaw.edhrec_rank === 'number' ? validRaw.edhrec_rank : null,
       pennyRank: validRaw && typeof validRaw.penny_rank === 'number' ? validRaw.penny_rank : null,
-      legalities:
-        validRaw && validRaw.legalities && typeof validRaw.legalities === 'object'
-          ? validRaw.legalities
-          : {},
+      legalities: resolvedLegalities,
       keywords: validRaw && Array.isArray(validRaw.keywords) ? validRaw.keywords : [],
       producedMana: validRaw && Array.isArray(validRaw.produced_mana) ? validRaw.produced_mana : [],
       reserved: Boolean(validRaw?.reserved),
-      gameChanger: Boolean(validRaw?.game_changer || archidektMeta?.gameChanger),
+      gameChanger: resolvedGameChanger,
       reprint: Boolean(validRaw?.reprint),
       storySpotlight: Boolean(validRaw?.story_spotlight),
       games: validRaw && Array.isArray(validRaw.games) ? validRaw.games : [],
@@ -1439,7 +1506,7 @@ app.get('/api/scryfall/card-stats/:cardId', async (req, res) => {
         tcg: archEntry?.priceTcg ?? null,
         tcgFoil: archEntry?.priceTcgFoil ?? null,
       },
-      archidektMeta,
+      archidektMeta: resolvedArchidektMeta,
       rulings,
       links: {
         scryfall: validRaw?.scryfall_uri || null,
@@ -2962,7 +3029,7 @@ async function fetchArchidektMetaForUids(uids) {
           const tcgfoil = Number(p.tcgfoil);
           archidektMetaCache[item.uid] = {
             salt: Number.isFinite(Number(oc.salt)) ? Number(oc.salt) : 0,
-            gameChanger: Boolean(oc.gameChanger),
+            gameChanger: applyGameChangerOverride(oc.name || '', Boolean(oc.gameChanger)),
             extraTurns: Boolean(oc.extraTurns),
             tutor: Boolean(oc.tutor),
             massLandDenial: Boolean(oc.massLandDenial),

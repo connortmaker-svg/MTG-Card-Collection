@@ -991,9 +991,9 @@ export const CollectionDeckBuilderModal: React.FC<CollectionDeckBuilderModalProp
               <option value="any">Any Bracket</option>
               <option value="1">B1 — Exhibition (0 GC / Low Disruption)</option>
               <option value="2">B2 — Core (0 GC / No ET or MLD)</option>
-              <option value="3">B3 — Upgraded (≤3 GC / No MLD)</option>
-              <option value="4">B4 — Optimized (Unrestricted)</option>
-              <option value="5">B5 — Max Power / cEDH</option>
+              <option value="3">B3 — Clash (≤3 GC / 0 Fast Mana GC / No MLD)</option>
+              <option value="4">B4 — High-Power (≤6 GC / ≤3 Fast Mana GC / No MLD)</option>
+              <option value="5">B5 — Unlimited / cEDH</option>
             </select>
           </label>
 

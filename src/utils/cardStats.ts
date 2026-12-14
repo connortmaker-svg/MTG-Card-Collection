@@ -15,6 +15,7 @@ import {
   isBasicLand,
   isCardWithinColorIdentity,
   isExtraTurnCard,
+  isFastManaGameChanger,
   isGameChangerCard,
   isMassLandDenial,
 } from './mtg';
@@ -62,6 +63,7 @@ export interface ComputedCardStats {
 
   // Commander Bracket & Rule Flags
   isGameChanger: boolean;
+  isFastManaGameChanger: boolean;
   isExtraTurn: boolean;
   isMassLandDenial: boolean;
   isTutor: boolean;
@@ -69,7 +71,7 @@ export interface ComputedCardStats {
   isStaple: boolean;
   twoCardComboCount: number;
   canBeCommander: boolean;
-  minBracket: 1 | 2 | 3 | 4;
+  minBracket: 1 | 2 | 3 | 4 | 5;
   minBracketLabel: string;
 
   // Roles & Themes
@@ -236,8 +238,23 @@ export function computeCardStats(
   const saltRating: ComputedCardStats['saltRating'] =
     salt >= 2.2 ? 'Extra Salty' : salt >= 1.3 ? 'Salty' : salt >= 0.5 ? 'Spicy' : 'Mild';
 
-  // Flags
-  const isGameChanger = Boolean(liveStats?.gameChanger) || isGameChangerCard(card, mergedMeta);
+  // Flags (honors authoritative Dec 14, 2026 WotC Game Changers & Fast Mana GC rules)
+  const metaWithLiveGc: Record<string, ArchidektCardMeta> | undefined =
+    liveStats?.gameChanger
+      ? {
+          ...(mergedMeta || {}),
+          [card.id]: {
+            salt: liveArch?.salt ?? 0,
+            gameChanger: true,
+            extraTurns: liveArch?.extraTurns ?? false,
+            tutor: liveArch?.tutor ?? false,
+            massLandDenial: liveArch?.massLandDenial ?? false,
+            twoCardComboIds: liveArch?.twoCardComboIds ?? [],
+          },
+        }
+      : mergedMeta;
+  const isGameChanger = isGameChangerCard(card, metaWithLiveGc);
+  const isFastManaGC = isFastManaGameChanger(card);
   const isExtraTurn =
     liveArch?.extraTurns !== undefined ? Boolean(liveArch.extraTurns) : isExtraTurnCard(oracleLow);
   const isMld =
@@ -251,25 +268,29 @@ export function computeCardStats(
   const twoCardComboCount = Array.isArray(liveArch?.twoCardComboIds)
     ? liveArch.twoCardComboIds.length
     : 0;
-  const isFastManaOrFree = HIGH_POWER_CATALYSTS.has(fullName) || HIGH_POWER_CATALYSTS.has(frontName);
+  const isFastManaOrFree =
+    isFastManaGC || HIGH_POWER_CATALYSTS.has(fullName) || HIGH_POWER_CATALYSTS.has(frontName);
   const isStaple = COMMANDER_STAPLES.has(fullName) || COMMANDER_STAPLES.has(frontName);
   const commanderEligible = canBeCommander(card);
 
-  // Bracket Floor
-  let minBracket: 1 | 2 | 3 | 4 = 1;
+  // Bracket Floor (Dec 14, 2026 WotC Commander Brackets 1–5 rules)
+  let minBracket: 1 | 2 | 3 | 4 | 5 = 1;
   let minBracketLabel = 'Bracket 1–2 Friendly';
   if (isMld) {
+    minBracket = 5;
+    minBracketLabel = 'Bracket 5 (Mass Land Denial)';
+  } else if (isFastManaGC) {
     minBracket = 4;
-    minBracketLabel = 'Bracket 4+ (Mass Land Denial)';
+    minBracketLabel = 'Bracket 4+ (Permanent Fast Mana GC)';
+  } else if (twoCardComboCount > 0) {
+    minBracket = 4;
+    minBracketLabel = `Bracket 4+ (${twoCardComboCount} Known 2-Card Combo${twoCardComboCount === 1 ? '' : 's'})`;
   } else if (isGameChanger) {
     minBracket = 3;
     minBracketLabel = 'Bracket 3+ (Game Changer)';
   } else if (isExtraTurn) {
     minBracket = 3;
     minBracketLabel = 'Bracket 3+ (Extra Turn)';
-  } else if (twoCardComboCount > 0) {
-    minBracket = 3;
-    minBracketLabel = `Bracket 3+ (${twoCardComboCount} Known 2-Card Combo${twoCardComboCount === 1 ? '' : 's'})`;
   }
 
   // Roles
@@ -512,6 +533,7 @@ export function computeCardStats(
     edhrecRank,
     edhrecTier,
     isGameChanger,
+    isFastManaGameChanger: isFastManaGC,
     isExtraTurn,
     isMassLandDenial: isMld,
     isTutor,

@@ -16,6 +16,7 @@ import {
   isBasicLand,
   isCardWithinColorIdentity,
   isExtraTurnCard,
+  isFastManaGameChanger,
   isGameChangerCard,
   isMassLandDenial,
 } from './mtg';
@@ -693,6 +694,7 @@ export interface ScoredCandidate {
   powerPoints: number;
   salt: number;
   isGameChanger: boolean;
+  isFastManaGameChanger: boolean;
   isExtraTurn: boolean;
   isMld: boolean;
   reasons: string[];
@@ -720,6 +722,7 @@ function scoreCardForCommander(
 
   const liveMeta = cardMeta?.[card.id];
   const isGC = isGameChangerCard(card, cardMeta);
+  const isFastManaGC = isFastManaGameChanger(card);
   const isET = liveMeta?.extraTurns !== undefined ? Boolean(liveMeta.extraTurns) : isExtraTurnCard(oracleLow);
   const isMld = liveMeta?.massLandDenial !== undefined ? Boolean(liveMeta.massLandDenial) : isMassLandDenial(oracleLow);
   const isTutor = liveMeta?.tutor !== undefined ? Boolean(liveMeta.tutor) : roles.has('tutor');
@@ -877,7 +880,7 @@ function scoreCardForCommander(
       score += salt * 20;
       if (salt >= 1.2 && reasons.length < 3) reasons.push(`High Salt (${salt.toFixed(1)})`);
     }
-    if (isMld && (bracketTarget === 'any' || bracketTarget === 4 || bracketTarget === 5)) {
+    if (isMld && (bracketTarget === 'any' || bracketTarget === 5)) {
       score += 22;
     }
     if (/opponents can't|each opponent discards|gain control of target|counter target/i.test(oracleLow)) {
@@ -1001,6 +1004,7 @@ function scoreCardForCommander(
     powerPoints: Math.max(0, Math.round(powerPoints * 10) / 10),
     salt,
     isGameChanger: isGC,
+    isFastManaGameChanger: isFastManaGC,
     isExtraTurn: isET,
     isMld,
     reasons: reasons.slice(0, 3),
@@ -1024,6 +1028,7 @@ export interface CommanderRecommendation {
 
 interface BracketLimits {
   maxGameChangers: number;
+  maxFastManaGameChangers: number;
   maxExtraTurns: number;
   maxMld: number;
   maxTutors: number;
@@ -1035,9 +1040,10 @@ interface BracketLimits {
 function getBracketLimits(bracketTarget: BracketTarget = 'any'): BracketLimits {
   switch (bracketTarget) {
     case 1:
-      // Matches updated WotC Commander Bracket 1 (Exhibition): 0 GC, 0 ET, 0 MLD, <=1 wipe, <=1 counter, <15 salt
+      // Dec 14, 2026 WotC Commander Bracket 1 (Exhibition): 0 GC, 0 Fast Mana GC, 0 ET, 0 MLD, <=1 wipe, <=1 counter, <15 salt
       return {
         maxGameChangers: 0,
+        maxFastManaGameChangers: 0,
         maxExtraTurns: 0,
         maxMld: 0,
         maxTutors: 999,
@@ -1046,9 +1052,10 @@ function getBracketLimits(bracketTarget: BracketTarget = 'any'): BracketLimits {
         maxSalt: 14.9,
       };
     case 2:
-      // Updated Oct 2025 / Feb 2026 rules: blanket tutor caps removed (top tutors are governed via Game Changers)
+      // Dec 14, 2026 WotC Commander Bracket 2 (Core): 0 GC, 0 Fast Mana GC, 0 ET, 0 MLD
       return {
         maxGameChangers: 0,
+        maxFastManaGameChangers: 0,
         maxExtraTurns: 0,
         maxMld: 0,
         maxTutors: 999,
@@ -1057,8 +1064,10 @@ function getBracketLimits(bracketTarget: BracketTarget = 'any'): BracketLimits {
         maxSalt: 999,
       };
     case 3:
+      // Dec 14, 2026 WotC Commander Bracket 3 (Clash): <=3 GC, 0 Permanent Fast Mana GC, <=2 non-chaining ET, 0 MLD
       return {
         maxGameChangers: 3,
+        maxFastManaGameChangers: 0,
         maxExtraTurns: 2,
         maxMld: 0,
         maxTutors: 999,
@@ -1067,11 +1076,24 @@ function getBracketLimits(bracketTarget: BracketTarget = 'any'): BracketLimits {
         maxSalt: 999,
       };
     case 4:
+      // Dec 14, 2026 WotC Commander Bracket 4 (High-Power): <=6 GC, <=3 Permanent Fast Mana GC, 0 MLD
+      return {
+        maxGameChangers: 6,
+        maxFastManaGameChangers: 3,
+        maxExtraTurns: 999,
+        maxMld: 0,
+        maxTutors: 999,
+        maxWipes: 999,
+        maxCounterspells: 999,
+        maxSalt: 999,
+      };
     case 5:
     case 'any':
     default:
+      // Dec 14, 2026 WotC Commander Bracket 5 (Unlimited / cEDH): unrestricted
       return {
         maxGameChangers: 999,
+        maxFastManaGameChangers: 999,
         maxExtraTurns: 999,
         maxMld: 999,
         maxTutors: 999,
@@ -1123,6 +1145,7 @@ export function rankOwnedCommanders(
 
     // Respect hard bracket caps on the commander itself
     if (limits.maxGameChangers === 0 && isGameChangerCard(c, cardMeta)) return false;
+    if (limits.maxFastManaGameChangers === 0 && isFastManaGameChanger(c)) return false;
     const oracleLow = (c.oracleText || '').toLowerCase();
     if (limits.maxMld === 0 && isMassLandDenial(oracleLow)) return false;
     if (limits.maxExtraTurns === 0 && isExtraTurnCard(oracleLow)) return false;
@@ -1447,6 +1470,7 @@ export function buildSynergisticWhatIfDeck(
   const isCounterSpellText = (t: string) => /counter target (?:spell|creature|noncreature|instant|sorcery|artifact|enchantment|activated|triggered)/.test(t);
 
   let gcCount = isGameChangerCard(commander, cardMeta) ? 1 : 0;
+  let fastManaGcCount = isFastManaGameChanger(commander) ? 1 : 0;
   let etCount = (cmdLiveMeta?.extraTurns !== undefined ? Boolean(cmdLiveMeta.extraTurns) : isExtraTurnCard(cmdOracleLow)) ? 1 : 0;
   let mldCount = (cmdLiveMeta?.massLandDenial !== undefined ? Boolean(cmdLiveMeta.massLandDenial) : isMassLandDenial(cmdOracleLow)) ? 1 : 0;
   let tutorCount = (cmdLiveMeta?.tutor !== undefined ? Boolean(cmdLiveMeta.tutor) : cmdRoles.has('tutor')) ? 1 : 0;
@@ -1456,6 +1480,7 @@ export function buildSynergisticWhatIfDeck(
 
   const canPickUnderBracket = (cand: ScoredCandidate): boolean => {
     const nextGc = gcCount + (cand.isGameChanger ? 1 : 0);
+    const nextFastManaGc = fastManaGcCount + (cand.isFastManaGameChanger ? 1 : 0);
     const nextEt = etCount + (cand.isExtraTurn ? 1 : 0);
     const nextMld = mldCount + (cand.isMld ? 1 : 0);
     const nextTutor = tutorCount + (cand.roles.has('tutor') ? 1 : 0);
@@ -1465,6 +1490,7 @@ export function buildSynergisticWhatIfDeck(
     const nextSalt = runningSalt + cand.salt;
 
     if (nextGc > limits.maxGameChangers) return false;
+    if (nextFastManaGc > limits.maxFastManaGameChangers) return false;
     if (nextEt > limits.maxExtraTurns) return false;
     if (nextMld > limits.maxMld) return false;
     if (nextTutor > limits.maxTutors) return false;
@@ -1476,6 +1502,7 @@ export function buildSynergisticWhatIfDeck(
 
   const recordBracketFlags = (cand: ScoredCandidate) => {
     if (cand.isGameChanger) gcCount++;
+    if (cand.isFastManaGameChanger) fastManaGcCount++;
     if (cand.isExtraTurn) etCount++;
     if (cand.isMld) mldCount++;
     if (cand.roles.has('tutor')) tutorCount++;
@@ -1922,8 +1949,8 @@ export function buildSynergisticWhatIfDeck(
   );
 
   // Calibrated Deck Power Score (0..100) anchored to real Commander Brackets 1–5:
-  // - B1 Exhibition: ~30–48 | B2 Core/Precon: ~45–58 | B3 Upgraded: ~58–71
-  // - B4 Optimized: ~72–85  | B5 cEDH: ~86–98
+  // - B1 Exhibition: ~30–48 | B2 Core/Precon: ~45–58 | B3 Clash: ~58–71
+  // - B4 High-Power: ~72–85 | B5 Unlimited / cEDH: ~86–98
   const gcPts = Math.min(18, exactGcCount * 3.5);
   const tutorPts = Math.min(12, exactTutorsCount * 2.5);
   const catalystPts = Math.min(10, catalystCount * 1.4 + stapleCount * 0.45);

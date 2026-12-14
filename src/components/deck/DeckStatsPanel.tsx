@@ -308,14 +308,14 @@ const SALT_STYLES: Record<'Mild' | 'Spicy' | 'Salty' | 'Extra Salty', { bg: stri
 };
 
 const BRACKET_GUIDE: { level: 1 | 2 | 3 | 4 | 5; name: string; criteria: string }[] = [
-  { level: 1, name: 'Exhibition', criteria: 'Theme-first (9+ turns): 0 Game Changers, 0 MLD, 0 Extra Turns, 0 2-card combos, minimal disruption' },
-  { level: 2, name: 'Core', criteria: 'Focused fair Magic (8+ turns): 0 Game Changers, 0 MLD, 0 Extra Turns, 0 2-card infinite combos' },
-  { level: 3, name: 'Upgraded', criteria: 'Tuned (6+ turns): up to 3 Game Changers, 1–2 Extra Turns (no chaining), 0 MLD, late-game 2-card combos' },
-  { level: 4, name: 'Optimized', criteria: 'High power (4+ turns): 4+ Game Changers, Mass Land Denial, chaining Extra Turns, or early-game 2-card combos' },
-  { level: 5, name: 'cEDH', criteria: 'Competitive tournament meta: high Game Changer & tutor density, lean curve, and maximum efficiency' },
+  { level: 1, name: 'Exhibition', criteria: 'Theme-first (9+ turns): 0 Game Changers, 0 Fast Mana GC, 0 MLD, 0 Extra Turns, 0 2-card combos, minimal disruption' },
+  { level: 2, name: 'Core', criteria: 'Focused fair Magic (8+ turns): 0 Game Changers, 0 Fast Mana GC, 0 MLD, 0 Extra Turns, 0 2-card infinite combos' },
+  { level: 3, name: 'Clash', criteria: 'Tuned (6+ turns): up to 3 Game Changers, 0 Permanent Fast Mana GC, 0 two-card infinite combos, 0 MLD, no chaining Extra Turns' },
+  { level: 4, name: 'High-Power', criteria: 'High power (4+ turns): up to 6 Game Changers, up to 3 Permanent Fast Mana GC, 2-card infinite combos allowed, 0 MLD' },
+  { level: 5, name: 'Unlimited / cEDH', criteria: 'Unrestricted / competitive meta: 7+ Game Changers, 4+ Permanent Fast Mana GC, Mass Land Denial, or cEDH efficiency' },
 ];
 
-const WOTC_BRACKETS_URL = 'https://magic.wizards.com/en/news/announcements/introducing-commander-brackets-beta';
+const WOTC_BRACKETS_URL = 'https://magic.wizards.com/en/news/announcements/commander-brackets-beta-update-december-14-2026';
 
 function scryfallCardUrl(name: string): string {
   return `https://scryfall.com/search?q=%21${encodeURIComponent(`"${name}"`)}`;
@@ -629,7 +629,9 @@ export const DeckStatsTopBar: React.FC<DeckStatsTopBarProps> = ({ stats }) => {
                 listSource: 'Scryfall list',
                 count: stats.bracket.gameChangers.length,
                 items: stats.bracket.gameChangers.map((name) => ({
-                  label: name,
+                  label: stats.bracket.fastManaGameChangers?.includes(name)
+                    ? `${name} (Fast Mana)`
+                    : name,
                   url: scryfallCardUrl(name),
                 })),
                 empty: 'None detected',
@@ -763,14 +765,12 @@ export const DeckStatsTopBar: React.FC<DeckStatsTopBarProps> = ({ stats }) => {
                     combo.bracketTag === 'R' || combo.bracketTag === 'E'
                       ? 'Early-Game (Bracket 4+)'
                       : combo.bracketTag === 'S'
-                        ? 'Late-Game (Bracket 3+)'
+                        ? 'Two-Card Infinite (Bracket 4+)'
                         : 'Casual / Precon Synergy';
                   const tagStyle =
-                    combo.bracketTag === 'R' || combo.bracketTag === 'E'
+                    combo.bracketTag === 'R' || combo.bracketTag === 'E' || combo.bracketTag === 'S'
                       ? 'bg-[#f8d7d0] border-[#9e2a1e] text-[#7a1d14]'
-                      : combo.bracketTag === 'S'
-                        ? 'bg-[#f6e3b0] border-[#8a6518] text-[#5c3a08]'
-                        : 'bg-[#dcecd8] border-[#2f6e3a] text-[#1e4d26]';
+                      : 'bg-[#dcecd8] border-[#2f6e3a] text-[#1e4d26]';
                   return (
                     <div
                       key={combo.id || combo.cards.join('+')}

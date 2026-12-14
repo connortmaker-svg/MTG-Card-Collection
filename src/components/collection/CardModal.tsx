@@ -1340,7 +1340,9 @@ export const CardModal: React.FC<CardModalProps> = ({
                     <div className="text-base font-arena font-extrabold text-[#2a1c0d]">
                       {cardStats.minBracket === 1
                         ? 'Bracket 1–2'
-                        : `Bracket ${cardStats.minBracket}+`}
+                        : cardStats.minBracket === 5
+                          ? 'Bracket 5'
+                          : `Bracket ${cardStats.minBracket}+`}
                     </div>
                     <div className="text-[11px] text-[#5a4325] leading-snug">
                       {cardStats.minBracketLabel}
@@ -1407,6 +1409,11 @@ export const CardModal: React.FC<CardModalProps> = ({
                       {cardStats.isGameChanger && (
                         <span className="px-2 py-0.5 rounded-[2px] bg-[#752718] text-white text-[11px] font-bold">
                           Game Changer
+                        </span>
+                      )}
+                      {cardStats.isFastManaGameChanger && (
+                        <span className="px-2 py-0.5 rounded-[2px] bg-[#9c3d0c] text-[#fff6e5] text-[11px] font-bold">
+                          Permanent Fast Mana GC (B4+)
                         </span>
                       )}
                       {cardStats.isMassLandDenial && (
