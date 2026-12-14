@@ -75,7 +75,41 @@ export const WantListView: React.FC<WantListViewProps> = ({
   const [addDeckId, setAddDeckId] = useState('');
   const [addPriority, setAddPriority] = useState<'high' | 'medium' | 'low'>('medium');
   const [pendingAcquire, setPendingAcquire] = useState<WantListItem | null>(null);
+  const [deckPickerItemId, setDeckPickerItemId] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
+
+  // Close open per-card deck assignment popover on outside click or Escape
+  useEffect(() => {
+    if (!deckPickerItemId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDeckPickerItemId(null);
+    };
+    const onDocClick = () => setDeckPickerItemId(null);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('click', onDocClick);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('click', onDocClick);
+    };
+  }, [deckPickerItemId]);
+
+  const deckById = useMemo(() => {
+    const map = new Map<string, CommanderDeck>();
+    for (const d of decks) map.set(d.id, d);
+    return map;
+  }, [decks]);
+
+  const physicalDecks = useMemo(() => decks.filter((d) => d.kind !== 'sandbox'), [decks]);
+  const whatIfDecks = useMemo(() => decks.filter((d) => d.kind === 'sandbox'), [decks]);
+
+  const handleAssignItemDeck = async (item: WantListItem, deck: CommanderDeck | null) => {
+    setDeckPickerItemId(null);
+    if (!deck) {
+      await onUpdateWantItem(item.id, { targetDeckId: '', targetDeckName: '' });
+    } else {
+      await onUpdateWantItem(item.id, { targetDeckId: deck.id, targetDeckName: deck.name });
+    }
+  };
 
   useEffect(() => {
     const q = addQuery.trim();
@@ -108,15 +142,20 @@ export const WantListView: React.FC<WantListViewProps> = ({
     return wantList
       .filter((item) => {
         if (priorityFilter !== 'all' && item.priority !== priorityFilter) return false;
-        if (deckFilter !== 'all' && (item.targetDeckId || '') !== deckFilter) return false;
+        if (deckFilter === '__generic__') {
+          if (item.targetDeckId) return false;
+        } else if (deckFilter !== 'all' && (item.targetDeckId || '') !== deckFilter) {
+          return false;
+        }
         if (q) {
-          const hay = `${item.card.name} ${item.card.setCode} ${item.notes || ''} ${item.targetDeckName || ''}`.toLowerCase();
+          const liveDeckName = (item.targetDeckId && deckById.get(item.targetDeckId)?.name) || item.targetDeckName || '';
+          const hay = `${item.card.name} ${item.card.setCode} ${item.notes || ''} ${liveDeckName}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
       })
       .sort((a, b) => order[a.priority] - order[b.priority] || a.card.name.localeCompare(b.card.name));
-  }, [wantList, priorityFilter, deckFilter, deferredTextFilter]);
+  }, [wantList, priorityFilter, deckFilter, deferredTextFilter, deckById]);
 
   const totalCost = useMemo(() => {
     return filteredItems.reduce((sum, item) => {
@@ -135,7 +174,11 @@ export const WantListView: React.FC<WantListViewProps> = ({
   // Priority Carts grouped (respecting active deckFilter so you can buy one deck's High Priority cart if desired)
   const priorityCarts = useMemo(() => {
     const base = wantList.filter((item) => {
-      if (deckFilter !== 'all' && (item.targetDeckId || '') !== deckFilter) return false;
+      if (deckFilter === '__generic__') {
+        if (item.targetDeckId) return false;
+      } else if (deckFilter !== 'all' && (item.targetDeckId || '') !== deckFilter) {
+        return false;
+      }
       return true;
     });
     const high = base.filter((i) => i.priority === 'high');
@@ -289,7 +332,11 @@ export const WantListView: React.FC<WantListViewProps> = ({
               </h2>
               <p className="text-xs text-[#5a4325]">
                 Pick a priority cart below, then send it straight to TCGplayer, Card Kingdom, Mana Pool, or Cardmarket.
-                {deckFilter !== 'all' ? ' (Filtered to selected deck.)' : ''}
+                {deckFilter === '__generic__'
+                  ? ' (Filtered to Generic / Any Deck wants.)'
+                  : deckFilter !== 'all'
+                    ? ' (Filtered to selected deck.)'
+                    : ''}
               </p>
             </div>
             <span className="text-[11px] italic text-[#5a4325]">
@@ -466,7 +513,7 @@ export const WantListView: React.FC<WantListViewProps> = ({
               onChange={(e) => setAddDeckId(e.target.value)}
               className="parch-input px-3 py-2 text-sm"
             >
-              <option value="">No Specific Deck</option>
+              <option value="">Generic / Any Deck</option>
               {decks.map((d) => (
                 <option key={d.id} value={d.id}>
                   For: {d.name}
@@ -544,20 +591,19 @@ export const WantListView: React.FC<WantListViewProps> = ({
             className="parch-input px-3 py-1.5 text-sm"
           />
 
-          {decks.length > 0 && (
-            <select
-              value={deckFilter}
-              onChange={(e) => setDeckFilter(e.target.value)}
-              className="parch-input px-2.5 py-1.5 text-sm"
-            >
-              <option value="all">All Decks</option>
-              {decks.map((d) => (
-                <option key={d.id} value={d.id}>
-                  Deck: {d.name}
-                </option>
-              ))}
-            </select>
-          )}
+          <select
+            value={deckFilter}
+            onChange={(e) => setDeckFilter(e.target.value)}
+            className="parch-input px-2.5 py-1.5 text-sm"
+          >
+            <option value="all">All Decks &amp; Generic</option>
+            <option value="__generic__">Generic / Any Deck</option>
+            {decks.map((d) => (
+              <option key={d.id} value={d.id}>
+                Deck: {d.name}
+              </option>
+            ))}
+          </select>
         </div>
       </div>
 
@@ -628,12 +674,109 @@ export const WantListView: React.FC<WantListViewProps> = ({
                       <span className="font-mono-num text-[#2b5276] font-bold">
                         {item.anyPrinting ? 'Any Printing' : `${c.setCode} #${c.collectorNumber}`}
                       </span>
-                      {item.targetDeckName && (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[2px] bg-[#dce8f5] border border-[#2b5276] text-[#1d3c5c] text-[10px] font-semibold">
-                          <Swords className="w-2.5 h-2.5" />
-                          {item.targetDeckName}
-                        </span>
-                      )}
+
+                      {/* Clickable Deck / Generic Assignment Picker */}
+                      <div className="relative" onClick={(e) => e.stopPropagation()}>
+                        {(() => {
+                          const assignedDeck = item.targetDeckId ? deckById.get(item.targetDeckId) : undefined;
+                          const assignedLabel = assignedDeck?.name || item.targetDeckName || '';
+                          const isPickerOpen = deckPickerItemId === item.id;
+                          return (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDeckPickerItemId((prev) => (prev === item.id ? null : item.id))
+                                }
+                                title="Click to assign this card to a specific deck or Generic / Any Deck"
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[2px] border text-[10px] font-semibold cursor-pointer transition-colors max-w-[175px] ${
+                                  assignedLabel
+                                    ? 'bg-[#dce8f5] hover:bg-[#c8ddf2] border-[#2b5276] text-[#1d3c5c]'
+                                    : 'bg-[#fbf3dc] hover:bg-[#f0e0b6] border-[#a9874f] text-[#5a4325]'
+                                }`}
+                              >
+                                <Swords className="w-2.5 h-2.5 shrink-0" />
+                                <span className="truncate">
+                                  {assignedLabel || 'Generic / Any Deck'}
+                                </span>
+                                <ChevronDown className="w-2.5 h-2.5 shrink-0 opacity-75" />
+                              </button>
+
+                              {isPickerOpen && (
+                                <div className="absolute left-0 top-full mt-1 z-30 w-56 max-h-64 overflow-y-auto rounded-[4px] bg-[#fbf3dc] border-2 border-[#6e5018] shadow-xl py-1 text-left">
+                                  <div className="px-2.5 py-1 text-[10px] font-arena font-bold uppercase tracking-wider text-[#5a4325] border-b border-[#d4be8e]">
+                                    Assign Card Purpose
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleAssignItemDeck(item, null)}
+                                    className={`w-full px-2.5 py-1.5 text-xs flex items-center justify-between gap-2 hover:bg-[#efe0b8] cursor-pointer ${
+                                      !item.targetDeckId ? 'font-bold text-[#2a1606] bg-[#f3e5bf]' : 'text-[#4a2c0c]'
+                                    }`}
+                                  >
+                                    <span>Generic / Any Deck</span>
+                                    {!item.targetDeckId && <Check className="w-3.5 h-3.5 text-[#2f6e3a] shrink-0" />}
+                                  </button>
+
+                                  {physicalDecks.length > 0 && (
+                                    <>
+                                      <div className="px-2.5 pt-1.5 pb-0.5 text-[9px] font-arena font-bold uppercase tracking-wider text-[#6e5018]">
+                                        Physical Decks
+                                      </div>
+                                      {physicalDecks.map((d) => {
+                                        const isActive = item.targetDeckId === d.id;
+                                        return (
+                                          <button
+                                            key={d.id}
+                                            type="button"
+                                            onClick={() => void handleAssignItemDeck(item, d)}
+                                            className={`w-full px-2.5 py-1.5 text-xs flex items-center justify-between gap-2 hover:bg-[#efe0b8] cursor-pointer ${
+                                              isActive ? 'font-bold text-[#1d3c5c] bg-[#dce8f5]' : 'text-[#2a1606]'
+                                            }`}
+                                          >
+                                            <span className="truncate">{d.name}</span>
+                                            {isActive && <Check className="w-3.5 h-3.5 text-[#2f6e3a] shrink-0" />}
+                                          </button>
+                                        );
+                                      })}
+                                    </>
+                                  )}
+
+                                  {whatIfDecks.length > 0 && (
+                                    <>
+                                      <div className="px-2.5 pt-1.5 pb-0.5 text-[9px] font-arena font-bold uppercase tracking-wider text-[#2b5276]">
+                                        What-If Decks
+                                      </div>
+                                      {whatIfDecks.map((d) => {
+                                        const isActive = item.targetDeckId === d.id;
+                                        return (
+                                          <button
+                                            key={d.id}
+                                            type="button"
+                                            onClick={() => void handleAssignItemDeck(item, d)}
+                                            className={`w-full px-2.5 py-1.5 text-xs flex items-center justify-between gap-2 hover:bg-[#efe0b8] cursor-pointer ${
+                                              isActive ? 'font-bold text-[#1d3c5c] bg-[#dce8f5]' : 'text-[#2a1606]'
+                                            }`}
+                                          >
+                                            <span className="truncate">{d.name}</span>
+                                            {isActive && <Check className="w-3.5 h-3.5 text-[#2f6e3a] shrink-0" />}
+                                          </button>
+                                        );
+                                      })}
+                                    </>
+                                  )}
+
+                                  {decks.length === 0 && (
+                                    <div className="px-2.5 py-1.5 text-[11px] italic text-[#5a4325]">
+                                      Create a deck in the Decks tab to assign cards to it.
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
+                      </div>
                     </div>
 
                     {/* Priority + Foil + Any Printing toggles */}

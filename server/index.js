@@ -1179,11 +1179,16 @@ app.put('/api/vault/wantlist/:itemId', (req, res) => {
   const idx = vault.wantList.findIndex((w) => w.id === itemId);
   if (idx === -1) return res.status(404).json({ error: 'Want list item not found' });
 
-  vault.wantList[idx] = {
+  const next = {
     ...vault.wantList[idx],
     ...req.body,
     id: vault.wantList[idx].id,
   };
+  if (next.targetDeckId === '' || next.targetDeckId === null) {
+    delete next.targetDeckId;
+    delete next.targetDeckName;
+  }
+  vault.wantList[idx] = next;
   saveVault(vault);
   res.json({ ok: true, wantList: vault.wantList });
 });
