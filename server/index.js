@@ -1002,6 +1002,7 @@ app.post('/api/vault/decks', (req, res) => {
   const {
     name,
     kind,
+    ownerName,
     derivedFromDeckId,
     derivedFromDeckName,
     preconDeconstruct,
@@ -1013,10 +1014,14 @@ app.post('/api/vault/decks', (req, res) => {
     tokens,
   } = req.body;
   const now = new Date().toISOString();
+  const normalizedKind =
+    kind === 'sandbox' || kind === 'friend' ? kind : 'collection';
+  const trimmedOwner = typeof ownerName === 'string' ? ownerName.trim() : '';
   const deck = {
     id: crypto.randomUUID(),
     name: (name || 'Untitled Commander Deck').trim(),
-    kind: kind === 'sandbox' ? 'sandbox' : 'collection',
+    kind: normalizedKind,
+    ownerName: trimmedOwner || undefined,
     derivedFromDeckId: derivedFromDeckId || undefined,
     derivedFromDeckName: derivedFromDeckName || undefined,
     preconDeconstruct: preconDeconstruct || undefined,

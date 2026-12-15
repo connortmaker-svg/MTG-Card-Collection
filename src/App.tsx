@@ -131,6 +131,7 @@ export function App() {
   const [selectedDeckId, setSelectedDeckId] = useState<string | null>(null);
   const [archidektOpen, setArchidektOpen] = useState(false);
   const [importPreset, setImportPreset] = useState<'import' | 'receive'>('import');
+  const [importDefaultKind, setImportDefaultKind] = useState<DeckKind | undefined>(undefined);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [validateDeckTarget, setValidateDeckTarget] = useState<CommanderDeck | null>(null);
   const [validateCollectionMode, setValidateCollectionMode] = useState(false);
@@ -370,8 +371,17 @@ export function App() {
   };
 
   // Deck handlers
-  const handleCreateDeck = async (name: string, kind: DeckKind = 'collection') => {
-    const res = await api.createDeck({ name, kind, cards: [] });
+  const handleCreateDeck = async (
+    name: string,
+    kind: DeckKind = 'collection',
+    ownerName?: string
+  ) => {
+    const res = await api.createDeck({
+      name,
+      kind,
+      ownerName: ownerName?.trim() || undefined,
+      cards: [],
+    });
     setVault((prev) => ({ ...prev, decks: res.decks }));
     return res.deck;
   };
@@ -445,7 +455,7 @@ export function App() {
     setSelectedDeckId(res.deck.id);
     setActiveTab('decks');
     flashToast(
-      `Saved ${payload.kind === 'sandbox' ? 'What-If' : 'Physical'} deck "${res.deck.name}"!`
+      `Saved ${payload.kind === 'sandbox' ? 'What-If' : payload.kind === 'friend' ? "Friend's" : 'Physical'} deck "${res.deck.name}"!`
     );
     return res.deck;
   };
@@ -978,6 +988,7 @@ export function App() {
       totalPaidUsd?: number | null;
       deckName: string;
       kind: DeckKind;
+      ownerName?: string;
     }
   ) => {
     let nextDecks = vault.decks;
@@ -1003,6 +1014,7 @@ export function App() {
       const createdRes = await api.createDeck({
         name: options.deckName,
         kind: options.kind,
+        ownerName: options.ownerName?.trim() || undefined,
         description: preview.description,
         sourceUrl: preview.sourceUrl,
         archidektId: preview.archidektId,
@@ -1169,10 +1181,12 @@ export function App() {
                 }}
                 onOpenArchidektImport={() => {
                   setImportPreset('import');
+                  setImportDefaultKind(undefined);
                   setArchidektOpen(true);
                 }}
                 onOpenBulkInsertDeck={() => {
                   setImportPreset('receive');
+                  setImportDefaultKind('collection');
                   setArchidektOpen(true);
                 }}
                 onExportBackup={handleExportBackup}
@@ -1195,12 +1209,14 @@ export function App() {
                 onGiveAwayDeck={handleGiveAwayDeck}
                 onCreateWhatIfWithSwaps={handleCreateWhatIfWithSwaps}
                 onOpenDeckbuilder={() => setActiveTab('deckbuilding')}
-                onOpenArchidektImport={() => {
+                onOpenArchidektImport={(defaultKind) => {
                   setImportPreset('import');
+                  setImportDefaultKind(defaultKind);
                   setArchidektOpen(true);
                 }}
                 onOpenBulkInsertDeck={() => {
                   setImportPreset('receive');
+                  setImportDefaultKind('collection');
                   setArchidektOpen(true);
                 }}
                 onInspectCard={(card, tab = 'details') => setInspected({ card, tab })}
@@ -1312,6 +1328,7 @@ export function App() {
           <ArchidektImportModal
             open={archidektOpen}
             initialPreset={importPreset}
+            defaultDeckKind={importDefaultKind}
             collection={vault.collection}
             onClose={() => setArchidektOpen(false)}
             onConfirmImport={handleConfirmArchidektImport}

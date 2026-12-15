@@ -4,6 +4,7 @@ import type {
   CardLiveStats,
   CollectionEntry,
   CommanderDeck,
+  DeckKind,
 } from '../types';
 import {
   canBeCommander,
@@ -31,7 +32,7 @@ import {
 export interface CardDeckUsage {
   deckId: string;
   deckName: string;
-  deckKind: 'collection' | 'sandbox';
+  deckKind: DeckKind;
   quantity: number;
   isCommander: boolean;
   isMaybeboard: boolean;

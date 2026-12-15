@@ -86,14 +86,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
     };
   }, [collection, wantList]);
 
-  const { realDecksCount, brewDecksCount } = useMemo(() => {
+  const { realDecksCount, brewDecksCount, friendDecksCount } = useMemo(() => {
     let real = 0;
     let brew = 0;
+    let friend = 0;
     for (const d of decks) {
-      if (getDeckKind(d) === 'sandbox') brew++;
+      const k = getDeckKind(d);
+      if (k === 'sandbox') brew++;
+      else if (k === 'friend') friend++;
       else real++;
     }
-    return { realDecksCount: real, brewDecksCount: brew };
+    return { realDecksCount: real, brewDecksCount: brew, friendDecksCount: friend };
   }, [decks]);
 
   const topDeckSummaries = useMemo(() => {
@@ -181,6 +184,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             <div className="text-2xl font-bold font-mono-num text-[#2b5276] mt-1">{decks.length}</div>
             <div className="text-xs text-[#5a4325] mt-0.5">
               {realDecksCount} Physical • {brewDecksCount} What-If
+              {friendDecksCount > 0 ? ` • ${friendDecksCount} Friends'` : ''}
             </div>
           </button>
 
@@ -243,7 +247,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {topDeckSummaries.map(({ deck, st }) => {
-              const isSandbox = getDeckKind(deck) === 'sandbox';
+              const kind = getDeckKind(deck);
               const cmdr = deck.cards.find((c) => c.isCommander);
               const art = deck.coverArt || cmdr?.card.artCrop || deck.cards[0]?.card.artCrop;
               return (
@@ -269,12 +273,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
                       </div>
                       <span
                         className={`px-1.5 py-0.5 rounded-[2px] font-arena text-[10px] font-bold border ${
-                          isSandbox
+                          kind === 'sandbox'
                             ? 'bg-[#2b5276] text-[#f3f7fc] border-[#9cc7ea]'
-                            : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
+                            : kind === 'friend'
+                              ? 'bg-[#5a2d82] text-[#f7f0ff] border-[#d5b4ff]'
+                              : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
                         }`}
                       >
-                        {isSandbox ? 'Brew' : 'My Deck'}
+                        {kind === 'sandbox'
+                          ? 'Brew'
+                          : kind === 'friend'
+                            ? deck.ownerName
+                              ? `Friend · ${deck.ownerName}`
+                              : 'Friend'
+                            : 'My Deck'}
                       </span>
                     </div>
                     <div className="absolute bottom-2 left-3 right-3">

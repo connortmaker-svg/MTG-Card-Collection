@@ -26,6 +26,7 @@ import {
   BookOpen,
   Compass,
   Coins,
+  Users,
 } from 'lucide-react';
 import { api } from '../../api';
 import type {
@@ -345,8 +346,11 @@ export const CardModal: React.FC<CardModalProps> = ({
 
   const ownership = getOwnershipSummary(selectedCard, collection);
   const isMultiCopy = allowsMultipleCopies(selectedCard);
-  const targetIsSandbox = targetDeck ? getDeckKind(targetDeck) === 'sandbox' : false;
-  const targetIsCollectionDeck = Boolean(targetDeck && !targetIsSandbox);
+  const targetDeckKind = targetDeck ? getDeckKind(targetDeck) : 'collection';
+  const targetIsSandbox = targetDeckKind === 'sandbox';
+  const targetIsFriend = targetDeckKind === 'friend';
+  const targetIsFreeBuild = targetIsSandbox || targetIsFriend;
+  const targetIsCollectionDeck = Boolean(targetDeck && !targetIsFreeBuild);
 
   const selectedDeckQty = deckQtyByPrintingId.get(selectedCard.id) || 0;
   const singletonDeckEntry = !isMultiCopy ? deckEntriesForCard[0] || null : null;
@@ -505,6 +509,7 @@ export const CardModal: React.FC<CardModalProps> = ({
 
   const collectionDecks = decks.filter((d) => getDeckKind(d) === 'collection');
   const sandboxDecks = decks.filter((d) => getDeckKind(d) === 'sandbox');
+  const friendDecks = decks.filter((d) => getDeckKind(d) === 'friend');
 
   return (
     <div
@@ -983,18 +988,26 @@ export const CardModal: React.FC<CardModalProps> = ({
             {decks.length > 0 && (
               <div
                 className={`w-full max-w-[330px] rounded-[3px] p-3.5 space-y-2.5 border ${
-                  targetIsSandbox
-                    ? 'bg-[#e3edf7] border-[#2b5276]'
-                    : 'bg-[#f6e8c8] border-[#6e5018]'
+                  targetIsFriend
+                    ? 'bg-[#f1e7ff] border-[#5a2d82]'
+                    : targetIsSandbox
+                      ? 'bg-[#e3edf7] border-[#2b5276]'
+                      : 'bg-[#f6e8c8] border-[#6e5018]'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span
                     className={`font-arena text-xs font-bold tracking-wider flex items-center gap-1.5 truncate ${
-                      targetIsSandbox ? 'text-[#1d3c5c]' : 'text-[#4a2c0c]'
+                      targetIsFriend
+                        ? 'text-[#431c66]'
+                        : targetIsSandbox
+                          ? 'text-[#1d3c5c]'
+                          : 'text-[#4a2c0c]'
                     }`}
                   >
-                    {targetIsSandbox ? (
+                    {targetIsFriend ? (
+                      <Users className="w-3.5 h-3.5 shrink-0" />
+                    ) : targetIsSandbox ? (
                       <FlaskConical className="w-3.5 h-3.5 shrink-0" />
                     ) : (
                       <Swords className="w-3.5 h-3.5 shrink-0" />
@@ -1003,12 +1016,20 @@ export const CardModal: React.FC<CardModalProps> = ({
                   </span>
                   <span
                     className={`px-1.5 py-0.5 rounded-[2px] text-[9px] font-arena font-bold uppercase shrink-0 border ${
-                      targetIsSandbox
-                        ? 'bg-[#2b5276] text-[#f3f7fc] border-[#1d3c5c]'
-                        : 'bg-[#c9a24a] text-[#2a1c0d] border-[#6b4c14]'
+                      targetIsFriend
+                        ? 'bg-[#5a2d82] text-[#f7f0ff] border-[#3a1959]'
+                        : targetIsSandbox
+                          ? 'bg-[#2b5276] text-[#f3f7fc] border-[#1d3c5c]'
+                          : 'bg-[#c9a24a] text-[#2a1c0d] border-[#6b4c14]'
                     }`}
                   >
-                    {targetIsSandbox ? 'What-If Deck' : 'Physical Deck'}
+                    {targetIsFriend
+                      ? targetDeck?.ownerName
+                        ? `Friend · ${targetDeck.ownerName}`
+                        : "Friend's Deck"
+                      : targetIsSandbox
+                        ? 'What-If Deck'
+                        : 'Physical Deck'}
                   </span>
                 </div>
 
@@ -1033,6 +1054,15 @@ export const CardModal: React.FC<CardModalProps> = ({
                         {sandboxDecks.map((d) => (
                           <option key={d.id} value={d.id}>
                             {d.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {friendDecks.length > 0 && (
+                      <optgroup label="Friends' Decks">
+                        {friendDecks.map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {d.ownerName ? `${d.name} (${d.ownerName})` : d.name}
                           </option>
                         ))}
                       </optgroup>
@@ -1141,7 +1171,7 @@ export const CardModal: React.FC<CardModalProps> = ({
                         className="w-full arena-btn-primary py-2 text-xs flex items-center justify-center gap-1.5 cursor-pointer"
                       >
                         <Plus className="w-4 h-4" />
-                        ADD TO {targetIsSandbox ? 'BREW' : 'DECK'} (1)
+                        ADD TO {targetIsFriend ? "FRIEND'S DECK" : targetIsSandbox ? 'BREW' : 'DECK'} (1)
                       </button>
                     )}
                   </div>
@@ -1749,9 +1779,11 @@ export const CardModal: React.FC<CardModalProps> = ({
                           <span
                             key={u.deckId}
                             className={`px-2 py-0.5 rounded-[2px] text-[10px] font-semibold border inline-flex items-center gap-1 ${
-                              u.deckKind === 'sandbox'
-                                ? 'bg-[#e3edf7] border-[#2b5276]/60 text-[#1d3c5c]'
-                                : 'bg-[#f4e0a6] border-[#8a6518]/70 text-[#3b240c]'
+                              u.deckKind === 'friend'
+                                ? 'bg-[#efe3ff] border-[#5a2d82]/60 text-[#431c66]'
+                                : u.deckKind === 'sandbox'
+                                  ? 'bg-[#e3edf7] border-[#2b5276]/60 text-[#1d3c5c]'
+                                  : 'bg-[#f4e0a6] border-[#8a6518]/70 text-[#3b240c]'
                             }`}
                           >
                             {u.isCommander && <Crown className="w-2.5 h-2.5 text-[#8a6518]" />}
@@ -1763,7 +1795,7 @@ export const CardModal: React.FC<CardModalProps> = ({
                       </div>
                     ) : (
                       <div className="text-xs italic text-[#7c623d]">
-                        Not currently in any Physical or What-If deck.
+                        Not currently in any Physical, What-If, or Friend&apos;s deck.
                       </div>
                     )}
                   </div>
@@ -1933,7 +1965,9 @@ export const CardModal: React.FC<CardModalProps> = ({
                       <div className="text-xs text-[#2b4259]">
                         {targetIsCollectionDeck
                           ? 'Real decks can only use land printings you own in your Collection.'
-                          : 'What-If Deck — mix any basic land printings freely.'}
+                          : targetIsFriend
+                            ? "Friend's Deck — mix any basic land printings freely."
+                            : 'What-If Deck — mix any basic land printings freely.'}
                       </div>
                     </div>
                     {ownership.ownedPrintings.length > 0 && (

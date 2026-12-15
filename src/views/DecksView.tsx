@@ -32,6 +32,7 @@ import {
   TrendingUp,
   Printer,
   FileText,
+  Users,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
@@ -121,7 +122,7 @@ interface DecksViewProps {
   cardMeta: Record<string, ArchidektCardMeta>;
   selectedDeckId: string | null;
   onSelectDeck: (deckId: string | null) => void;
-  onCreateDeck: (name: string, kind: DeckKind) => Promise<CommanderDeck>;
+  onCreateDeck: (name: string, kind: DeckKind, ownerName?: string) => Promise<CommanderDeck>;
   onCreateWhatIfDeck: (sourceDeck: CommanderDeck) => Promise<CommanderDeck>;
   onSaveBuiltWhatIfDeck: (payload: {
     name: string;
@@ -150,7 +151,7 @@ interface DecksViewProps {
     swaps: { addCard: CardData; cutEntry: DeckCardEntry | null }[]
   ) => Promise<CommanderDeck>;
   onOpenDeckbuilder?: () => void;
-  onOpenArchidektImport: () => void;
+  onOpenArchidektImport: (defaultKind?: DeckKind) => void;
   onOpenBulkInsertDeck?: () => void;
   onInspectCard: (card: CardData, tab?: 'details' | 'printings') => void;
   onInspectDeckCard: (card: CardData, tab: 'details' | 'printings', onSwap: (newCard: CardData) => void) => void;
@@ -165,7 +166,8 @@ interface DeckFullGridProps {
   commanders: DeckCardEntry[];
   typeGroups: { type: string; entries: DeckCardEntry[] }[];
   showMaybeboard: boolean;
-  isSandbox: boolean;
+  isFreeBuild: boolean;
+  isFriend: boolean;
   collectionIndex: CollectionIndex;
   offColorIdSet: Set<string>;
   onHoverCard: (card: CardData) => void;
@@ -180,7 +182,8 @@ const DeckFullGrid = memo<DeckFullGridProps>(({
   commanders,
   typeGroups,
   showMaybeboard,
-  isSandbox,
+  isFreeBuild,
+  isFriend,
   collectionIndex,
   offColorIdSet,
   onHoverCard,
@@ -211,7 +214,7 @@ const DeckFullGrid = memo<DeckFullGridProps>(({
               ? 'border-[#f87171] ring-1 ring-[#f87171]/60'
               : entry.isFoil
                 ? 'border-[#f3dc8f] foil-shimmer'
-                : isOwned
+                : isFriend || isOwned
                   ? 'border-[#6e5018]'
                   : 'border-[#fbbf24]/75'
           }`}
@@ -222,7 +225,7 @@ const DeckFullGrid = memo<DeckFullGridProps>(({
               alt={c.name}
               loading="lazy"
               decoding="async"
-              className={`w-full h-full object-cover ${!isOwned ? 'brightness-90 saturate-[0.85]' : ''}`}
+              className={`w-full h-full object-cover ${!isFriend && !isOwned ? 'brightness-90 saturate-[0.85]' : ''}`}
             />
           ) : (
             <div className="w-full h-full flex items-center justify-center p-2 text-xs text-center text-[#f0e4c6]">
@@ -242,24 +245,26 @@ const DeckFullGrid = memo<DeckFullGridProps>(({
             </span>
           )}
 
-          <span
-            title={
-              isExactOwned
-                ? `Owned exact printing (${exactOwned})`
-                : isOwned
-                  ? `Owned in another printing (${own.anyPrintingTotal} total)`
-                  : `Missing from your collection`
-            }
-            className={`absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded-[2px] text-[9px] font-bold uppercase tracking-wide shadow ${
-              isExactOwned
-                ? 'bg-[#2f6e3a]/95 text-white border border-[#9fe0a8]'
-                : isOwned
-                  ? 'bg-[#2b5276]/95 text-white border border-[#9cc7ea]'
-                  : 'bg-[#752718]/95 text-[#fff2eb] border border-[#d9957d]'
-            }`}
-          >
-            {isExactOwned ? 'Owned' : isOwned ? 'Alt Print' : 'Missing'}
-          </span>
+          {(!isFriend || isOwned) && (
+            <span
+              title={
+                isExactOwned
+                  ? `Owned exact printing (${exactOwned})`
+                  : isOwned
+                    ? `Owned in another printing (${own.anyPrintingTotal} total)`
+                    : `Missing from your collection`
+              }
+              className={`absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded-[2px] text-[9px] font-bold uppercase tracking-wide shadow ${
+                isExactOwned
+                  ? 'bg-[#2f6e3a]/95 text-white border border-[#9fe0a8]'
+                  : isOwned
+                    ? 'bg-[#2b5276]/95 text-white border border-[#9cc7ea]'
+                    : 'bg-[#752718]/95 text-[#fff2eb] border border-[#d9957d]'
+              }`}
+            >
+              {isExactOwned ? 'Owned' : isOwned ? 'Alt Print' : 'Missing'}
+            </span>
+          )}
 
           <div
             onClick={(e) => e.stopPropagation()}
@@ -276,9 +281,9 @@ const DeckFullGrid = memo<DeckFullGridProps>(({
                 </button>
                 <button
                   onClick={() => onSetBasicLandQty(c, entry.quantity + 1)}
-                  disabled={!isSandbox && entry.quantity >= exactOwned}
+                  disabled={!isFreeBuild && entry.quantity >= exactOwned}
                   title={
-                    !isSandbox && entry.quantity >= exactOwned
+                    !isFreeBuild && entry.quantity >= exactOwned
                       ? `All ${exactOwned} owned copies already in deck`
                       : 'Add 1 copy'
                   }
@@ -374,7 +379,8 @@ const DeckWorkspace: React.FC<DeckWorkspaceProps> = ({
   commanders,
   typeGroups,
   showMaybeboard,
-  isSandbox,
+  isFreeBuild,
+  isFriend,
   collectionIndex,
   offColorIdSet,
   onInspectEntry,
@@ -406,7 +412,7 @@ const DeckWorkspace: React.FC<DeckWorkspaceProps> = ({
             <p className="text-sm text-[#5a4325]">
               Click{' '}
               <strong className="text-[#2a1c0d]">
-                {isSandbox ? '+ Add Any Card' : '+ Add From Collection'}
+                {isFreeBuild ? '+ Add Any Card' : '+ Add From Collection'}
               </strong>{' '}
               above to start building visually!
             </p>
@@ -416,7 +422,8 @@ const DeckWorkspace: React.FC<DeckWorkspaceProps> = ({
             commanders={commanders}
             typeGroups={typeGroups}
             showMaybeboard={showMaybeboard}
-            isSandbox={isSandbox}
+            isFreeBuild={isFreeBuild}
+            isFriend={isFriend}
             collectionIndex={collectionIndex}
             offColorIdSet={offColorIdSet}
             onHoverCard={handleHoverCard}
@@ -498,6 +505,8 @@ export const DecksView: React.FC<DecksViewProps> = ({
   const [showMaybeboard, setShowMaybeboard] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
+  const [editingOwner, setEditingOwner] = useState(false);
+  const [ownerDraft, setOwnerDraft] = useState('');
   const [actionToast, setActionToast] = useState<string | null>(null);
   const [whatIfDiffOpen, setWhatIfDiffOpen] = useState(false);
   const [archidektExportOpen, setArchidektExportOpen] = useState(false);
@@ -555,7 +564,10 @@ export const DecksView: React.FC<DecksViewProps> = ({
   );
 
   const activeDeckKind: DeckKind = activeDeck ? getDeckKind(activeDeck) : 'collection';
+  const isPhysical = activeDeckKind === 'collection';
   const isSandbox = activeDeckKind === 'sandbox';
+  const isFriend = activeDeckKind === 'friend';
+  const isFreeBuild = isSandbox || isFriend;
 
   const [comboAnalysis, setComboAnalysis] = useState<DeckComboAnalysis>({
     combos: [],
@@ -621,15 +633,18 @@ export const DecksView: React.FC<DecksViewProps> = ({
     if (activeDeck) {
       setTitleDraft(activeDeck.name);
       setEditingTitle(false);
-      // Real decks always pick strictly from Collection; Sandbox defaults to Scryfall
-      setPickerSource(getDeckKind(activeDeck) === 'sandbox' ? 'scryfall' : 'collection');
+      setOwnerDraft(activeDeck.ownerName || '');
+      setEditingOwner(false);
+      // Real decks always pick strictly from Collection; What-If & Friends' decks default to Scryfall
+      const k = getDeckKind(activeDeck);
+      setPickerSource(k === 'collection' ? 'collection' : 'scryfall');
       setPickerOnlyLands(false);
     }
-  }, [activeDeck?.id, activeDeck?.kind]);
+  }, [activeDeck?.id, activeDeck?.kind, activeDeck?.ownerName]);
 
-  // Scryfall picker search (ONLY used for Sandbox / Brew decks)
+  // Scryfall picker search (used for What-If & Friends' decks)
   useEffect(() => {
-    if (!pickerOpen || !isSandbox || pickerSource !== 'scryfall' || !activeDeck || !deckStats) return;
+    if (!pickerOpen || !isFreeBuild || pickerSource !== 'scryfall' || !activeDeck || !deckStats) return;
     if (pickerTimer.current) window.clearTimeout(pickerTimer.current);
     const q = pickerQuery.trim();
     pickerTimer.current = window.setTimeout(async () => {
@@ -666,7 +681,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
     };
   }, [
     pickerOpen,
-    isSandbox,
+    isFreeBuild,
     pickerSource,
     pickerQuery,
     pickerRespectIdentity,
@@ -712,7 +727,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
         if (owned <= 0) return false;
         const c = entry.card;
         if (pickerOnlyLands && !(c.typeLine || '').toLowerCase().includes('land')) return false;
-        if (!isSandbox && pickerFreeOnly) {
+        if (!isFreeBuild && pickerFreeOnly) {
           const usedOther = usedInOtherPhysical.byPrintingId.get(c.id) || 0;
           const inHere = inThisDeckById.get(c.id) || 0;
           const free = owned - usedOther - inHere;
@@ -737,7 +752,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
         return true;
       })
       .sort((a, b) => {
-        if (!isSandbox) {
+        if (!isFreeBuild) {
           const aOwned = a.quantity + a.foilQuantity;
           const bOwned = b.quantity + b.foilQuantity;
           const aAvail =
@@ -767,7 +782,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
     pickerColors,
     activeDeck,
     deckStats,
-    isSandbox,
+    isFreeBuild,
     usedInOtherPhysical,
   ]);
 
@@ -797,7 +812,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
   const toggleSingletonInDeck = async (card: CardData, asCommander = false) => {
     if (!activeDeck) return;
     const existing = findDeckEntryByCardName(card);
-    if (!isSandbox && !existing) {
+    if (!isFreeBuild && !existing) {
       const exactOwned = getExactOwnedCount(card.id, collection);
       if (exactOwned <= 0) {
         showToast(`"${card.name}" is not in your Collection. Add it to Collection first or use a What-If Deck.`);
@@ -858,7 +873,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
       return;
     }
     let resolvedCard = card;
-    if (!isSandbox) {
+    if (!isFreeBuild) {
       const own = getIndexedOwnershipSummary(card, collectionIndex);
       if (own.exactTotal <= 0 && own.ownedPrintings.length > 0) {
         const freePrinting = own.ownedPrintings.find((p) => {
@@ -876,10 +891,10 @@ export const DecksView: React.FC<DecksViewProps> = ({
     if (!activeDeck) return;
     const exactOwned = getExactOwnedCount(card.id, collection);
     const usedOther = usedInOtherPhysical.byPrintingId.get(card.id) || 0;
-    const maxAllowed = isSandbox ? 99 : Math.max(0, exactOwned - usedOther);
+    const maxAllowed = isFreeBuild ? 99 : Math.max(0, exactOwned - usedOther);
     const clamped = Math.max(0, Math.min(maxAllowed, Math.floor(nextQty)));
 
-    if (!isSandbox && nextQty > maxAllowed) {
+    if (!isFreeBuild && nextQty > maxAllowed) {
       const deckList = (otherDeckNamesByPrinting.get(card.id) || []).join(', ');
       showToast(
         usedOther > 0
@@ -934,7 +949,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
 
   const swapDeckCardPrinting = async (oldEntry: DeckCardEntry, newCard: CardData) => {
     if (!activeDeck || oldEntry.card.id === newCard.id) return;
-    if (!isSandbox && getExactOwnedCount(newCard.id, collection) <= 0) {
+    if (!isFreeBuild && getExactOwnedCount(newCard.id, collection) <= 0) {
       showToast(`Own ${newCard.setCode} #${newCard.collectorNumber} in your Collection first to use it in a real deck.`);
       return;
     }
@@ -1003,25 +1018,28 @@ export const DecksView: React.FC<DecksViewProps> = ({
     showToast(`Switched ${newCard.name} token to ${newCard.setCode} #${newCard.collectorNumber}`);
   };
 
-  const handleToggleDeckKind = async () => {
-    if (!activeDeck || !deckStats) return;
-    if (isSandbox) {
+  const handleChangeDeckKind = async (nextKind: DeckKind) => {
+    if (!activeDeck || !deckStats || nextKind === activeDeckKind) return;
+    if (nextKind === 'collection') {
       if (deckStats.missingCardsCount > 0) {
         const ok = window.confirm(
-          `This Brew has ${deckStats.missingCardsCount} card(s) not yet in your Collection. Move it to "My Decks" anyway? (You can only add owned cards once it's in My Decks.)`
+          `This deck has ${deckStats.missingCardsCount} card(s) not yet in your Collection. Move it to "Physical Decks" anyway? (You can only add owned cards once it's a Physical Deck.)`
         );
         if (!ok) return;
       }
       await onUpdateDeck(activeDeck.id, { kind: 'collection' });
-      showToast(`Moved "${activeDeck.name}" to My Decks (Collection Only)`);
-    } else {
+      showToast(`Moved "${activeDeck.name}" to Physical Decks`);
+    } else if (nextKind === 'sandbox') {
       await onUpdateDeck(activeDeck.id, { kind: 'sandbox' });
-      showToast(`Moved "${activeDeck.name}" to Brews / Sandbox`);
+      showToast(`Moved "${activeDeck.name}" to What-If Decks`);
+    } else {
+      await onUpdateDeck(activeDeck.id, { kind: 'friend' });
+      showToast(`Moved "${activeDeck.name}" to Friends' Decks`);
     }
   };
 
-  const handleCreateDeckFromGallery = async (name: string, kind: DeckKind) => {
-    const created = await onCreateDeck(name, kind);
+  const handleCreateDeckFromGallery = async (name: string, kind: DeckKind, ownerName?: string) => {
+    const created = await onCreateDeck(name, kind, ownerName);
     setGalleryTab(kind);
     onSelectDeck(created.id);
     setPickerOpen(true);
@@ -1083,12 +1101,12 @@ export const DecksView: React.FC<DecksViewProps> = ({
 
   const derivedWhatIfDecks = useMemo(
     () =>
-      activeDeck && !isSandbox
+      activeDeck && isPhysical
         ? decks.filter(
             (d) => getDeckKind(d) === 'sandbox' && d.derivedFromDeckId === activeDeck.id
           )
         : [],
-    [decks, activeDeck, isSandbox]
+    [decks, activeDeck, isPhysical]
   );
 
   const physicalDecks = useMemo(
@@ -1155,7 +1173,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
     (entry: DeckCardEntry) => {
       onInspectDeckCard(entry.card, 'details', (newCard) => swapDeckCardPrinting(entry, newCard));
     },
-    [onInspectDeckCard, activeDeck, isSandbox, collection]
+    [onInspectDeckCard, activeDeck, isFreeBuild, collection]
   );
 
   // ========================
@@ -1185,7 +1203,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
             setPreconDeconstructState({ open: true, initialDeck: null })
           }
           onOpenScanPhysicalDeck={() => onOpenScanPhysicalDeck?.(null)}
-          onOpenBattleArena={() => onOpenBattleArena?.(null)}
+          onOpenBattleArena={(deck) => onOpenBattleArena?.(deck || null)}
         />
         {synergyBuilderOpen && (
           <Suspense fallback={null}>
@@ -1304,7 +1322,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
               className="arena-btn-secondary px-3 py-1.5 text-xs flex items-center gap-1.5 shrink-0 cursor-pointer"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
-              {isSandbox ? 'PLAYGROUND' : 'PHYSICAL DECKS'}
+              {isFriend ? "FRIENDS' DECKS" : isSandbox ? 'WHAT-IF DECKS' : 'PHYSICAL DECKS'}
             </button>
 
             <ColorIdentityPips colors={deckStats.colorIdentity} size="md" />
@@ -1343,18 +1361,58 @@ export const DecksView: React.FC<DecksViewProps> = ({
               </h1>
             )}
 
-            <span
-              className={`px-2.5 py-0.5 rounded-[2px] text-[10px] font-arena font-bold uppercase tracking-wider shrink-0 flex items-center gap-1 border ${
-                isSandbox
-                  ? 'bg-[#2b5276] text-[#f3f7fc] border-[#1d3c5c]'
-                  : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
-              }`}
-            >
-              {isSandbox ? <FlaskConical className="w-3 h-3" /> : <Layers className="w-3 h-3" />}
-              {isSandbox
-                ? 'What-If Deck'
-                : 'Physical Deck'}
-            </span>
+            {isFriend && editingOwner ? (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  await onUpdateDeck(activeDeck.id, { ownerName: ownerDraft.trim() || undefined });
+                  setEditingOwner(false);
+                }}
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  value={ownerDraft}
+                  onChange={(e) => setOwnerDraft(e.target.value)}
+                  onBlur={async () => {
+                    const clean = ownerDraft.trim();
+                    if (clean !== (activeDeck.ownerName || '')) {
+                      await onUpdateDeck(activeDeck.id, { ownerName: clean || undefined });
+                    }
+                    setEditingOwner(false);
+                  }}
+                  placeholder="Friend's name..."
+                  className="parch-input px-2 py-0.5 text-xs font-semibold w-32"
+                />
+              </form>
+            ) : (
+              <span
+                onClick={isFriend ? () => setEditingOwner(true) : undefined}
+                title={isFriend ? "Click to set or edit friend's name" : undefined}
+                className={`px-2.5 py-0.5 rounded-[2px] text-[10px] font-arena font-bold uppercase tracking-wider shrink-0 flex items-center gap-1 border ${
+                  isFriend
+                    ? 'bg-[#5a2d82] text-[#f7f0ff] border-[#3a1959] cursor-pointer hover:bg-[#703ba0]'
+                    : isSandbox
+                      ? 'bg-[#2b5276] text-[#f3f7fc] border-[#1d3c5c]'
+                      : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
+                }`}
+              >
+                {isFriend ? (
+                  <Users className="w-3 h-3" />
+                ) : isSandbox ? (
+                  <FlaskConical className="w-3 h-3" />
+                ) : (
+                  <Layers className="w-3 h-3" />
+                )}
+                {isFriend
+                  ? activeDeck.ownerName
+                    ? `Friend · ${activeDeck.ownerName}`
+                    : "Friend's Deck"
+                  : isSandbox
+                    ? 'What-If Deck'
+                    : 'Physical Deck'}
+              </span>
+            )}
 
             {activeDeck.sourceUrl && (
               <a
@@ -1378,30 +1436,30 @@ export const DecksView: React.FC<DecksViewProps> = ({
               {pickerOpen ? 'Hide Picker' : 'Add Cards'}
             </button>
 
-            {/* 2. Upgrades (Collection Upgrades on Physical Decks / Optimizer on What-If Decks) */}
+            {/* 2. Upgrades (Collection Upgrades on Physical Decks / Optimizer on What-If & Friends' Decks) */}
             {activeDeck.cards.length > 0 && (
               <button
                 onClick={() =>
-                  isSandbox ? setOptimizerModalOpen(true) : setCollectionUpgradesOpen(true)
+                  isFreeBuild ? setOptimizerModalOpen(true) : setCollectionUpgradesOpen(true)
                 }
                 title={
-                  isSandbox
+                  isFreeBuild
                     ? 'Audit deck balance and find Commander upgrades'
                     : 'Find upgrades for this Physical Deck using cards you already own in your Collection'
                 }
                 className="arena-btn-cyan px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
               >
-                {isSandbox ? (
+                {isFreeBuild ? (
                   <Wand2 className="w-3.5 h-3.5" />
                 ) : (
                   <TrendingUp className="w-3.5 h-3.5" />
                 )}
-                {isSandbox ? 'Optimize' : 'Collection Upgrades'}
+                {isFreeBuild ? 'Optimize' : 'Collection Upgrades'}
               </button>
             )}
 
-            {/* 3. What-If Copy (Physical) / Apply to Physical (What-If) */}
-            {!isSandbox ? (
+            {/* 3. What-If Copy (Physical) / Apply to Physical (What-If) / Battle Arena (Friend's Deck) */}
+            {isPhysical ? (
               <button
                 onClick={async () => {
                   await onCreateWhatIfDeck(activeDeck);
@@ -1413,7 +1471,16 @@ export const DecksView: React.FC<DecksViewProps> = ({
                 <GitBranch className="w-3.5 h-3.5 text-[#f3dc8f]" />
                 What-If Copy
               </button>
-            ) : physicalDecks.length > 0 ? (
+            ) : isFriend && activeDeck.cards.length > 0 && onOpenBattleArena ? (
+              <button
+                onClick={() => onOpenBattleArena(activeDeck)}
+                title="Playtest against this friend's deck in Battle Arena"
+                className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <Swords className="w-3.5 h-3.5 text-[#d5b4ff]" />
+                Battle Arena
+              </button>
+            ) : isSandbox && physicalDecks.length > 0 ? (
               <button
                 onClick={() =>
                   setApplyWhatIfState({
@@ -1542,7 +1609,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
                     )}
 
                     {((activeDeck.sourceUrl || activeDeck.archidektId) ||
-                      (!isSandbox && (onOpenScanPhysicalDeck || onOpenDeckValidator))) && (
+                      (isPhysical && (onOpenScanPhysicalDeck || onOpenDeckValidator))) && (
                       <div className="arena-divider my-1" />
                     )}
 
@@ -1568,7 +1635,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
                       </button>
                     )}
 
-                    {!isSandbox && onOpenScanPhysicalDeck && (
+                    {isPhysical && onOpenScanPhysicalDeck && (
                       <button
                         type="button"
                         role="menuitem"
@@ -1590,7 +1657,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
                       </button>
                     )}
 
-                    {!isSandbox && activeDeck.cards.length > 0 && onOpenDeckValidator && (
+                    {isPhysical && activeDeck.cards.length > 0 && onOpenDeckValidator && (
                       <button
                         type="button"
                         role="menuitem"
@@ -1614,7 +1681,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
 
                     <div className="arena-divider my-1" />
 
-                    {!isSandbox && activeDeck.cards.length > 0 && (
+                    {(isPhysical || isFriend) && activeDeck.cards.length > 0 && (
                       <button
                         type="button"
                         role="menuitem"
@@ -1636,7 +1703,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
                       </button>
                     )}
 
-                    {isSandbox && (
+                    {isFreeBuild && (
                       <button
                         type="button"
                         role="menuitem"
@@ -1680,29 +1747,74 @@ export const DecksView: React.FC<DecksViewProps> = ({
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setDeckMenuOpen(false);
-                        void handleToggleDeckKind();
-                      }}
-                      className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
-                    >
-                      <ArrowRightLeft className="w-4 h-4 text-[#2b5276] mt-0.5 shrink-0" />
-                      <div>
-                        <div className="font-arena text-xs font-bold text-[#2a1606]">
-                          {isSandbox ? 'Promote to Physical Deck' : 'Convert to What-If Deck'}
+                    {/* Change Deck Classification (Physical / What-If / Friends' Decks) */}
+                    {!isPhysical && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setDeckMenuOpen(false);
+                          void handleChangeDeckKind('collection');
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <ArrowRightLeft className="w-4 h-4 text-[#8a6518] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#2a1606]">
+                            Promote to Physical Deck
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Track this deck as your real paper deck
+                          </div>
                         </div>
-                        <div className="text-[11px] text-[#5a4325]">
-                          {isSandbox
-                            ? 'Track this deck as a real paper deck'
-                            : 'Freely test cards you do not own yet'}
-                        </div>
-                      </div>
-                    </button>
+                      </button>
+                    )}
 
-                    {deckStats.missingEntries.length > 0 && (
+                    {!isSandbox && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setDeckMenuOpen(false);
+                          void handleChangeDeckKind('sandbox');
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#dce8f5] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <FlaskConical className="w-4 h-4 text-[#2b5276] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#1d3c5c]">
+                            Move to What-If Decks
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Freely theorycraft &amp; test cards you do not own
+                          </div>
+                        </div>
+                      </button>
+                    )}
+
+                    {!isFriend && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setDeckMenuOpen(false);
+                          void handleChangeDeckKind('friend');
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#efe3ff] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <Users className="w-4 h-4 text-[#5a2d82] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#431c66]">
+                            Move to Friends&apos; Decks
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Classify as a playgroup / friend&apos;s deck
+                          </div>
+                        </div>
+                      </button>
+                    )}
+
+                    {!isFriend && deckStats.missingEntries.length > 0 && (
                       <button
                         type="button"
                         role="menuitem"
@@ -1725,7 +1837,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
                       </button>
                     )}
 
-                    {activeDeck.cards.length > 0 && deckStats.missingCardsCount > 0 && (
+                    {!isFriend && activeDeck.cards.length > 0 && deckStats.missingCardsCount > 0 && (
                       <button
                         type="button"
                         role="menuitem"
@@ -1755,7 +1867,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
                     )}
 
                     {/* Physical Deck Give Away Action (with 2-step confirmation modal) */}
-                    {!isSandbox && (
+                    {isPhysical && (
                       <>
                         <div className="arena-divider my-1" />
                         <button
@@ -1787,7 +1899,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
         </div>
 
         {/* Physical Deck -> Existing What-If Copies quick strip */}
-        {!isSandbox && derivedWhatIfDecks.length > 0 && (
+        {isPhysical && derivedWhatIfDecks.length > 0 && (
           <div className="flex flex-wrap items-center gap-2 rounded-[2px] bg-[#dce8f5]/80 border border-[#2b5276]/60 px-3 py-2 text-xs text-[#1d3c5c]">
             <span className="font-arena text-[10px] font-bold uppercase tracking-wider flex items-center gap-1">
               <GitBranch className="w-3.5 h-3.5" />
@@ -1969,7 +2081,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
       {pickerOpen && (
         <div className="arena-panel-gold p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            {isSandbox ? (
+            {isFreeBuild ? (
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => setPickerSource('scryfall')}
@@ -2018,7 +2130,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
                 />
                 Lands Only
               </label>
-              {!isSandbox && (
+              {!isFreeBuild && (
                 <label
                   className="flex items-center gap-1.5 text-xs font-semibold text-[#6e5018] cursor-pointer select-none"
                   title="Hide cards and land printings whose owned copies are all already in other physical decks"
@@ -2032,7 +2144,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
                   Free Only
                 </label>
               )}
-              {isSandbox && pickerSource === 'scryfall' && (
+              {isFreeBuild && pickerSource === 'scryfall' && (
                 <label className="flex items-center gap-1.5 text-xs font-semibold text-[#2b5276] cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -2072,7 +2184,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
                 value={pickerQuery}
                 onChange={(e) => setPickerQuery(e.target.value)}
                 placeholder={
-                  !isSandbox || pickerSource === 'collection'
+                  !isFreeBuild || pickerSource === 'collection'
                     ? 'Search your owned cards or lands by name, set, or type...'
                     : 'Search any card name or bottom code (e.g. "EOE M 0255", "Sol Ring", "is:commander")...'
                 }
@@ -2110,31 +2222,31 @@ export const DecksView: React.FC<DecksViewProps> = ({
           </div>
 
           {/* Picker Grid on Woven Felt */}
-          {(!isSandbox || pickerSource === 'collection') && collectionPickerEntries.length === 0 ? (
+          {(!isFreeBuild || pickerSource === 'collection') && collectionPickerEntries.length === 0 ? (
             <div className="py-8 text-center text-sm text-[#5a4325]">
               No cards in your Collection match these filters.{' '}
-              {!isSandbox && (
+              {!isFreeBuild && (
                 <span>
                   Add cards in the <strong className="text-[#2a1c0d]">Collection</strong> tab first, or move this deck to{' '}
-                  <strong className="text-[#2b5276]">Brews / Sandbox</strong> to test cards you don&apos;t own yet.
+                  <strong className="text-[#2b5276]">What-If Decks</strong> to test cards you don&apos;t own yet.
                 </span>
               )}
             </div>
           ) : (
             <div className="felt-table p-3 grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2.5 max-h-[500px] overflow-y-auto pb-3">
-              {(!isSandbox || pickerSource === 'collection'
+              {(!isFreeBuild || pickerSource === 'collection'
                 ? collectionPickerEntries.map((e) => e.card)
                 : pickerResults
               ).map((c) => {
                 const isMulti = allowsMultipleCopies(c);
                 const exactOwned = getExactOwnedCount(c.id, collection);
-                const usedOther = !isSandbox ? usedInOtherPhysical.byPrintingId.get(c.id) || 0 : 0;
-                const maxForThisDeck = !isSandbox ? Math.max(0, exactOwned - usedOther) : 99;
+                const usedOther = !isFreeBuild ? usedInOtherPhysical.byPrintingId.get(c.id) || 0 : 0;
+                const maxForThisDeck = !isFreeBuild ? Math.max(0, exactOwned - usedOther) : 99;
                 const exactInDeck = activeDeck.cards.find((x) => x.card.id === c.id && !x.isMaybeboard);
                 const anyNameInDeck = !isMulti ? findDeckEntryByCardName(c) : null;
                 const inDeckQty = exactInDeck?.quantity || 0;
-                const freeLeft = !isSandbox ? Math.max(0, maxForThisDeck - inDeckQty) : 99;
-                const isLockedInOtherDeck = !isSandbox && maxForThisDeck <= 0 && !anyNameInDeck && inDeckQty <= 0;
+                const freeLeft = !isFreeBuild ? Math.max(0, maxForThisDeck - inDeckQty) : 99;
+                const isLockedInOtherDeck = !isFreeBuild && maxForThisDeck <= 0 && !anyNameInDeck && inDeckQty <= 0;
                 const otherDeckNames = otherDeckNamesByPrinting.get(c.id) || [];
 
                 return (
@@ -2200,7 +2312,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
 
                       {exactOwned > 0 && (
                         <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded-[2px] bg-[#1f130a]/90 text-[#f3dc8f] text-[9px] font-mono-num font-bold border border-[#c9a24a]">
-                          {!isSandbox && usedOther > 0 ? `Free ×${freeLeft}` : `Own ×${exactOwned}`}
+                          {!isFreeBuild && usedOther > 0 ? `Free ×${freeLeft}` : `Own ×${exactOwned}`}
                         </span>
                       )}
 
@@ -2212,7 +2324,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
                           </span>
                         ) : isMulti ? (
                           <span className="px-2 py-1 rounded-[2px] bg-[#2b5276] text-white border border-[#9cc7ea] text-[10px] font-bold">
-                            {!isSandbox && inDeckQty >= maxForThisDeck
+                            {!isFreeBuild && inDeckQty >= maxForThisDeck
                               ? `All ${maxForThisDeck} Free In Deck`
                               : '+1 Copy'}
                           </span>
@@ -2250,16 +2362,16 @@ export const DecksView: React.FC<DecksViewProps> = ({
                           <Minus className="w-2.5 h-2.5" />
                         </button>
                         <span className="flex-1 text-center text-[10px] font-mono-num font-bold text-[#f3dc8f]">
-                          {!isSandbox ? `${inDeckQty}/${maxForThisDeck}` : inDeckQty}
+                          {!isFreeBuild ? `${inDeckQty}/${maxForThisDeck}` : inDeckQty}
                         </span>
                         <button
                           onClick={() => setBasicLandQtyInDeck(c, inDeckQty + 1)}
-                          disabled={!isSandbox && inDeckQty >= maxForThisDeck}
+                          disabled={!isFreeBuild && inDeckQty >= maxForThisDeck}
                           className="w-5 h-5 rounded-[2px] bg-[#2b5276] hover:bg-[#3c6f9c] disabled:opacity-30 text-white flex items-center justify-center cursor-pointer"
                         >
                           <Plus className="w-2.5 h-2.5" />
                         </button>
-                        {!isSandbox && maxForThisDeck > 1 && inDeckQty < maxForThisDeck && (
+                        {!isFreeBuild && maxForThisDeck > 1 && inDeckQty < maxForThisDeck && (
                           <button
                             onClick={() => setBasicLandQtyInDeck(c, maxForThisDeck)}
                             title={`Put all ${maxForThisDeck} free owned copies in deck`}
@@ -2330,7 +2442,8 @@ export const DecksView: React.FC<DecksViewProps> = ({
         commanders={commanders}
         typeGroups={typeGroups}
         showMaybeboard={showMaybeboard}
-        isSandbox={isSandbox}
+        isFreeBuild={isFreeBuild}
+        isFriend={isFriend}
         collectionIndex={collectionIndex}
         offColorIdSet={offColorIdSet}
         onInspectEntry={handleInspectEntry}
@@ -2523,7 +2636,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
         </Suspense>
       )}
 
-      {optimizerModalOpen && isSandbox && deckStats && (
+      {optimizerModalOpen && isFreeBuild && deckStats && (
         <Suspense fallback={null}>
           <DeckOptimizerModal
             open={optimizerModalOpen}
@@ -2543,7 +2656,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
         </Suspense>
       )}
 
-      {collectionUpgradesOpen && !isSandbox && (
+      {collectionUpgradesOpen && isPhysical && (
         <Suspense fallback={null}>
           <CollectionUpgradesModal
             open={collectionUpgradesOpen}
@@ -2594,7 +2707,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
         </Suspense>
       )}
 
-      {giveAwayModalOpen && !isSandbox && deckStats && (
+      {giveAwayModalOpen && isPhysical && deckStats && (
         <Suspense fallback={null}>
           <GiveAwayDeckModal
             open={giveAwayModalOpen}
@@ -2608,7 +2721,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
         </Suspense>
       )}
 
-      {printStatsCardOpen && !isSandbox && deckStats && (
+      {printStatsCardOpen && (isPhysical || isFriend) && deckStats && (
         <Suspense fallback={null}>
           <PrintDeckStatsCardModal
             open={printStatsCardOpen}
@@ -2619,7 +2732,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
         </Suspense>
       )}
 
-      {updateDecklistOpen && isSandbox && (
+      {updateDecklistOpen && isFreeBuild && (
         <Suspense fallback={null}>
           <UpdateWhatIfDecklistModal
             open={updateDecklistOpen}
@@ -2634,8 +2747,8 @@ export const DecksView: React.FC<DecksViewProps> = ({
               if (summary.changedCount > 0) parts.push(`${summary.changedCount} qty updated`);
               showToast(
                 parts.length > 0
-                  ? `Updated What-If deck (${parts.join(', ')})!`
-                  : 'What-If decklist updated!'
+                  ? `Updated ${isFriend ? "Friend's" : 'What-If'} deck (${parts.join(', ')})!`
+                  : `${isFriend ? "Friend's" : 'What-If'} decklist updated!`
               );
             }}
           />

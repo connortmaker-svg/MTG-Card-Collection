@@ -5,6 +5,7 @@ import type {
   CommanderDeck,
   DeckCardEntry,
   DeckComboInfo,
+  DeckKind,
 } from '../types';
 
 export const MANA_COLORS = [
@@ -54,8 +55,15 @@ export function allowsMultipleCopies(card: CardData): boolean {
   );
 }
 
-export function getDeckKind(deck: Pick<CommanderDeck, 'kind'>): 'collection' | 'sandbox' {
-  return deck.kind === 'sandbox' ? 'sandbox' : 'collection';
+export function getDeckKind(deck: Pick<CommanderDeck, 'kind'>): DeckKind {
+  if (deck.kind === 'sandbox') return 'sandbox';
+  if (deck.kind === 'friend') return 'friend';
+  return 'collection';
+}
+
+export function isFreeBuildDeck(deckOrKind: Pick<CommanderDeck, 'kind'> | DeckKind): boolean {
+  const kind = typeof deckOrKind === 'string' ? deckOrKind : getDeckKind(deckOrKind);
+  return kind === 'sandbox' || kind === 'friend';
 }
 
 export function getExactOwnedCount(
@@ -1240,7 +1248,9 @@ export function computeLooseCollectionItems(
   usedByCardId: Map<string, number>;
 } {
   const targetDecks = includeWhatIfDecks
-    ? decks.map((d) => ({ ...d, kind: 'collection' as const }))
+    ? decks
+        .filter((d) => getDeckKind(d) !== 'friend')
+        .map((d) => ({ ...d, kind: 'collection' as const }))
     : decks.filter((d) => getDeckKind(d) === 'collection');
   const used = computeUsedInRealDecks(targetDecks);
 

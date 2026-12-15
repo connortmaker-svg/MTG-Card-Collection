@@ -18,6 +18,7 @@ import {
   Package,
   Search,
   Camera,
+  Users,
 } from 'lucide-react';
 import { api } from '../../api';
 import type { ArchidektPreview, CollectionEntry, DeckKind } from '../../types';
@@ -31,6 +32,7 @@ export interface DeckImportConfirmOptions {
   totalPaidUsd?: number | null;
   deckName: string;
   kind: DeckKind;
+  ownerName?: string;
 }
 
 export interface ScanDeckLaunchOptions {
@@ -42,6 +44,7 @@ export interface ScanDeckLaunchOptions {
 interface ArchidektImportModalProps {
   open: boolean;
   initialPreset?: 'import' | 'receive';
+  defaultDeckKind?: DeckKind;
   collection: Record<string, CollectionEntry>;
   onClose: () => void;
   onConfirmImport: (
@@ -62,6 +65,7 @@ interface PreconListItem {
 export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
   open,
   initialPreset = 'import',
+  defaultDeckKind,
   collection,
   onClose,
   onConfirmImport,
@@ -81,7 +85,10 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<ArchidektPreview | null>(null);
   const [deckName, setDeckName] = useState('');
-  const [deckKind, setDeckKind] = useState<DeckKind>(isReceivePreset ? 'collection' : 'sandbox');
+  const [ownerName, setOwnerName] = useState('');
+  const [deckKind, setDeckKind] = useState<DeckKind>(
+    isReceivePreset ? 'collection' : defaultDeckKind || 'sandbox'
+  );
   const [createDeck, setCreateDeck] = useState(true);
   const [addMissingToWantList, setAddMissingToWantList] = useState(false);
   const [addAllToCollection, setAddAllToCollection] = useState(isReceivePreset);
@@ -101,7 +108,8 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
     if (!open) return;
     const receive = initialPreset === 'receive';
     setImportMode(receive ? 'decklist' : 'archidekt');
-    setDeckKind(receive ? 'collection' : 'sandbox');
+    setDeckKind(receive ? 'collection' : defaultDeckKind || 'sandbox');
+    setOwnerName('');
     setCreateDeck(true);
     setAddAllToCollection(receive);
     setAddMissingToWantList(false);
@@ -111,7 +119,7 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
     setDeckName('');
     setError(null);
     setPreview(null);
-  }, [open, initialPreset]);
+  }, [open, initialPreset, defaultDeckKind]);
 
   // Lazy-fetch official Commander Precon catalog when Precon tab is opened
   useEffect(() => {
@@ -278,16 +286,19 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
     setImporting(true);
     setError(null);
     try {
+      const resolvedKind: DeckKind = addAllToCollection ? 'collection' : deckKind;
       await onConfirmImport(preview, {
-        addMissingToWantList: createDeck ? addMissingToWantList : false,
+        addMissingToWantList: createDeck && resolvedKind !== 'friend' ? addMissingToWantList : false,
         addAllToCollection,
         createDeck,
         totalPaidUsd: resolveTotalPaidUsd(),
         deckName: deckName.trim() || preview.name,
-        kind: addAllToCollection ? 'collection' : deckKind,
+        kind: resolvedKind,
+        ownerName: resolvedKind === 'friend' && ownerName.trim() ? ownerName.trim() : undefined,
       });
       setUrl('');
       setDecklistText('');
+      setOwnerName('');
       setPreview(null);
       setError(null);
       onClose();
@@ -921,45 +932,82 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
                 </label>
 
                 {createDeck && !addAllToCollection && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => setDeckKind('sandbox')}
-                      className={`p-2.5 rounded-[3px] border text-left transition-all cursor-pointer ${
-                        deckKind === 'sandbox'
-                          ? 'bg-[#dce8f5] border-[#2b5276] text-[#172b3e] ring-1 ring-[#2b5276]'
-                          : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325] hover:bg-[#f2e4bf]'
-                      }`}
-                    >
-                      <div className="font-arena text-xs font-bold flex items-center gap-1.5 text-[#1d3c5c]">
-                        <FlaskConical className="w-3.5 h-3.5 text-[#2b5276]" />
-                        Save as What-If Deck
+                  <div className="space-y-2.5 pt-1 text-xs">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setDeckKind('sandbox')}
+                        className={`p-2.5 rounded-[3px] border text-left transition-all cursor-pointer ${
+                          deckKind === 'sandbox'
+                            ? 'bg-[#dce8f5] border-[#2b5276] text-[#172b3e] ring-1 ring-[#2b5276]'
+                            : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325] hover:bg-[#f2e4bf]'
+                        }`}
+                      >
+                        <div className="font-arena text-xs font-bold flex items-center gap-1.5 text-[#1d3c5c]">
+                          <FlaskConical className="w-3.5 h-3.5 text-[#2b5276] shrink-0" />
+                          What-If Deck
+                        </div>
+                        <div className="text-[11px] text-[#4a3518] mt-0.5">
+                          Theorycraft freely without owning cards
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeckKind('friend');
+                          setAddMissingToWantList(false);
+                        }}
+                        className={`p-2.5 rounded-[3px] border text-left transition-all cursor-pointer ${
+                          deckKind === 'friend'
+                            ? 'bg-[#efe3ff] border-[#5a2d82] text-[#2c1245] ring-1 ring-[#5a2d82]'
+                            : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325] hover:bg-[#f2e4bf]'
+                        }`}
+                      >
+                        <div className="font-arena text-xs font-bold flex items-center gap-1.5 text-[#431c66]">
+                          <Users className="w-3.5 h-3.5 text-[#5a2d82] shrink-0" />
+                          Friend&apos;s Deck
+                        </div>
+                        <div className="text-[11px] text-[#4a3518] mt-0.5">
+                          Track a friend&apos;s list &amp; Battle Arena
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeckKind('collection')}
+                        className={`p-2.5 rounded-[3px] border text-left transition-all cursor-pointer ${
+                          deckKind === 'collection'
+                            ? 'bg-[#f8e7b8] border-[#6b4c14] text-[#2a1c0d] ring-1 ring-[#c9a24a]'
+                            : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325] hover:bg-[#f2e4bf]'
+                        }`}
+                      >
+                        <div className="font-arena text-xs font-bold flex items-center gap-1.5 text-[#4a2c0c]">
+                          <Swords className="w-3.5 h-3.5 text-[#8a6518] shrink-0" />
+                          Physical Deck
+                        </div>
+                        <div className="text-[11px] text-[#4a3518] mt-0.5">
+                          Real paper deck (cards already owned)
+                        </div>
+                      </button>
+                    </div>
+
+                    {deckKind === 'friend' && (
+                      <div className="flex flex-wrap items-center gap-2 pl-2 border-l-2 border-[#5a2d82]">
+                        <label className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#431c66] shrink-0">
+                          Friend&apos;s Name (Optional):
+                        </label>
+                        <input
+                          type="text"
+                          value={ownerName}
+                          onChange={(e) => setOwnerName(e.target.value)}
+                          placeholder="e.g., Alex, Sam..."
+                          className="parch-input px-2.5 py-1 text-xs flex-1 min-w-[160px]"
+                        />
                       </div>
-                      <div className="text-[11px] text-[#4a3518] mt-0.5">
-                        Test freely without owning all cards
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDeckKind('collection')}
-                      className={`p-2.5 rounded-[3px] border text-left transition-all cursor-pointer ${
-                        deckKind === 'collection'
-                          ? 'bg-[#f8e7b8] border-[#6b4c14] text-[#2a1c0d] ring-1 ring-[#c9a24a]'
-                          : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325] hover:bg-[#f2e4bf]'
-                      }`}
-                    >
-                      <div className="font-arena text-xs font-bold flex items-center gap-1.5 text-[#4a2c0c]">
-                        <Swords className="w-3.5 h-3.5 text-[#8a6518]" />
-                        Save as Physical Deck
-                      </div>
-                      <div className="text-[11px] text-[#4a3518] mt-0.5">
-                        Real paper deck (cards already owned)
-                      </div>
-                    </button>
+                    )}
                   </div>
                 )}
 
-                {createDeck && previewSummary.missingCount > 0 && !addAllToCollection && (
+                {createDeck && previewSummary.missingCount > 0 && !addAllToCollection && deckKind !== 'friend' && (
                   <label className="flex items-center gap-2.5 cursor-pointer select-none pt-1">
                     <input
                       type="checkbox"

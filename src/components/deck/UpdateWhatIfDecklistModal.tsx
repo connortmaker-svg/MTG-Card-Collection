@@ -17,7 +17,7 @@ import type {
   CommanderDeck,
   DeckCardEntry,
 } from '../../types';
-import { getOwnershipSummary } from '../../utils/mtg';
+import { getDeckKind, getOwnershipSummary } from '../../utils/mtg';
 import { normalizeCardNameKey } from '../../utils/synergyBuilder';
 
 interface UpdateWhatIfDecklistModalProps {
@@ -99,6 +99,8 @@ export const UpdateWhatIfDecklistModal: React.FC<UpdateWhatIfDecklistModalProps>
   onClose,
   onApplyCards,
 }) => {
+  const isFriendDeck = getDeckKind(deck) === 'friend';
+  const deckKindLabel = isFriendDeck ? "Friend's" : 'What-If';
   const [decklistText, setDecklistText] = useState('');
   const [mode, setMode] = useState<'replace' | 'merge'>('replace');
   const [parsing, setParsing] = useState(false);
@@ -237,7 +239,7 @@ export const UpdateWhatIfDecklistModal: React.FC<UpdateWhatIfDecklistModalProps>
       });
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not update What-If deck.');
+      setError(err instanceof Error ? err.message : `Could not update ${deckKindLabel} deck.`);
       setApplying(false);
     }
   };
@@ -259,7 +261,7 @@ export const UpdateWhatIfDecklistModal: React.FC<UpdateWhatIfDecklistModalProps>
             <FileText className="w-5 h-5 text-[#e8f4ff] shrink-0" />
             <div className="min-w-0">
               <h2 className="font-arena text-base sm:text-lg font-black text-[#f3f7fc] tracking-wider truncate">
-                UPDATE WHAT-IF DECK FROM DECKLIST
+                UPDATE {deckKindLabel.toUpperCase()} DECK FROM DECKLIST
               </h2>
               <div className="text-xs text-[#c7dff5] truncate">
                 Paste a decklist or edit <strong>{deck.name}</strong> directly as text
@@ -569,7 +571,7 @@ export const UpdateWhatIfDecklistModal: React.FC<UpdateWhatIfDecklistModalProps>
                 ) : (
                   <>
                     <Check className="w-3.5 h-3.5" />
-                    Apply to What-If Deck
+                    Apply to {deckKindLabel} Deck
                   </>
                 )}
               </button>

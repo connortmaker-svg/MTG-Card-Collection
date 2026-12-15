@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Swords, Plus, Link2, Trash2, Crown, X, FlaskConical, GitBranch, Wand2, Camera, Gift, ChevronDown, Hammer } from 'lucide-react';
+import { Swords, Plus, Link2, Trash2, Crown, X, FlaskConical, GitBranch, Wand2, Camera, Gift, ChevronDown, Hammer, Users } from 'lucide-react';
 import type { ArchidektCardMeta, CollectionEntry, CommanderDeck, DeckKind } from '../../types';
 import { ColorIdentityPips } from '../common/ManaCost';
 import { buildDeckOwnershipPools, computeDeckStats, formatUsd, getDeckKind } from '../../utils/mtg';
@@ -11,16 +11,16 @@ interface DeckGalleryProps {
   galleryTab: DeckKind;
   onChangeGalleryTab: (tab: DeckKind) => void;
   onSelectDeck: (deckId: string) => void;
-  onCreateDeck: (name: string, kind: DeckKind) => Promise<void>;
+  onCreateDeck: (name: string, kind: DeckKind, ownerName?: string) => Promise<void>;
   onCreateWhatIfDeck: (sourceDeck: CommanderDeck) => Promise<void>;
   onDeleteDeck: (deckId: string) => Promise<void>;
-  onOpenArchidektImport: () => void;
+  onOpenArchidektImport: (defaultKind?: DeckKind) => void;
   onOpenBulkInsertDeck?: () => void;
   onOpenDeckbuilder?: () => void;
   onOpenSynergyBuilder: () => void;
   onOpenPreconDeconstruct: () => void;
   onOpenScanPhysicalDeck: () => void;
-  onOpenBattleArena: () => void;
+  onOpenBattleArena: (deck?: CommanderDeck | null) => void;
 }
 
 const MINI_BAR_SEGMENTS = [
@@ -53,6 +53,7 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
 }) => {
   const [newDeckModal, setNewDeckModal] = useState(false);
   const [newDeckName, setNewDeckName] = useState('');
+  const [newDeckOwner, setNewDeckOwner] = useState('');
   const [newDeckKind, setNewDeckKind] = useState<DeckKind>('collection');
   const [toolsOpen, setToolsOpen] = useState(false);
   const toolsRef = useRef<HTMLDivElement>(null);
@@ -83,7 +84,16 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
     () => decks.filter((d) => getDeckKind(d) === 'sandbox'),
     [decks]
   );
-  const displayedDecks = galleryTab === 'collection' ? collectionDecks : sandboxDecks;
+  const friendDecks = useMemo(
+    () => decks.filter((d) => getDeckKind(d) === 'friend'),
+    [decks]
+  );
+  const displayedDecks =
+    galleryTab === 'collection'
+      ? collectionDecks
+      : galleryTab === 'sandbox'
+        ? sandboxDecks
+        : friendDecks;
 
   // Memoize stats per deck with shared ownership pools so N decks never rescan the full collection N times
   const statsByDeckId = useMemo(() => {
@@ -98,8 +108,13 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newDeckName.trim()) return;
-    await onCreateDeck(newDeckName.trim(), newDeckKind);
+    await onCreateDeck(
+      newDeckName.trim(),
+      newDeckKind,
+      newDeckKind === 'friend' && newDeckOwner.trim() ? newDeckOwner.trim() : undefined
+    );
     setNewDeckName('');
+    setNewDeckOwner('');
     setNewDeckModal(false);
   };
 
@@ -110,15 +125,23 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
           <h1 className="font-arena text-2xl font-black text-[#f3dc8f] flex items-center gap-2.5 tracking-wider drop-shadow-[0_1px_0_#000]">
             {galleryTab === 'collection' ? (
               <Swords className="w-6 h-6 text-[#c9a24a]" />
-            ) : (
+            ) : galleryTab === 'sandbox' ? (
               <FlaskConical className="w-6 h-6 text-[#9cc7ea]" />
+            ) : (
+              <Users className="w-6 h-6 text-[#d5b4ff]" />
             )}
-            {galleryTab === 'collection' ? 'PHYSICAL DECKS' : 'WHAT-IF DECKS'}
+            {galleryTab === 'collection'
+              ? 'PHYSICAL DECKS'
+              : galleryTab === 'sandbox'
+                ? 'WHAT-IF DECKS'
+                : "FRIENDS' DECKS"}
           </h1>
           <p className="text-sm text-[#e0cba0] mt-1">
             {galleryTab === 'collection'
               ? 'Your real paper Commander decks built from cards you own.'
-              : 'Theorycraft decks and What-If copies where you can freely test any card.'}
+              : galleryTab === 'sandbox'
+                ? 'Theorycraft decks and What-If copies where you can freely test any card.'
+                : "Your playgroup's Commander decks — track brackets, study matchups, and pit them in Battle Arena."}
           </p>
         </div>
 
@@ -126,20 +149,25 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
           <button
             onClick={() => {
               setNewDeckKind(galleryTab);
+              setNewDeckOwner('');
               setNewDeckModal(true);
             }}
             className="arena-btn-primary px-4 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
-            {galleryTab === 'collection' ? 'New Physical Deck' : 'New What-If Deck'}
+            {galleryTab === 'collection'
+              ? 'New Physical Deck'
+              : galleryTab === 'sandbox'
+                ? 'New What-If Deck'
+                : "New Friend's Deck"}
           </button>
 
           <button
-            onClick={onOpenArchidektImport}
+            onClick={() => onOpenArchidektImport(galleryTab)}
             className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
           >
             <Link2 className="w-4 h-4 text-[#f3dc8f]" />
-            Import Deck
+            {galleryTab === 'friend' ? "Import Friend's Deck" : 'Import Deck'}
           </button>
 
           {/* Clean Consolidated Deck Tools Dropdown */}
@@ -312,8 +340,8 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
         </div>
       </div>
 
-      {/* Category Switcher: PHYSICAL DECKS vs PLAYGROUND DECKS */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+      {/* Category Switcher: PHYSICAL DECKS vs WHAT-IF DECKS vs FRIENDS' DECKS */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         <button
           onClick={() => onChangeGalleryTab('collection')}
           className={`p-4 text-left transition-all flex items-center justify-between gap-3 cursor-pointer ${
@@ -322,20 +350,20 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
               : 'arena-panel opacity-80 hover:opacity-100'
           }`}
         >
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             <div className="w-11 h-11 rounded-[3px] bg-[#c9a24a]/30 border border-[#6e5018] flex items-center justify-center shrink-0">
               <Swords className="w-5 h-5 text-[#4a2c0c]" />
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="font-arena text-sm font-bold tracking-wider text-[#2a1606]">
-                PHYSICAL COMMANDER DECKS
+                PHYSICAL DECKS
               </div>
               <div className="text-xs text-[#5a4325]">
-                Built exclusively from cards &amp; land printings you own
+                Built exclusively from cards &amp; lands you own
               </div>
             </div>
           </div>
-          <span className="plaque-gilt px-2.5 py-1 text-sm font-mono-num font-bold">
+          <span className="plaque-gilt px-2.5 py-1 text-sm font-mono-num font-bold shrink-0">
             {collectionDecks.length}
           </span>
         </button>
@@ -348,21 +376,47 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
               : 'arena-panel opacity-80 hover:opacity-100'
           }`}
         >
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             <div className="w-11 h-11 rounded-[3px] bg-[#2b5276] border border-[#1d3c5c] flex items-center justify-center shrink-0">
               <FlaskConical className="w-5 h-5 text-[#e8f4ff]" />
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="font-arena text-sm font-bold tracking-wider text-[#1d3c5c]">
-                WHAT-IF DECKS (THEORYCRAFT)
+                WHAT-IF DECKS
               </div>
               <div className="text-xs text-[#5a4325]">
-                What-If copies of physical decks &amp; theorycrafting with any Commander card
+                Theorycraft brews &amp; upgrade copies with any card
               </div>
             </div>
           </div>
-          <span className="px-2.5 py-1 rounded-[2px] bg-[#2b5276] border border-[#1d3c5c] text-sm font-mono-num font-bold text-[#f3f7fc]">
+          <span className="px-2.5 py-1 rounded-[2px] bg-[#2b5276] border border-[#1d3c5c] text-sm font-mono-num font-bold text-[#f3f7fc] shrink-0">
             {sandboxDecks.length}
+          </span>
+        </button>
+
+        <button
+          onClick={() => onChangeGalleryTab('friend')}
+          className={`p-4 text-left transition-all flex items-center justify-between gap-3 cursor-pointer ${
+            galleryTab === 'friend'
+              ? 'arena-panel-gold ring-2 ring-[#cfa8ff]'
+              : 'arena-panel opacity-80 hover:opacity-100'
+          }`}
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-11 h-11 rounded-[3px] bg-[#5a2d82] border border-[#3a1959] flex items-center justify-center shrink-0">
+              <Users className="w-5 h-5 text-[#f3e8ff]" />
+            </div>
+            <div className="min-w-0">
+              <div className="font-arena text-sm font-bold tracking-wider text-[#431c66]">
+                FRIENDS&apos; DECKS
+              </div>
+              <div className="text-xs text-[#5a4325]">
+                Pod decklists for matchups, brackets &amp; Battle Arena
+              </div>
+            </div>
+          </div>
+          <span className="px-2.5 py-1 rounded-[2px] bg-[#5a2d82] border border-[#3a1959] text-sm font-mono-num font-bold text-[#f7f0ff] shrink-0">
+            {friendDecks.length}
           </span>
         </button>
       </div>
@@ -373,18 +427,26 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
           <div className="w-16 h-16 mx-auto rounded-full bg-[#e6d5ad] border border-[#8a682a] flex items-center justify-center">
             {galleryTab === 'collection' ? (
               <Swords className="w-8 h-8 text-[#7a5428]" />
-            ) : (
+            ) : galleryTab === 'sandbox' ? (
               <FlaskConical className="w-8 h-8 text-[#2b5276]" />
+            ) : (
+              <Users className="w-8 h-8 text-[#5a2d82]" />
             )}
           </div>
           <div className="space-y-1">
             <h2 className="font-arena text-xl font-bold text-[#2a1606]">
-              {galleryTab === 'collection' ? 'No Physical Decks Yet' : 'No What-If Decks Yet'}
+              {galleryTab === 'collection'
+                ? 'No Physical Decks Yet'
+                : galleryTab === 'sandbox'
+                  ? 'No What-If Decks Yet'
+                  : "No Friends' Decks Yet"}
             </h2>
             <p className="text-[15px] text-[#5a4325] max-w-lg mx-auto">
               {galleryTab === 'collection'
                 ? 'Create a physical Commander deck using only cards & land printings from your Collection, or import a deck.'
-                : 'Open any Physical Deck and click "Create What-If Copy" to test upgrades freely, or create a brand-new What-If Deck.'}
+                : galleryTab === 'sandbox'
+                  ? 'Open any Physical Deck and click "Create What-If Copy" to test upgrades freely, or create a brand-new What-If Deck.'
+                  : "Save your playgroup's Commander decks by Archidekt link or pasted decklist — they won't touch your Collection, and you can test against them in Battle Arena."}
             </p>
           </div>
           <div className="flex flex-wrap justify-center gap-3 pt-2">
@@ -418,19 +480,24 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
             <button
               onClick={() => {
                 setNewDeckKind(galleryTab);
+                setNewDeckOwner('');
                 setNewDeckModal(true);
               }}
               className="arena-btn-primary px-5 py-2.5 text-xs flex items-center gap-2 cursor-pointer"
             >
               <Plus className="w-4 h-4" />
-              {galleryTab === 'collection' ? 'CREATE PHYSICAL DECK' : 'CREATE WHAT-IF DECK'}
+              {galleryTab === 'collection'
+                ? 'CREATE PHYSICAL DECK'
+                : galleryTab === 'sandbox'
+                  ? 'CREATE WHAT-IF DECK'
+                  : "CREATE FRIEND'S DECK"}
             </button>
             <button
-              onClick={onOpenArchidektImport}
+              onClick={() => onOpenArchidektImport(galleryTab)}
               className="arena-btn-secondary px-5 py-2.5 text-xs flex items-center gap-2 cursor-pointer"
             >
               <Link2 className="w-4 h-4" />
-              IMPORT COMMANDER DECK
+              {galleryTab === 'friend' ? "IMPORT FRIEND'S DECK" : 'IMPORT COMMANDER DECK'}
             </button>
           </div>
         </div>
@@ -467,6 +534,8 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
                     <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-[#2b5440] to-[#0c1b13]">
                       {kind === 'sandbox' ? (
                         <FlaskConical className="w-12 h-12 text-[#9cc7ea]/45" />
+                      ) : kind === 'friend' ? (
+                        <Users className="w-12 h-12 text-[#d5b4ff]/45" />
                       ) : (
                         <Swords className="w-12 h-12 text-[#c9a24a]/45" />
                       )}
@@ -497,7 +566,9 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
                           ? 'bg-[#2f6e3a] text-[#ecffef] border-[#9fe0a8]'
                           : kind === 'sandbox'
                             ? 'bg-[#2b5276] text-[#f3f7fc] border-[#9cc7ea]'
-                            : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
+                            : kind === 'friend'
+                              ? 'bg-[#5a2d82] text-[#f7f0ff] border-[#d5b4ff]'
+                              : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
                       }`}
                     >
                       {deck.preconDeconstruct
@@ -508,7 +579,11 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
                           ? deck.derivedFromDeckId
                             ? 'What-If'
                             : 'Playground'
-                          : 'Physical'}
+                          : kind === 'friend'
+                            ? deck.ownerName
+                              ? `Friend · ${deck.ownerName}`
+                              : 'Friend'
+                            : 'Physical'}
                     </span>
                   </div>
 
@@ -597,6 +672,19 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
                         <GitBranch className="w-3 h-3" />
                         What-If
                       </button>
+                    ) : kind === 'friend' ? (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenBattleArena(deck);
+                        }}
+                        title="Playtest against this friend's deck in Battle Arena"
+                        className="px-2 py-0.5 rounded-[2px] bg-[#5a2d82] hover:bg-[#703ba0] text-[#f7f0ff] border border-[#3a1959] text-[10px] font-arena font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <Swords className="w-3 h-3" />
+                        Battle
+                      </button>
                     ) : deck.derivedFromDeckName ? (
                       <span className="text-[10px] font-semibold text-[#1d3c5c] truncate max-w-[140px]" title={`Derived from ${deck.derivedFromDeckName}`}>
                         From: {deck.derivedFromDeckName}
@@ -617,6 +705,7 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
           <button
             onClick={() => {
               setNewDeckKind(galleryTab);
+              setNewDeckOwner('');
               setNewDeckModal(true);
             }}
             className="rounded-[3px] border-2 border-dashed border-[#c9a24a]/60 hover:border-[#f3dc8f] bg-[#2c1a0c]/75 hover:bg-[#3b2413]/90 min-h-[260px] flex flex-col items-center justify-center gap-2.5 text-[#f0e4c6] hover:text-[#f3dc8f] transition-colors cursor-pointer"
@@ -625,7 +714,11 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
               <Plus className="w-6 h-6 text-[#f3dc8f]" />
             </div>
             <span className="font-arena text-sm font-bold tracking-wider">
-              {galleryTab === 'collection' ? 'NEW PHYSICAL DECK' : 'NEW WHAT-IF DECK'}
+              {galleryTab === 'collection'
+                ? 'NEW PHYSICAL DECK'
+                : galleryTab === 'sandbox'
+                  ? 'NEW WHAT-IF DECK'
+                  : "NEW FRIEND'S DECK"}
             </span>
           </button>
         </div>
@@ -659,43 +752,75 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
                 <label className="block text-xs font-arena font-bold uppercase tracking-wider text-[#4a2c0c] mb-1.5">
                   Deck Category
                 </label>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <button
                     type="button"
                     onClick={() => setNewDeckKind('collection')}
-                    className={`p-3 rounded-[3px] border text-left transition-all cursor-pointer ${
+                    className={`p-2.5 rounded-[3px] border text-left transition-all cursor-pointer ${
                       newDeckKind === 'collection'
                         ? 'bg-[#f8e7b8] border-[#6b4c14] text-[#2a1c0d] ring-1 ring-[#c9a24a]'
                         : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325]'
                     }`}
                   >
-                    <div className="font-arena text-xs font-bold flex items-center gap-1.5 text-[#4a2c0c]">
-                      <Swords className="w-3.5 h-3.5 text-[#8a6518]" />
-                      PHYSICAL DECK
+                    <div className="font-arena text-[11px] font-bold flex items-center gap-1 text-[#4a2c0c]">
+                      <Swords className="w-3.5 h-3.5 text-[#8a6518] shrink-0" />
+                      PHYSICAL
                     </div>
-                    <div className="text-xs text-[#5a4325] mt-1">
-                      Only cards &amp; lands from your Collection
+                    <div className="text-[11px] text-[#5a4325] mt-1">
+                      Cards you own
                     </div>
                   </button>
                   <button
                     type="button"
                     onClick={() => setNewDeckKind('sandbox')}
-                    className={`p-3 rounded-[3px] border text-left transition-all cursor-pointer ${
+                    className={`p-2.5 rounded-[3px] border text-left transition-all cursor-pointer ${
                       newDeckKind === 'sandbox'
                         ? 'bg-[#dce8f5] border-[#2b5276] text-[#172b3e] ring-1 ring-[#2b5276]'
                         : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325]'
                     }`}
                   >
-                    <div className="font-arena text-xs font-bold flex items-center gap-1.5 text-[#1d3c5c]">
-                      <FlaskConical className="w-3.5 h-3.5 text-[#2b5276]" />
-                      WHAT-IF DECK
+                    <div className="font-arena text-[11px] font-bold flex items-center gap-1 text-[#1d3c5c]">
+                      <FlaskConical className="w-3.5 h-3.5 text-[#2b5276] shrink-0" />
+                      WHAT-IF
                     </div>
-                    <div className="text-xs text-[#5a4325] mt-1">
-                      Test any Commander-legal card freely
+                    <div className="text-[11px] text-[#5a4325] mt-1">
+                      Theorycraft freely
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewDeckKind('friend')}
+                    className={`p-2.5 rounded-[3px] border text-left transition-all cursor-pointer ${
+                      newDeckKind === 'friend'
+                        ? 'bg-[#efe3ff] border-[#5a2d82] text-[#2c1245] ring-1 ring-[#5a2d82]'
+                        : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325]'
+                    }`}
+                  >
+                    <div className="font-arena text-[11px] font-bold flex items-center gap-1 text-[#431c66]">
+                      <Users className="w-3.5 h-3.5 text-[#5a2d82] shrink-0" />
+                      FRIEND&apos;S
+                    </div>
+                    <div className="text-[11px] text-[#5a4325] mt-1">
+                      Pod / matchup list
                     </div>
                   </button>
                 </div>
               </div>
+
+              {newDeckKind === 'friend' && (
+                <div>
+                  <label className="block text-xs font-arena font-bold uppercase tracking-wider text-[#431c66] mb-1.5">
+                    Friend&apos;s Name (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={newDeckOwner}
+                    onChange={(e) => setNewDeckOwner(e.target.value)}
+                    placeholder="e.g., Alex, Sam, Jordan..."
+                    className="parch-input w-full px-3.5 py-2 text-[15px]"
+                  />
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs font-arena font-bold uppercase tracking-wider text-[#4a2c0c] mb-1.5">

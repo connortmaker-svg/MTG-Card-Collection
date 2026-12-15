@@ -14,7 +14,7 @@ import {
   Layers,
 } from 'lucide-react';
 import type { CardData, CollectionEntry, CommanderDeck, DeckComboAnalysis, DeckComboInfo } from '../../types';
-import { formatUsd, getDeckKind, getOwnershipSummary } from '../../utils/mtg';
+import { formatUsd, isFreeBuildDeck, getOwnershipSummary } from '../../utils/mtg';
 
 interface DeckCombosModalProps {
   open: boolean;
@@ -47,7 +47,7 @@ export const DeckCombosModal: React.FC<DeckCombosModalProps> = ({
   onAddToWantList,
   onInspectCard,
 }) => {
-  const isSandbox = getDeckKind(deck) === 'sandbox';
+  const isSandbox = isFreeBuildDeck(deck);
   const [tab, setTab] = useState<'included' | 'available'>(() =>
     comboAnalysis.allIncluded.length > 0 ? 'included' : 'available'
   );
