@@ -388,7 +388,7 @@ export function App() {
 
   const handleCreateWhatIfDeck = async (sourceDeck: CommanderDeck) => {
     const existingCount = vault.decks.filter(
-      (d) => getDeckKind(d) === 'sandbox' && d.derivedFromDeckId === sourceDeck.id
+      (d) => getDeckKind(d) === 'whatif' && d.derivedFromDeckId === sourceDeck.id
     ).length;
     const baseName = `${sourceDeck.name} — What If`;
     const name = existingCount > 0 ? `${baseName} #${existingCount + 1}` : baseName;
@@ -403,17 +403,17 @@ export function App() {
     }));
     const res = await api.createDeck({
       name,
-      kind: 'sandbox',
+      kind: 'whatif',
       derivedFromDeckId: sourceDeck.id,
       derivedFromDeckName: sourceDeck.name,
-      description: `What-If Playground copy derived from "${sourceDeck.name}".`,
+      description: `What-If copy derived from "${sourceDeck.name}".`,
       coverArt: sourceDeck.coverArt,
       cards: clonedCards,
       tokens: clonedTokens.length > 0 ? clonedTokens : undefined,
     });
     setVault((prev) => ({ ...prev, decks: res.decks }));
     setSelectedDeckId(res.deck.id);
-    flashToast(`Created Playground What-If deck "${res.deck.name}"`);
+    flashToast(`Created What-If copy "${res.deck.name}"`);
     return res.deck;
   };
 
@@ -454,9 +454,15 @@ export function App() {
     setVault((prev) => ({ ...prev, decks: res.decks }));
     setSelectedDeckId(res.deck.id);
     setActiveTab('decks');
-    flashToast(
-      `Saved ${payload.kind === 'sandbox' ? 'What-If' : payload.kind === 'friend' ? "Friend's" : 'Physical'} deck "${res.deck.name}"!`
-    );
+    const kindText =
+      payload.kind === 'whatif'
+        ? 'What-If'
+        : payload.kind === 'sandbox'
+          ? 'Sandbox'
+          : payload.kind === 'friend'
+            ? "Friend's"
+            : 'Physical';
+    flashToast(`Saved ${kindText} deck "${res.deck.name}"!`);
     return res.deck;
   };
 
@@ -511,13 +517,13 @@ export function App() {
     }
 
     const existingCount = vault.decks.filter(
-      (d) => getDeckKind(d) === 'sandbox' && d.derivedFromDeckId === sourceDeck.id
+      (d) => getDeckKind(d) === 'whatif' && d.derivedFromDeckId === sourceDeck.id
     ).length;
     const baseName = `${sourceDeck.name} — Upgrades`;
     const name = existingCount > 0 ? `${baseName} #${existingCount + 1}` : baseName;
     const res = await api.createDeck({
       name,
-      kind: 'sandbox',
+      kind: 'whatif',
       derivedFromDeckId: sourceDeck.id,
       derivedFromDeckName: sourceDeck.name,
       description: `What-If upgrade test for "${sourceDeck.name}" with ${swaps.length} owned card swap(s).`,

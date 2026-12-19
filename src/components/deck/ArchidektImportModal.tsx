@@ -19,6 +19,7 @@ import {
   Search,
   Camera,
   Users,
+  GitBranch,
 } from 'lucide-react';
 import { api } from '../../api';
 import type { ArchidektPreview, CollectionEntry, DeckKind } from '../../types';
@@ -933,22 +934,39 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
 
                 {createDeck && !addAllToCollection && (
                   <div className="space-y-2.5 pt-1 text-xs">
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
                       <button
                         type="button"
                         onClick={() => setDeckKind('sandbox')}
                         className={`p-2.5 rounded-[3px] border text-left transition-all cursor-pointer ${
                           deckKind === 'sandbox'
+                            ? 'bg-[#d8f5ee] border-[#1b6355] text-[#0e362e] ring-1 ring-[#1b6355]'
+                            : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325] hover:bg-[#f2e4bf]'
+                        }`}
+                      >
+                        <div className="font-arena text-xs font-bold flex items-center gap-1.5 text-[#12453b]">
+                          <FlaskConical className="w-3.5 h-3.5 text-[#1b6355] shrink-0" />
+                          Sandbox Deck
+                        </div>
+                        <div className="text-[11px] text-[#4a3518] mt-0.5">
+                          Screw around freely with any card
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeckKind('whatif')}
+                        className={`p-2.5 rounded-[3px] border text-left transition-all cursor-pointer ${
+                          deckKind === 'whatif'
                             ? 'bg-[#dce8f5] border-[#2b5276] text-[#172b3e] ring-1 ring-[#2b5276]'
                             : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325] hover:bg-[#f2e4bf]'
                         }`}
                       >
                         <div className="font-arena text-xs font-bold flex items-center gap-1.5 text-[#1d3c5c]">
-                          <FlaskConical className="w-3.5 h-3.5 text-[#2b5276] shrink-0" />
+                          <GitBranch className="w-3.5 h-3.5 text-[#2b5276] shrink-0" />
                           What-If Deck
                         </div>
                         <div className="text-[11px] text-[#4a3518] mt-0.5">
-                          Theorycraft freely without owning cards
+                          Upgrade test from a physical deck
                         </div>
                       </button>
                       <button
@@ -968,7 +986,7 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
                           Friend&apos;s Deck
                         </div>
                         <div className="text-[11px] text-[#4a3518] mt-0.5">
-                          Track a friend&apos;s list &amp; Battle Arena
+                          Track a friend&apos;s list &amp; Arena
                         </div>
                       </button>
                       <button
@@ -985,7 +1003,7 @@ export const ArchidektImportModal: React.FC<ArchidektImportModalProps> = ({
                           Physical Deck
                         </div>
                         <div className="text-[11px] text-[#4a3518] mt-0.5">
-                          Real paper deck (cards already owned)
+                          Real paper deck (cards owned)
                         </div>
                       </button>
                     </div>

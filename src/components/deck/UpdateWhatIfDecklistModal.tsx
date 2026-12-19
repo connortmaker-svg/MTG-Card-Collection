@@ -99,8 +99,13 @@ export const UpdateWhatIfDecklistModal: React.FC<UpdateWhatIfDecklistModalProps>
   onClose,
   onApplyCards,
 }) => {
-  const isFriendDeck = getDeckKind(deck) === 'friend';
-  const deckKindLabel = isFriendDeck ? "Friend's" : 'What-If';
+  const deckKind = getDeckKind(deck);
+  const deckKindLabel =
+    deckKind === 'friend'
+      ? "Friend's"
+      : deckKind === 'whatif'
+        ? 'What-If'
+        : 'Sandbox';
   const [decklistText, setDecklistText] = useState('');
   const [mode, setMode] = useState<'replace' | 'merge'>('replace');
   const [parsing, setParsing] = useState(false);

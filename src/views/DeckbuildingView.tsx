@@ -1368,7 +1368,7 @@ export const DeckbuildingView: React.FC<DeckbuildingViewProps> = ({
                       ) : (
                         <FlaskConical className="w-3.5 h-3.5" />
                       )}
-                      Save as What-If Deck
+                      Save as Sandbox Deck
                     </button>
                     <button
                       type="button"
@@ -1376,7 +1376,7 @@ export const DeckbuildingView: React.FC<DeckbuildingViewProps> = ({
                       onClick={() => handleSave('collection')}
                       title={
                         draftSummary.unownedCount > 0
-                          ? `Deck has ${draftSummary.unownedCount} unowned card(s) — save as What-If Deck or swap to owned cards`
+                          ? `Deck has ${draftSummary.unownedCount} unowned card(s) — save as Sandbox Deck (then Promote to Physical to park unowned cards in Maybeboard) or swap to owned cards`
                           : 'Save directly as a Physical Deck built from your Collection'
                       }
                       className="arena-btn-primary w-full py-2 px-3 text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"

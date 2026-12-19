@@ -55,15 +55,22 @@ export function allowsMultipleCopies(card: CardData): boolean {
   );
 }
 
-export function getDeckKind(deck: Pick<CommanderDeck, 'kind'>): DeckKind {
-  if (deck.kind === 'sandbox') return 'sandbox';
+export function getDeckKind(
+  deck: Pick<CommanderDeck, 'kind' | 'derivedFromDeckId'>
+): DeckKind {
+  if (deck.kind === 'whatif') return 'whatif';
   if (deck.kind === 'friend') return 'friend';
+  if (deck.kind === 'sandbox') {
+    return deck.derivedFromDeckId ? 'whatif' : 'sandbox';
+  }
   return 'collection';
 }
 
-export function isFreeBuildDeck(deckOrKind: Pick<CommanderDeck, 'kind'> | DeckKind): boolean {
+export function isFreeBuildDeck(
+  deckOrKind: Pick<CommanderDeck, 'kind' | 'derivedFromDeckId'> | DeckKind
+): boolean {
   const kind = typeof deckOrKind === 'string' ? deckOrKind : getDeckKind(deckOrKind);
-  return kind === 'sandbox' || kind === 'friend';
+  return kind === 'whatif' || kind === 'sandbox' || kind === 'friend';
 }
 
 export function getExactOwnedCount(
@@ -1347,6 +1354,335 @@ export function computeLooseCollectionItems(
   }
 
   return { items, looseByCardId, usedByCardId };
+}
+
+export interface PromoteToPhysicalMissingItem {
+  card: CardData;
+  quantity: number;
+  isCommander?: boolean;
+}
+
+export interface PromoteToPhysicalConflictItem {
+  card: CardData;
+  quantity: number;
+  otherDecks: string[];
+  isCommander?: boolean;
+}
+
+export interface PromoteToPhysicalPlan {
+  nextCards: DeckCardEntry[];
+  signedOutCount: number;
+  swappedPrintingCount: number;
+  movedToMaybeboardCount: number;
+  notOwnedItems: PromoteToPhysicalMissingItem[];
+  inOtherDeckItems: PromoteToPhysicalConflictItem[];
+}
+
+function mergeDeckCardEntries(entries: DeckCardEntry[]): DeckCardEntry[] {
+  const map = new Map<string, DeckCardEntry>();
+  for (const e of entries) {
+    if (!e.card?.id || (e.quantity || 0) <= 0) continue;
+    const key = `${e.card.id}::${e.isMaybeboard ? 'mb' : 'main'}`;
+    const prev = map.get(key);
+    if (prev) {
+      map.set(key, {
+        ...prev,
+        quantity: prev.quantity + e.quantity,
+        isCommander: Boolean(prev.isCommander || e.isCommander),
+        isFoil: Boolean(prev.isFoil || e.isFoil),
+      });
+    } else {
+      map.set(key, { ...e });
+    }
+  }
+  return Array.from(map.values());
+}
+
+/**
+ * Builds an exact promotion plan when turning a Sandbox / What-If / Friend deck into a Physical Deck:
+ * - Every active card with free (un-signed-out) owned copies stays in the Mainboard (snapping to your
+ *   free owned printing if the deck had a different art), effectively signing those copies out.
+ * - Any card copies NOT in your Collection (or whose owned copies are already signed out in other
+ *   Physical Decks) are moved to the Maybeboard until you acquire/free them.
+ */
+export function planPromoteToPhysicalDeck(
+  deck: CommanderDeck,
+  collection: Record<string, CollectionEntry>,
+  allDecks: CommanderDeck[]
+): PromoteToPhysicalPlan {
+  const otherPhysical = allDecks.filter(
+    (d) => getDeckKind(d) === 'collection' && d.id !== deck.id
+  );
+  const { looseByCardId } = computeLooseCollectionItems(collection, otherPhysical, false);
+
+  // Track which other physical decks hold each oracle/card name for clear conflict labels
+  const otherDeckNamesByKey = new Map<string, string[]>();
+  const addDeckNameKey = (key: string, deckName: string) => {
+    if (!key) return;
+    const arr = otherDeckNamesByKey.get(key) || [];
+    if (!arr.includes(deckName)) arr.push(deckName);
+    otherDeckNamesByKey.set(key, arr);
+  };
+  for (const d of otherPhysical) {
+    for (const e of d.cards || []) {
+      if (e.isMaybeboard) continue;
+      if (e.card.oracleId) addDeckNameKey(`o:${e.card.oracleId}`, d.name);
+      addDeckNameKey(`n:${(e.card.name || '').toLowerCase()}`, d.name);
+    }
+  }
+
+  // Mutable remaining free-copy pool per exact printing ID + oracle/name indices
+  const remainingById = new Map<string, number>();
+  const printingsByOracle = new Map<string, CollectionEntry[]>();
+  const printingsByName = new Map<string, CollectionEntry[]>();
+  for (const entry of Object.values(collection)) {
+    const free = looseByCardId.get(entry.card.id) || 0;
+    if (free <= 0) continue;
+    remainingById.set(entry.card.id, free);
+    if (entry.card.oracleId) {
+      const list = printingsByOracle.get(entry.card.oracleId) || [];
+      list.push(entry);
+      printingsByOracle.set(entry.card.oracleId, list);
+    }
+    const nk = (entry.card.name || '').toLowerCase();
+    if (nk) {
+      const list = printingsByName.get(nk) || [];
+      list.push(entry);
+      printingsByName.set(nk, list);
+    }
+  }
+
+  const nextEntries: DeckCardEntry[] = [];
+  const notOwnedItems: PromoteToPhysicalMissingItem[] = [];
+  const inOtherDeckItems: PromoteToPhysicalConflictItem[] = [];
+  let signedOutCount = 0;
+  let swappedPrintingCount = 0;
+  let movedToMaybeboardCount = 0;
+
+  for (const entry of deck.cards || []) {
+    if (entry.isMaybeboard) {
+      nextEntries.push({ ...entry });
+      continue;
+    }
+
+    let remainingNeeded = Math.max(1, entry.quantity || 1);
+
+    // 1. Prefer exact printing match first
+    const exactFree = remainingById.get(entry.card.id) || 0;
+    if (exactFree > 0) {
+      const take = Math.min(remainingNeeded, exactFree);
+      remainingById.set(entry.card.id, exactFree - take);
+      nextEntries.push({ ...entry, quantity: take, isMaybeboard: false });
+      signedOutCount += take;
+      remainingNeeded -= take;
+    }
+
+    // 2. Snap remaining copies to any other free owned printing of the same card
+    if (remainingNeeded > 0) {
+      const candidates = [
+        ...(entry.card.oracleId ? printingsByOracle.get(entry.card.oracleId) || [] : []),
+        ...(printingsByName.get((entry.card.name || '').toLowerCase()) || []),
+      ];
+      const seen = new Set<string>([entry.card.id]);
+      for (const cand of candidates) {
+        if (remainingNeeded <= 0) break;
+        if (seen.has(cand.card.id)) continue;
+        seen.add(cand.card.id);
+        const avail = remainingById.get(cand.card.id) || 0;
+        if (avail <= 0) continue;
+        const take = Math.min(remainingNeeded, avail);
+        remainingById.set(cand.card.id, avail - take);
+        const foilOnly = (cand.quantity || 0) <= 0 && (cand.foilQuantity || 0) > 0;
+        nextEntries.push({
+          ...entry,
+          card: cand.card,
+          quantity: take,
+          isFoil: foilOnly ? true : entry.isFoil,
+          isMaybeboard: false,
+        });
+        signedOutCount += take;
+        swappedPrintingCount += take;
+        remainingNeeded -= take;
+      }
+    }
+
+    // 3. Move any unowned / already-signed-out copies to Maybeboard
+    if (remainingNeeded > 0) {
+      movedToMaybeboardCount += remainingNeeded;
+      nextEntries.push({
+        ...entry,
+        quantity: remainingNeeded,
+        isMaybeboard: true,
+      });
+
+      const ownSummary = getOwnershipSummary(entry.card, collection);
+      if (ownSummary.anyPrintingTotal > 0) {
+        const deckNames = [
+          ...(entry.card.oracleId
+            ? otherDeckNamesByKey.get(`o:${entry.card.oracleId}`) || []
+            : []),
+          ...(otherDeckNamesByKey.get(`n:${(entry.card.name || '').toLowerCase()}`) || []),
+        ];
+        const uniqueDeckNames = [...new Set(deckNames)];
+        inOtherDeckItems.push({
+          card: entry.card,
+          quantity: remainingNeeded,
+          otherDecks: uniqueDeckNames,
+          isCommander: entry.isCommander,
+        });
+      } else {
+        notOwnedItems.push({
+          card: entry.card,
+          quantity: remainingNeeded,
+          isCommander: entry.isCommander,
+        });
+      }
+    }
+  }
+
+  return {
+    nextCards: mergeDeckCardEntries(nextEntries),
+    signedOutCount,
+    swappedPrintingCount,
+    movedToMaybeboardCount,
+    notOwnedItems,
+    inOtherDeckItems,
+  };
+}
+
+/**
+ * Checks a Physical Deck's Maybeboard against currently free (un-signed-out) owned copies
+ * and produces an updated card list that moves all newly-available copies into the Mainboard.
+ * Pass `onlyEntry` to move just a single Maybeboard entry, or omit it to pull all ready cards.
+ */
+export function planPullOwnedFromMaybeboard(
+  deck: CommanderDeck,
+  collection: Record<string, CollectionEntry>,
+  allDecks: CommanderDeck[],
+  onlyEntry?: DeckCardEntry | null
+): {
+  nextCards: DeckCardEntry[];
+  movedCount: number;
+  movedNames: string[];
+  stillWaitingCount: number;
+} {
+  // Include ALL physical decks (including this deck's own active mainboard!) when computing free copies
+  const { looseByCardId } = computeLooseCollectionItems(collection, allDecks, false);
+  const remainingById = new Map<string, number>();
+  const printingsByOracle = new Map<string, CollectionEntry[]>();
+  const printingsByName = new Map<string, CollectionEntry[]>();
+
+  for (const entry of Object.values(collection)) {
+    const free = looseByCardId.get(entry.card.id) || 0;
+    if (free <= 0) continue;
+    remainingById.set(entry.card.id, free);
+    if (entry.card.oracleId) {
+      const list = printingsByOracle.get(entry.card.oracleId) || [];
+      list.push(entry);
+      printingsByOracle.set(entry.card.oracleId, list);
+    }
+    const nk = (entry.card.name || '').toLowerCase();
+    if (nk) {
+      const list = printingsByName.get(nk) || [];
+      list.push(entry);
+      printingsByName.set(nk, list);
+    }
+  }
+
+  const activeNames = new Set<string>(
+    (deck.cards || [])
+      .filter((e) => !e.isMaybeboard)
+      .map((e) => (e.card.name || '').toLowerCase())
+  );
+
+  const nextEntries: DeckCardEntry[] = [];
+  const movedNames: string[] = [];
+  let movedCount = 0;
+  let stillWaitingCount = 0;
+
+  for (const entry of deck.cards || []) {
+    if (!entry.isMaybeboard) {
+      nextEntries.push({ ...entry });
+      continue;
+    }
+
+    const isTarget =
+      !onlyEntry ||
+      (entry.card.id === onlyEntry.card.id && Boolean(entry.isMaybeboard) === Boolean(onlyEntry.isMaybeboard));
+    if (!isTarget) {
+      nextEntries.push({ ...entry });
+      stillWaitingCount += entry.quantity || 1;
+      continue;
+    }
+
+    const isMulti = allowsMultipleCopies(entry.card);
+    const nameLow = (entry.card.name || '').toLowerCase();
+    if (!isMulti && activeNames.has(nameLow)) {
+      // Singleton already present in mainboard — leave in maybeboard
+      nextEntries.push({ ...entry });
+      stillWaitingCount += entry.quantity || 1;
+      continue;
+    }
+
+    let remainingNeeded = Math.max(1, entry.quantity || 1);
+    let movedHere = 0;
+
+    // 1. Exact printing first
+    const exactFree = remainingById.get(entry.card.id) || 0;
+    if (exactFree > 0) {
+      const take = Math.min(remainingNeeded, exactFree);
+      remainingById.set(entry.card.id, exactFree - take);
+      nextEntries.push({ ...entry, quantity: take, isMaybeboard: false });
+      movedHere += take;
+      remainingNeeded -= take;
+    }
+
+    // 2. Alternate owned printings
+    if (remainingNeeded > 0) {
+      const candidates = [
+        ...(entry.card.oracleId ? printingsByOracle.get(entry.card.oracleId) || [] : []),
+        ...(printingsByName.get(nameLow) || []),
+      ];
+      const seen = new Set<string>([entry.card.id]);
+      for (const cand of candidates) {
+        if (remainingNeeded <= 0) break;
+        if (seen.has(cand.card.id)) continue;
+        seen.add(cand.card.id);
+        const avail = remainingById.get(cand.card.id) || 0;
+        if (avail <= 0) continue;
+        const take = Math.min(remainingNeeded, avail);
+        remainingById.set(cand.card.id, avail - take);
+        const foilOnly = (cand.quantity || 0) <= 0 && (cand.foilQuantity || 0) > 0;
+        nextEntries.push({
+          ...entry,
+          card: cand.card,
+          quantity: take,
+          isFoil: foilOnly ? true : entry.isFoil,
+          isMaybeboard: false,
+        });
+        movedHere += take;
+        remainingNeeded -= take;
+      }
+    }
+
+    if (movedHere > 0) {
+      movedCount += movedHere;
+      if (!movedNames.includes(entry.card.name)) movedNames.push(entry.card.name);
+      if (!isMulti) activeNames.add(nameLow);
+    }
+
+    if (remainingNeeded > 0) {
+      nextEntries.push({ ...entry, quantity: remainingNeeded, isMaybeboard: true });
+      stillWaitingCount += remainingNeeded;
+    }
+  }
+
+  return {
+    nextCards: mergeDeckCardEntries(nextEntries),
+    movedCount,
+    movedNames,
+    stillWaitingCount,
+  };
 }
 
 export function getCardSpecialTag(card: CardData): string | null {

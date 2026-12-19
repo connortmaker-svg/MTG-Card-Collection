@@ -80,6 +80,10 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
     () => decks.filter((d) => getDeckKind(d) === 'collection'),
     [decks]
   );
+  const whatIfDecks = useMemo(
+    () => decks.filter((d) => getDeckKind(d) === 'whatif'),
+    [decks]
+  );
   const sandboxDecks = useMemo(
     () => decks.filter((d) => getDeckKind(d) === 'sandbox'),
     [decks]
@@ -91,9 +95,11 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
   const displayedDecks =
     galleryTab === 'collection'
       ? collectionDecks
-      : galleryTab === 'sandbox'
-        ? sandboxDecks
-        : friendDecks;
+      : galleryTab === 'whatif'
+        ? whatIfDecks
+        : galleryTab === 'sandbox'
+          ? sandboxDecks
+          : friendDecks;
 
   // Memoize stats per deck with shared ownership pools so N decks never rescan the full collection N times
   const statsByDeckId = useMemo(() => {
@@ -125,23 +131,29 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
           <h1 className="font-arena text-2xl font-black text-[#f3dc8f] flex items-center gap-2.5 tracking-wider drop-shadow-[0_1px_0_#000]">
             {galleryTab === 'collection' ? (
               <Swords className="w-6 h-6 text-[#c9a24a]" />
+            ) : galleryTab === 'whatif' ? (
+              <GitBranch className="w-6 h-6 text-[#9cc7ea]" />
             ) : galleryTab === 'sandbox' ? (
-              <FlaskConical className="w-6 h-6 text-[#9cc7ea]" />
+              <FlaskConical className="w-6 h-6 text-[#8be3cf]" />
             ) : (
               <Users className="w-6 h-6 text-[#d5b4ff]" />
             )}
             {galleryTab === 'collection'
               ? 'PHYSICAL DECKS'
-              : galleryTab === 'sandbox'
-                ? 'WHAT-IF DECKS'
-                : "FRIENDS' DECKS"}
+              : galleryTab === 'whatif'
+                ? 'WHAT-IF DECKS (FROM PHYSICAL)'
+                : galleryTab === 'sandbox'
+                  ? 'SANDBOX DECKS'
+                  : "FRIENDS' DECKS"}
           </h1>
           <p className="text-sm text-[#e0cba0] mt-1">
             {galleryTab === 'collection'
-              ? 'Your real paper Commander decks built from cards you own.'
-              : galleryTab === 'sandbox'
-                ? 'Theorycraft decks and What-If copies where you can freely test any card.'
-                : "Your playgroup's Commander decks — track brackets, study matchups, and pit them in Battle Arena."}
+              ? 'Your real paper Commander decks built from cards you own (signed out from your Collection).'
+              : galleryTab === 'whatif'
+                ? 'What-If copies & upgrade tests branched from your Physical Decks — compare diffs and apply owned changes back.'
+                : galleryTab === 'sandbox'
+                  ? 'Your free-play sandbox to screw around with any Commander idea — promote to Physical anytime to sign out owned cards.'
+                  : "Your playgroup's Commander decks — track brackets, study matchups, and pit them in Battle Arena."}
           </p>
         </div>
 
@@ -157,9 +169,11 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
             <Plus className="w-4 h-4" />
             {galleryTab === 'collection'
               ? 'New Physical Deck'
-              : galleryTab === 'sandbox'
+              : galleryTab === 'whatif'
                 ? 'New What-If Deck'
-                : "New Friend's Deck"}
+                : galleryTab === 'sandbox'
+                  ? 'New Sandbox Deck'
+                  : "New Friend's Deck"}
           </button>
 
           <button
@@ -340,82 +354,108 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
         </div>
       </div>
 
-      {/* Category Switcher: PHYSICAL DECKS vs WHAT-IF DECKS vs FRIENDS' DECKS */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+      {/* Category Switcher: PHYSICAL | WHAT-IF (FROM PHYSICAL) | SANDBOX | FRIENDS' DECKS */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
         <button
           onClick={() => onChangeGalleryTab('collection')}
-          className={`p-4 text-left transition-all flex items-center justify-between gap-3 cursor-pointer ${
+          className={`p-3.5 text-left transition-all flex items-center justify-between gap-2.5 cursor-pointer ${
             galleryTab === 'collection'
               ? 'arena-panel-gold ring-2 ring-[#f3dc8f]'
               : 'arena-panel opacity-80 hover:opacity-100'
           }`}
         >
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-11 h-11 rounded-[3px] bg-[#c9a24a]/30 border border-[#6e5018] flex items-center justify-center shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-10 h-10 rounded-[3px] bg-[#c9a24a]/30 border border-[#6e5018] flex items-center justify-center shrink-0">
               <Swords className="w-5 h-5 text-[#4a2c0c]" />
             </div>
             <div className="min-w-0">
-              <div className="font-arena text-sm font-bold tracking-wider text-[#2a1606]">
+              <div className="font-arena text-xs font-bold tracking-wider text-[#2a1606] truncate">
                 PHYSICAL DECKS
               </div>
-              <div className="text-xs text-[#5a4325]">
-                Built exclusively from cards &amp; lands you own
+              <div className="text-[11px] text-[#5a4325] leading-snug">
+                Owned paper decks &amp; signed-out cards
               </div>
             </div>
           </div>
-          <span className="plaque-gilt px-2.5 py-1 text-sm font-mono-num font-bold shrink-0">
+          <span className="plaque-gilt px-2 py-0.5 text-sm font-mono-num font-bold shrink-0">
             {collectionDecks.length}
           </span>
         </button>
 
         <button
-          onClick={() => onChangeGalleryTab('sandbox')}
-          className={`p-4 text-left transition-all flex items-center justify-between gap-3 cursor-pointer ${
-            galleryTab === 'sandbox'
+          onClick={() => onChangeGalleryTab('whatif')}
+          className={`p-3.5 text-left transition-all flex items-center justify-between gap-2.5 cursor-pointer ${
+            galleryTab === 'whatif'
               ? 'arena-panel-gold ring-2 ring-[#9cc7ea]'
               : 'arena-panel opacity-80 hover:opacity-100'
           }`}
         >
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-11 h-11 rounded-[3px] bg-[#2b5276] border border-[#1d3c5c] flex items-center justify-center shrink-0">
-              <FlaskConical className="w-5 h-5 text-[#e8f4ff]" />
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-10 h-10 rounded-[3px] bg-[#2b5276] border border-[#1d3c5c] flex items-center justify-center shrink-0">
+              <GitBranch className="w-5 h-5 text-[#e8f4ff]" />
             </div>
             <div className="min-w-0">
-              <div className="font-arena text-sm font-bold tracking-wider text-[#1d3c5c]">
-                WHAT-IF DECKS
+              <div className="font-arena text-xs font-bold tracking-wider text-[#1d3c5c] truncate">
+                WHAT-IF (PHYSICAL)
               </div>
-              <div className="text-xs text-[#5a4325]">
-                Theorycraft brews &amp; upgrade copies with any card
+              <div className="text-[11px] text-[#5a4325] leading-snug">
+                Upgrade branches &amp; diffs from physical
               </div>
             </div>
           </div>
-          <span className="px-2.5 py-1 rounded-[2px] bg-[#2b5276] border border-[#1d3c5c] text-sm font-mono-num font-bold text-[#f3f7fc] shrink-0">
+          <span className="px-2 py-0.5 rounded-[2px] bg-[#2b5276] border border-[#1d3c5c] text-sm font-mono-num font-bold text-[#f3f7fc] shrink-0">
+            {whatIfDecks.length}
+          </span>
+        </button>
+
+        <button
+          onClick={() => onChangeGalleryTab('sandbox')}
+          className={`p-3.5 text-left transition-all flex items-center justify-between gap-2.5 cursor-pointer ${
+            galleryTab === 'sandbox'
+              ? 'arena-panel-gold ring-2 ring-[#8be3cf]'
+              : 'arena-panel opacity-80 hover:opacity-100'
+          }`}
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-10 h-10 rounded-[3px] bg-[#1b6355] border border-[#104238] flex items-center justify-center shrink-0">
+              <FlaskConical className="w-5 h-5 text-[#e6fff9]" />
+            </div>
+            <div className="min-w-0">
+              <div className="font-arena text-xs font-bold tracking-wider text-[#12453b] truncate">
+                SANDBOX DECKS
+              </div>
+              <div className="text-[11px] text-[#5a4325] leading-snug">
+                Screw around freely with any card
+              </div>
+            </div>
+          </div>
+          <span className="px-2 py-0.5 rounded-[2px] bg-[#1b6355] border border-[#104238] text-sm font-mono-num font-bold text-[#ecfffb] shrink-0">
             {sandboxDecks.length}
           </span>
         </button>
 
         <button
           onClick={() => onChangeGalleryTab('friend')}
-          className={`p-4 text-left transition-all flex items-center justify-between gap-3 cursor-pointer ${
+          className={`p-3.5 text-left transition-all flex items-center justify-between gap-2.5 cursor-pointer ${
             galleryTab === 'friend'
               ? 'arena-panel-gold ring-2 ring-[#cfa8ff]'
               : 'arena-panel opacity-80 hover:opacity-100'
           }`}
         >
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-11 h-11 rounded-[3px] bg-[#5a2d82] border border-[#3a1959] flex items-center justify-center shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-10 h-10 rounded-[3px] bg-[#5a2d82] border border-[#3a1959] flex items-center justify-center shrink-0">
               <Users className="w-5 h-5 text-[#f3e8ff]" />
             </div>
             <div className="min-w-0">
-              <div className="font-arena text-sm font-bold tracking-wider text-[#431c66]">
+              <div className="font-arena text-xs font-bold tracking-wider text-[#431c66] truncate">
                 FRIENDS&apos; DECKS
               </div>
-              <div className="text-xs text-[#5a4325]">
-                Pod decklists for matchups, brackets &amp; Battle Arena
+              <div className="text-[11px] text-[#5a4325] leading-snug">
+                Pod lists for matchups &amp; Arena
               </div>
             </div>
           </div>
-          <span className="px-2.5 py-1 rounded-[2px] bg-[#5a2d82] border border-[#3a1959] text-sm font-mono-num font-bold text-[#f7f0ff] shrink-0">
+          <span className="px-2 py-0.5 rounded-[2px] bg-[#5a2d82] border border-[#3a1959] text-sm font-mono-num font-bold text-[#f7f0ff] shrink-0">
             {friendDecks.length}
           </span>
         </button>
@@ -427,8 +467,10 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
           <div className="w-16 h-16 mx-auto rounded-full bg-[#e6d5ad] border border-[#8a682a] flex items-center justify-center">
             {galleryTab === 'collection' ? (
               <Swords className="w-8 h-8 text-[#7a5428]" />
+            ) : galleryTab === 'whatif' ? (
+              <GitBranch className="w-8 h-8 text-[#2b5276]" />
             ) : galleryTab === 'sandbox' ? (
-              <FlaskConical className="w-8 h-8 text-[#2b5276]" />
+              <FlaskConical className="w-8 h-8 text-[#1b6355]" />
             ) : (
               <Users className="w-8 h-8 text-[#5a2d82]" />
             )}
@@ -437,16 +479,20 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
             <h2 className="font-arena text-xl font-bold text-[#2a1606]">
               {galleryTab === 'collection'
                 ? 'No Physical Decks Yet'
-                : galleryTab === 'sandbox'
+                : galleryTab === 'whatif'
                   ? 'No What-If Decks Yet'
-                  : "No Friends' Decks Yet"}
+                  : galleryTab === 'sandbox'
+                    ? 'No Sandbox Decks Yet'
+                    : "No Friends' Decks Yet"}
             </h2>
             <p className="text-[15px] text-[#5a4325] max-w-lg mx-auto">
               {galleryTab === 'collection'
-                ? 'Create a physical Commander deck using only cards & land printings from your Collection, or import a deck.'
-                : galleryTab === 'sandbox'
-                  ? 'Open any Physical Deck and click "Create What-If Copy" to test upgrades freely, or create a brand-new What-If Deck.'
-                  : "Save your playgroup's Commander decks by Archidekt link or pasted decklist — they won't touch your Collection, and you can test against them in Battle Arena."}
+                ? 'Create a physical Commander deck using cards from your Collection, or promote a Sandbox deck to sign out the cards you already own.'
+                : galleryTab === 'whatif'
+                  ? 'Open any Physical Deck and click "What-If Copy" to test swaps and upgrades without touching your paper deck.'
+                  : galleryTab === 'sandbox'
+                    ? 'Build wild deck ideas freely with any Commander card — when you decide to build one in paper, promote it to Physical to sign out owned cards and put missing ones in Maybeboard.'
+                    : "Save your playgroup's Commander decks by Archidekt link or pasted decklist — they won't touch your Collection, and you can test against them in Battle Arena."}
             </p>
           </div>
           <div className="flex flex-wrap justify-center gap-3 pt-2">
@@ -459,7 +505,7 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
                 SCAN PHYSICAL DECK WITH CAMERA
               </button>
             )}
-            {galleryTab === 'sandbox' && (
+            {(galleryTab === 'whatif' || galleryTab === 'sandbox') && (
               <>
                 <button
                   onClick={onOpenSynergyBuilder}
@@ -488,9 +534,11 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
               <Plus className="w-4 h-4" />
               {galleryTab === 'collection'
                 ? 'CREATE PHYSICAL DECK'
-                : galleryTab === 'sandbox'
+                : galleryTab === 'whatif'
                   ? 'CREATE WHAT-IF DECK'
-                  : "CREATE FRIEND'S DECK"}
+                  : galleryTab === 'sandbox'
+                    ? 'CREATE SANDBOX DECK'
+                    : "CREATE FRIEND'S DECK"}
             </button>
             <button
               onClick={() => onOpenArchidektImport(galleryTab)}
@@ -532,8 +580,10 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
                     />
                   ) : (
                     <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-[#2b5440] to-[#0c1b13]">
-                      {kind === 'sandbox' ? (
-                        <FlaskConical className="w-12 h-12 text-[#9cc7ea]/45" />
+                      {kind === 'whatif' ? (
+                        <GitBranch className="w-12 h-12 text-[#9cc7ea]/45" />
+                      ) : kind === 'sandbox' ? (
+                        <FlaskConical className="w-12 h-12 text-[#8be3cf]/45" />
                       ) : kind === 'friend' ? (
                         <Users className="w-12 h-12 text-[#d5b4ff]/45" />
                       ) : (
@@ -564,26 +614,30 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
                       className={`px-2 py-0.5 rounded-[2px] font-arena text-[9px] font-bold uppercase tracking-wider border ${
                         deck.preconDeconstruct
                           ? 'bg-[#2f6e3a] text-[#ecffef] border-[#9fe0a8]'
-                          : kind === 'sandbox'
+                          : kind === 'whatif'
                             ? 'bg-[#2b5276] text-[#f3f7fc] border-[#9cc7ea]'
-                            : kind === 'friend'
-                              ? 'bg-[#5a2d82] text-[#f7f0ff] border-[#d5b4ff]'
-                              : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
+                            : kind === 'sandbox'
+                              ? 'bg-[#1b6355] text-[#ecfffb] border-[#8be3cf]'
+                              : kind === 'friend'
+                                ? 'bg-[#5a2d82] text-[#f7f0ff] border-[#d5b4ff]'
+                                : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
                       }`}
                     >
                       {deck.preconDeconstruct
                         ? deck.preconDeconstruct.finalizedAt
                           ? 'Precon Gift ✓'
                           : 'Precon Giveaway'
-                        : kind === 'sandbox'
-                          ? deck.derivedFromDeckId
-                            ? 'What-If'
-                            : 'Playground'
-                          : kind === 'friend'
-                            ? deck.ownerName
-                              ? `Friend · ${deck.ownerName}`
-                              : 'Friend'
-                            : 'Physical'}
+                        : kind === 'whatif'
+                          ? 'What-If'
+                          : kind === 'sandbox'
+                            ? 'Sandbox'
+                            : kind === 'friend'
+                              ? deck.ownerName
+                                ? `Friend · ${deck.ownerName}`
+                                : 'Friend'
+                              : st.maybeboardCount > 0
+                                ? `In Progress (${st.maybeboardCount} waiting)`
+                                : 'Physical'}
                     </span>
                   </div>
 
@@ -716,9 +770,11 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
             <span className="font-arena text-sm font-bold tracking-wider">
               {galleryTab === 'collection'
                 ? 'NEW PHYSICAL DECK'
-                : galleryTab === 'sandbox'
+                : galleryTab === 'whatif'
                   ? 'NEW WHAT-IF DECK'
-                  : "NEW FRIEND'S DECK"}
+                  : galleryTab === 'sandbox'
+                    ? 'NEW SANDBOX DECK'
+                    : "NEW FRIEND'S DECK"}
             </span>
           </button>
         </div>
@@ -752,7 +808,7 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
                 <label className="block text-xs font-arena font-bold uppercase tracking-wider text-[#4a2c0c] mb-1.5">
                   Deck Category
                 </label>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
                     onClick={() => setNewDeckKind('collection')}
@@ -766,8 +822,25 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
                       <Swords className="w-3.5 h-3.5 text-[#8a6518] shrink-0" />
                       PHYSICAL
                     </div>
-                    <div className="text-[11px] text-[#5a4325] mt-1">
-                      Cards you own
+                    <div className="text-[11px] text-[#5a4325] mt-0.5">
+                      Owned cards &amp; signed-out copies
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewDeckKind('whatif')}
+                    className={`p-2.5 rounded-[3px] border text-left transition-all cursor-pointer ${
+                      newDeckKind === 'whatif'
+                        ? 'bg-[#dce8f5] border-[#2b5276] text-[#172b3e] ring-1 ring-[#2b5276]'
+                        : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325]'
+                    }`}
+                  >
+                    <div className="font-arena text-[11px] font-bold flex items-center gap-1 text-[#1d3c5c]">
+                      <GitBranch className="w-3.5 h-3.5 text-[#2b5276] shrink-0" />
+                      WHAT-IF (PHYSICAL)
+                    </div>
+                    <div className="text-[11px] text-[#5a4325] mt-0.5">
+                      Upgrade tests from your physical decks
                     </div>
                   </button>
                   <button
@@ -775,16 +848,16 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
                     onClick={() => setNewDeckKind('sandbox')}
                     className={`p-2.5 rounded-[3px] border text-left transition-all cursor-pointer ${
                       newDeckKind === 'sandbox'
-                        ? 'bg-[#dce8f5] border-[#2b5276] text-[#172b3e] ring-1 ring-[#2b5276]'
+                        ? 'bg-[#d8f5ee] border-[#1b6355] text-[#0e362e] ring-1 ring-[#1b6355]'
                         : 'bg-[#fbf3dc] border-[#a9874f] text-[#5a4325]'
                     }`}
                   >
-                    <div className="font-arena text-[11px] font-bold flex items-center gap-1 text-[#1d3c5c]">
-                      <FlaskConical className="w-3.5 h-3.5 text-[#2b5276] shrink-0" />
-                      WHAT-IF
+                    <div className="font-arena text-[11px] font-bold flex items-center gap-1 text-[#12453b]">
+                      <FlaskConical className="w-3.5 h-3.5 text-[#1b6355] shrink-0" />
+                      SANDBOX
                     </div>
-                    <div className="text-[11px] text-[#5a4325] mt-1">
-                      Theorycraft freely
+                    <div className="text-[11px] text-[#5a4325] mt-0.5">
+                      Screw around freely with any card
                     </div>
                   </button>
                   <button
@@ -800,8 +873,8 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
                       <Users className="w-3.5 h-3.5 text-[#5a2d82] shrink-0" />
                       FRIEND&apos;S
                     </div>
-                    <div className="text-[11px] text-[#5a4325] mt-1">
-                      Pod / matchup list
+                    <div className="text-[11px] text-[#5a4325] mt-0.5">
+                      Pod / matchup list for Arena
                     </div>
                   </button>
                 </div>

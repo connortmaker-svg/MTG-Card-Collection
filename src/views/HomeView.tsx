@@ -86,17 +86,24 @@ export const HomeView: React.FC<HomeViewProps> = ({
     };
   }, [collection, wantList]);
 
-  const { realDecksCount, brewDecksCount, friendDecksCount } = useMemo(() => {
+  const { realDecksCount, whatIfDecksCount, sandboxDecksCount, friendDecksCount } = useMemo(() => {
     let real = 0;
-    let brew = 0;
+    let whatIf = 0;
+    let sandbox = 0;
     let friend = 0;
     for (const d of decks) {
       const k = getDeckKind(d);
-      if (k === 'sandbox') brew++;
+      if (k === 'whatif') whatIf++;
+      else if (k === 'sandbox') sandbox++;
       else if (k === 'friend') friend++;
       else real++;
     }
-    return { realDecksCount: real, brewDecksCount: brew, friendDecksCount: friend };
+    return {
+      realDecksCount: real,
+      whatIfDecksCount: whatIf,
+      sandboxDecksCount: sandbox,
+      friendDecksCount: friend,
+    };
   }, [decks]);
 
   const topDeckSummaries = useMemo(() => {
@@ -183,7 +190,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
             <div className="font-arena text-[11px] font-bold uppercase tracking-wider text-[#5a4325]">Commander Decks</div>
             <div className="text-2xl font-bold font-mono-num text-[#2b5276] mt-1">{decks.length}</div>
             <div className="text-xs text-[#5a4325] mt-0.5">
-              {realDecksCount} Physical • {brewDecksCount} What-If
+              {realDecksCount} Physical
+              {whatIfDecksCount > 0 ? ` • ${whatIfDecksCount} What-If` : ''}
+              {sandboxDecksCount > 0 ? ` • ${sandboxDecksCount} Sandbox` : ''}
               {friendDecksCount > 0 ? ` • ${friendDecksCount} Friends'` : ''}
             </div>
           </button>
@@ -273,20 +282,24 @@ export const HomeView: React.FC<HomeViewProps> = ({
                       </div>
                       <span
                         className={`px-1.5 py-0.5 rounded-[2px] font-arena text-[10px] font-bold border ${
-                          kind === 'sandbox'
+                          kind === 'whatif'
                             ? 'bg-[#2b5276] text-[#f3f7fc] border-[#9cc7ea]'
-                            : kind === 'friend'
-                              ? 'bg-[#5a2d82] text-[#f7f0ff] border-[#d5b4ff]'
-                              : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
+                            : kind === 'sandbox'
+                              ? 'bg-[#1b6355] text-[#ecfffb] border-[#8be3cf]'
+                              : kind === 'friend'
+                                ? 'bg-[#5a2d82] text-[#f7f0ff] border-[#d5b4ff]'
+                                : 'bg-[#c9a24a] text-[#2a1c0d] border-[#5a4012]'
                         }`}
                       >
-                        {kind === 'sandbox'
-                          ? 'Brew'
-                          : kind === 'friend'
-                            ? deck.ownerName
-                              ? `Friend · ${deck.ownerName}`
-                              : 'Friend'
-                            : 'My Deck'}
+                        {kind === 'whatif'
+                          ? 'What-If'
+                          : kind === 'sandbox'
+                            ? 'Sandbox'
+                            : kind === 'friend'
+                              ? deck.ownerName
+                                ? `Friend · ${deck.ownerName}`
+                                : 'Friend'
+                              : 'My Deck'}
                       </span>
                     </div>
                     <div className="absolute bottom-2 left-3 right-3">

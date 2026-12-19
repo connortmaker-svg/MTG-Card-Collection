@@ -85,7 +85,7 @@ export interface DiscoveredDeckToken {
   createdBy: string[];
 }
 
-export type DeckKind = 'collection' | 'sandbox' | 'friend';
+export type DeckKind = 'collection' | 'whatif' | 'sandbox' | 'friend';
 
 export interface PreconDeconstructPlan {
   preconFileName: string;
@@ -110,7 +110,7 @@ export interface PreconDeconstructPlan {
 export interface CommanderDeck {
   id: string;
   name: string;
-  kind?: DeckKind; // 'collection' = physical Commander deck from owned collection; 'sandbox' = Playground / What-If deck; 'friend' = Friend's deck (reference / matchups / Battle Arena)
+  kind?: DeckKind; // 'collection' = physical deck; 'whatif' = What-If copy from physical; 'sandbox' = free sandbox deck; 'friend' = Friend's deck
   ownerName?: string; // Optional friend's name for 'friend' decks
   derivedFromDeckId?: string;
   derivedFromDeckName?: string;

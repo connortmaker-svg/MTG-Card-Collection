@@ -553,7 +553,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
             VIRTUAL BATTLE ARENA
           </h1>
           <p className="text-sm text-[#e0cba0] mt-1">
-            Pit your Physical, What-If &amp; Friends&apos; decks against each other or Built-in AI — running on your Vault Server so phones &amp; browsers download 0 MB of WASM.
+            Pit your Physical, What-If, Sandbox &amp; Friends&apos; decks against each other or Built-in AI — running on your Vault Server so phones &amp; browsers download 0 MB of WASM.
           </p>
         </div>
 
@@ -746,13 +746,15 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                           .filter((c) => !c.isMaybeboard)
                           .reduce((s, c) => s + (c.quantity || 1), 0);
                         const kindLabel =
-                          kind === 'sandbox'
+                          kind === 'whatif'
                             ? 'What-If'
-                            : kind === 'friend'
-                              ? d.ownerName
-                                ? `Friend · ${d.ownerName}`
-                                : 'Friend'
-                              : 'Physical';
+                            : kind === 'sandbox'
+                              ? 'Sandbox'
+                              : kind === 'friend'
+                                ? d.ownerName
+                                  ? `Friend · ${d.ownerName}`
+                                  : 'Friend'
+                                : 'Physical';
                         return (
                           <option key={d.id} value={d.id}>
                             [{kindLabel}] {d.name} ({cardCount} cards)

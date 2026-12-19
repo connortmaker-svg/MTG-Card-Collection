@@ -1015,7 +1015,7 @@ app.post('/api/vault/decks', (req, res) => {
   } = req.body;
   const now = new Date().toISOString();
   const normalizedKind =
-    kind === 'sandbox' || kind === 'friend' ? kind : 'collection';
+    kind === 'whatif' || kind === 'sandbox' || kind === 'friend' ? kind : 'collection';
   const trimmedOwner = typeof ownerName === 'string' ? ownerName.trim() : '';
   const deck = {
     id: crypto.randomUUID(),
@@ -1052,6 +1052,15 @@ app.put('/api/vault/decks/:deckId', (req, res) => {
     createdAt: existing.createdAt,
     updatedAt: new Date().toISOString(),
   };
+  if (req.body.derivedFromDeckId === '' || req.body.derivedFromDeckId === null) {
+    delete updated.derivedFromDeckId;
+  }
+  if (req.body.derivedFromDeckName === '' || req.body.derivedFromDeckName === null) {
+    delete updated.derivedFromDeckName;
+  }
+  if (req.body.ownerName === '' || req.body.ownerName === null) {
+    delete updated.ownerName;
+  }
   vault.decks[idx] = updated;
   saveVault(vault);
   res.json({ ok: true, deck: updated });

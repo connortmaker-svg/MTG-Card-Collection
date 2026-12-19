@@ -100,7 +100,8 @@ export const WantListView: React.FC<WantListViewProps> = ({
   }, [decks]);
 
   const physicalDecks = useMemo(() => decks.filter((d) => getDeckKind(d) === 'collection'), [decks]);
-  const whatIfDecks = useMemo(() => decks.filter((d) => getDeckKind(d) === 'sandbox'), [decks]);
+  const whatIfDecks = useMemo(() => decks.filter((d) => getDeckKind(d) === 'whatif'), [decks]);
+  const sandboxDecks = useMemo(() => decks.filter((d) => getDeckKind(d) === 'sandbox'), [decks]);
   const friendDecks = useMemo(() => decks.filter((d) => getDeckKind(d) === 'friend'), [decks]);
 
   const handleAssignItemDeck = async (item: WantListItem, deck: CommanderDeck | null) => {
@@ -757,6 +758,30 @@ export const WantListView: React.FC<WantListViewProps> = ({
                                             onClick={() => void handleAssignItemDeck(item, d)}
                                             className={`w-full px-2.5 py-1.5 text-xs flex items-center justify-between gap-2 hover:bg-[#efe0b8] cursor-pointer ${
                                               isActive ? 'font-bold text-[#1d3c5c] bg-[#dce8f5]' : 'text-[#2a1606]'
+                                            }`}
+                                          >
+                                            <span className="truncate">{d.name}</span>
+                                            {isActive && <Check className="w-3.5 h-3.5 text-[#2f6e3a] shrink-0" />}
+                                          </button>
+                                        );
+                                      })}
+                                    </>
+                                  )}
+
+                                  {sandboxDecks.length > 0 && (
+                                    <>
+                                      <div className="px-2.5 pt-1.5 pb-0.5 text-[9px] font-arena font-bold uppercase tracking-wider text-[#1b6355]">
+                                        Sandbox Decks
+                                      </div>
+                                      {sandboxDecks.map((d) => {
+                                        const isActive = item.targetDeckId === d.id;
+                                        return (
+                                          <button
+                                            key={d.id}
+                                            type="button"
+                                            onClick={() => void handleAssignItemDeck(item, d)}
+                                            className={`w-full px-2.5 py-1.5 text-xs flex items-center justify-between gap-2 hover:bg-[#efe0b8] cursor-pointer ${
+                                              isActive ? 'font-bold text-[#12453b] bg-[#d8f5ee]' : 'text-[#2a1606]'
                                             }`}
                                           >
                                             <span className="truncate">{d.name}</span>
