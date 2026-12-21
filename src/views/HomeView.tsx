@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import type { ActiveTab, CardData, CollectionEntry, CommanderDeck, WantListItem } from '../types';
 import { ColorIdentityPips } from '../components/common/ManaCost';
-import { buildDeckOwnershipPools, computeDeckStats, formatUsd, getDeckKind, getEntryTotalPaid } from '../utils/mtg';
+import { buildDeckOwnershipPools, computeDeckStats, formatUsd, getDeckKind, getEntryTotalPaid, isProxyCard } from '../utils/mtg';
 
 interface HomeViewProps {
   collection: Record<string, CollectionEntry>;
@@ -39,15 +39,22 @@ export const HomeView: React.FC<HomeViewProps> = ({
     let totalPaid = 0;
     let trackedMarket = 0;
     let trackedCount = 0;
+    let proxyCards = 0;
+    let proxyPaid = 0;
     for (const e of entries) {
       const copies = e.quantity + e.foilQuantity;
+      const entryPaid = getEntryTotalPaid(e);
+      if (isProxyCard(e.card)) {
+        proxyCards += copies;
+        if (entryPaid !== null) proxyPaid += entryPaid;
+        continue;
+      }
       totalCards += copies;
       foilCards += e.foilQuantity;
       const entryVal =
         e.quantity * (e.card.priceUsd || 0) +
         e.foilQuantity * (e.card.priceUsdFoil ?? e.card.priceUsd ?? 0);
       collectionValue += entryVal;
-      const entryPaid = getEntryTotalPaid(e);
       if (entryPaid !== null) {
         totalPaid += entryPaid;
         trackedMarket += entryVal;
@@ -80,6 +87,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
       totalPaid,
       trackedNetDiff: trackedMarket - totalPaid,
       trackedCount,
+      proxyCards,
+      proxyPaid,
       recentCards,
       wantValue,
       priorityWants,
@@ -179,6 +188,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   ({summary.trackedNetDiff >= 0 ? '+' : '-'}
                   {formatUsd(Math.abs(summary.trackedNetDiff))})
                 </span>
+              </div>
+            )}
+            {summary.proxyCards > 0 && (
+              <div className="text-[11px] font-mono-num text-[#431c66] font-semibold mt-0.5">
+                Proxies: {summary.proxyCards} ({formatUsd(summary.proxyPaid)} pool)
               </div>
             )}
           </button>

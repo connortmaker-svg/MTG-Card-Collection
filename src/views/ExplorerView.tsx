@@ -378,10 +378,10 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           card={pendingAdd.card}
           isFoil={pendingAdd.isFoil}
           onCancel={() => setPendingAdd(null)}
-          onConfirm={async (paidUsd) => {
+          onConfirm={async (paidUsd, resolvedCard) => {
             const target = pendingAdd;
             setPendingAdd(null);
-            await onQuickAddCollection(target.card, target.isFoil, paidUsd);
+            await onQuickAddCollection(resolvedCard, target.isFoil, paidUsd);
           }}
         />
       )}

@@ -117,6 +117,8 @@ import {
   getExactOwnedCount,
   getIndexedOwnershipSummary,
   getPrimaryCardType,
+  getProxyArtMode,
+  isProxyCard,
   MANA_COLORS,
   planPullOwnedFromMaybeboard,
   type CollectionIndex,
@@ -272,6 +274,18 @@ const DeckFullGrid = memo<DeckFullGridProps>(({
               }`}
             >
               {isExactOwned ? 'Owned' : isOwned ? 'Alt Print' : 'Missing'}
+            </span>
+          )}
+
+          {isProxyCard(c) && (
+            <span
+              className={`absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded-[2px] text-[9px] font-arena font-bold uppercase tracking-wide shadow group-hover:opacity-0 transition-opacity border ${
+                getProxyArtMode(c) === 'custom-art'
+                  ? 'bg-[#6e124e]/95 text-[#ffe6f6] border-[#f0a8d8]'
+                  : 'bg-[#5a2d82]/95 text-[#f7f0ff] border-[#cfa8ff]'
+              }`}
+            >
+              {getProxyArtMode(c) === 'custom-art' ? 'Custom Art' : 'Proxy'}
             </span>
           )}
 

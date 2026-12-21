@@ -266,7 +266,7 @@ export function App() {
       } else {
         const cur = prev.collection[card.id];
         nextCol[card.id] = {
-          card: cur?.card || card,
+          card: card || cur?.card,
           quantity: Math.max(0, quantity),
           foilQuantity: Math.max(0, foilQuantity),
           purchasePriceUsd:
@@ -958,11 +958,21 @@ export function App() {
     }
   };
 
-  const handleAcquireWantItem = async (itemId: string, purchasePriceUsd?: number | null) => {
+  const handleAcquireWantItem = async (
+    itemId: string,
+    purchasePriceUsd?: number | null,
+    resolvedCard?: CardData
+  ) => {
     const target = vault.wantList.find((w) => w.id === itemId);
-    const res = await api.acquireWantListItem(itemId, purchasePriceUsd);
+    const res = await api.acquireWantListItem(itemId, purchasePriceUsd, resolvedCard);
     setVault((prev) => ({ ...prev, collection: res.collection, wantList: res.wantList }));
-    if (target) flashToast(`Moved ${target.card.name} into your Collection!`);
+    if (target) {
+      flashToast(
+        resolvedCard?.isProxy
+          ? `Added ${resolvedCard.name} proxy into your Collection!`
+          : `Moved ${target.card.name} into your Collection!`
+      );
+    }
   };
 
   const handleSendMissingToWantList = async (

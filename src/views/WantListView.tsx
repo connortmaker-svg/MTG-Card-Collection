@@ -38,7 +38,11 @@ interface WantListViewProps {
   }) => Promise<void>;
   onUpdateWantItem: (itemId: string, patch: Partial<WantListItem>) => Promise<void>;
   onDeleteWantItem: (itemId: string) => Promise<void>;
-  onAcquireWantItem: (itemId: string, purchasePriceUsd?: number | null) => Promise<void>;
+  onAcquireWantItem: (
+    itemId: string,
+    purchasePriceUsd?: number | null,
+    resolvedCard?: CardData
+  ) => Promise<void>;
 }
 
 const PRIORITY_STYLES: Record<'high' | 'medium' | 'low', { label: string; cls: string }> = {
@@ -934,10 +938,14 @@ export const WantListView: React.FC<WantListViewProps> = ({
           quantity={pendingAcquire.quantity}
           confirmLabel="CONFIRM ACQUIRED"
           onCancel={() => setPendingAcquire(null)}
-          onConfirm={async (paidUsd) => {
+          onConfirm={async (paidUsd, resolvedCard) => {
             const target = pendingAcquire;
             setPendingAcquire(null);
-            await onAcquireWantItem(target.id, paidUsd);
+            await onAcquireWantItem(
+              target.id,
+              paidUsd,
+              resolvedCard.id !== target.card.id ? resolvedCard : undefined
+            );
           }}
         />
       )}

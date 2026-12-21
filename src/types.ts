@@ -12,6 +12,8 @@ export interface CardFaceData {
   artCrop: string;
 }
 
+export type ProxyArtMode = 'official-art' | 'custom-art';
+
 export interface CardData {
   id: string;
   oracleId: string;
@@ -50,6 +52,14 @@ export interface CardData {
   commanderLegal: string;
   scryfallUri?: string;
   printsSearchUri?: string;
+  /** True when this card entry represents a proxy rather than an authentic Magic card */
+  isProxy?: boolean;
+  /** 'official-art' = proxy using the actual Magic card artwork; 'custom-art' = user-supplied custom artwork */
+  proxyKind?: ProxyArtMode;
+  /** Original Scryfall printing ID this proxy was created from */
+  proxySourceCardId?: string;
+  /** Optional custom artwork title or artist credit */
+  customArtName?: string;
 }
 
 export interface CollectionEntry {

@@ -19,6 +19,7 @@ import {
   isFastManaGameChanger,
   isGameChangerCard,
   isMassLandDenial,
+  isProxyCard,
 } from './mtg';
 import {
   analyzeCommanderProfile,
@@ -469,6 +470,7 @@ export function computeCardStats(
   let allPrintingsTotalPaidSum = 0;
   let hasAnyPaid = false;
   for (const op of ownership.ownedPrintings) {
+    if (isProxyCard(op.card)) continue;
     const mkt =
       (op.quantity || 0) * (op.card.priceUsd || 0) +
       (op.foilQuantity || 0) * (op.card.priceUsdFoil ?? op.card.priceUsd ?? 0);

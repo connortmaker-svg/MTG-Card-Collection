@@ -6,6 +6,7 @@ import type {
   DeckCardEntry,
   DeckComboInfo,
   DeckKind,
+  ProxyArtMode,
 } from '../types';
 
 export const MANA_COLORS = [
@@ -71,6 +72,77 @@ export function isFreeBuildDeck(
 ): boolean {
   const kind = typeof deckOrKind === 'string' ? deckOrKind : getDeckKind(deckOrKind);
   return kind === 'whatif' || kind === 'sandbox' || kind === 'friend';
+}
+
+export function isProxyCard(card?: Pick<CardData, 'id' | 'isProxy'> | null): boolean {
+  return Boolean(card && (card.isProxy || String(card.id || '').startsWith('proxy:')));
+}
+
+export function getProxyArtMode(card?: Pick<CardData, 'id' | 'isProxy' | 'proxyKind'> | null): ProxyArtMode | null {
+  if (!isProxyCard(card)) return null;
+  if (card?.proxyKind === 'custom-art' || String(card?.id || '').startsWith('proxy:custom:')) {
+    return 'custom-art';
+  }
+  return 'official-art';
+}
+
+/**
+ * Creates a distinct proxy CardData entry backed by the real card's rules/oracle data,
+ * using either the official Scryfall artwork or user-uploaded/linked custom artwork.
+ */
+export function buildProxyCardData(
+  baseCard: CardData,
+  opts: {
+    proxyKind: ProxyArtMode;
+    customImageUrl?: string;
+    customBackImageUrl?: string;
+    customArtName?: string;
+    existingProxyId?: string;
+  }
+): CardData {
+  const sourceId = baseCard.proxySourceCardId || baseCard.id;
+  const randSuffix =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().slice(0, 8)
+      : Math.random().toString(36).slice(2, 10);
+
+  const proxyId =
+    opts.existingProxyId ||
+    (opts.proxyKind === 'custom-art'
+      ? `proxy:custom:${sourceId}:${randSuffix}`
+      : `proxy:official:${sourceId}`);
+
+  if (opts.proxyKind === 'custom-art' && opts.customImageUrl) {
+    const cleanArtUrl = opts.customImageUrl.trim();
+    const cleanBackUrl = opts.customBackImageUrl?.trim() || undefined;
+    const customLabel = opts.customArtName?.trim() || undefined;
+    return {
+      ...baseCard,
+      id: proxyId,
+      isProxy: true,
+      proxyKind: 'custom-art',
+      proxySourceCardId: sourceId,
+      customArtName: customLabel,
+      imageNormal: cleanArtUrl,
+      imageLarge: cleanArtUrl,
+      imageSmall: cleanArtUrl,
+      artCrop: cleanArtUrl,
+      ...(cleanBackUrl
+        ? { backImageNormal: cleanBackUrl, backImageLarge: cleanBackUrl }
+        : {}),
+      setCode: customLabel ? 'CUSTOM' : baseCard.setCode,
+      setName: customLabel ? `Custom Art (${baseCard.setName})` : `Custom Art Proxy — ${baseCard.setName}`,
+    };
+  }
+
+  return {
+    ...baseCard,
+    id: proxyId,
+    isProxy: true,
+    proxyKind: 'official-art',
+    proxySourceCardId: sourceId,
+    customArtName: undefined,
+  };
 }
 
 export function getExactOwnedCount(
@@ -594,6 +666,7 @@ export interface DeckStats {
   missingValue: number;
   ownedCardsCount: number;
   missingCardsCount: number;
+  proxyCardsCount: number;
   missingEntries: { entry: DeckCardEntry; needed: number }[];
   offColorCards: DeckCardEntry[];
   duplicateViolations: DeckCardEntry[];
@@ -657,6 +730,7 @@ export function computeDeckStats(
   let missingValue = 0;
   let ownedCardsCount = 0;
   let missingCardsCount = 0;
+  let proxyCardsCount = 0;
 
   const CURVE_LABELS = ['0', '1', '2', '3', '4', '5', '6', '7', '8+'] as const;
   const curveBuckets = [0, 0, 0, 0, 0, 0, 0, 0, 0]; // 0,1,2,3,4,5,6,7,8+
@@ -864,7 +938,11 @@ export function computeDeckStats(
       }
     }
 
-    const unitPrice = getCardUnitPrice(entry.card, entry.isFoil);
+    const isEntryProxy = isProxyCard(entry.card);
+    if (isEntryProxy) {
+      proxyCardsCount += entry.quantity;
+    }
+    const unitPrice = isEntryProxy ? 0 : getCardUnitPrice(entry.card, entry.isFoil);
     estimatedValue += unitPrice * entry.quantity;
 
     // Ownership check: exact printing first, then remaining unallocated copies of any printing
@@ -906,7 +984,7 @@ export function computeDeckStats(
       fastManaGameChangersFound.push(entry.card.name);
     }
 
-    const live = cardMeta?.[entry.card.id];
+    const live = cardMeta?.[entry.card.proxySourceCardId || entry.card.id];
     if (live) {
       hasLiveMeta = true;
       if (live.extraTurns) {
@@ -1195,6 +1273,7 @@ export function computeDeckStats(
     missingValue,
     ownedCardsCount,
     missingCardsCount,
+    proxyCardsCount,
     missingEntries,
     offColorCards,
     duplicateViolations,
@@ -1334,8 +1413,9 @@ export function computeLooseCollectionItems(
     const looseNormal = Math.max(0, row.ownedNormal - usedFromNormal);
     const looseFoil = Math.max(0, row.ownedFoil - usedFromFoil);
 
-    const regPrice = row.entry.card.priceUsd ?? row.entry.card.priceUsdFoil ?? 0;
-    const foilPrice = row.entry.card.priceUsdFoil ?? row.entry.card.priceUsd ?? 0;
+    const isRowProxy = isProxyCard(row.entry.card);
+    const regPrice = isRowProxy ? 0 : row.entry.card.priceUsd ?? row.entry.card.priceUsdFoil ?? 0;
+    const foilPrice = isRowProxy ? 0 : row.entry.card.priceUsdFoil ?? row.entry.card.priceUsd ?? 0;
     const looseValue = Math.round((looseNormal * regPrice + looseFoil * foilPrice) * 100) / 100;
     const unitPrice = looseNormal === 0 && looseFoil > 0 ? foilPrice : regPrice;
 

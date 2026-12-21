@@ -228,10 +228,23 @@ function setCache(key, value, ttl = CACHE_TTL_MS) {
 }
 
 // Persistent Vault Store
+const CUSTOM_ART_DIR = path.join(DATA_DIR, 'custom-art');
+
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
+}
+
+function ensureCustomArtDir() {
+  ensureDataDir();
+  if (!fs.existsSync(CUSTOM_ART_DIR)) {
+    fs.mkdirSync(CUSTOM_ART_DIR, { recursive: true });
+  }
+}
+
+function isProxyCardObj(card) {
+  return Boolean(card && (card.isProxy || String(card.id || '').startsWith('proxy:')));
 }
 
 function defaultVault() {
@@ -677,6 +690,69 @@ app.get('/api/vault', (_req, res) => {
   res.json(vault);
 });
 
+// Upload custom card artwork image (stored locally inside gitignored data/custom-art/)
+app.post('/api/vault/custom-art', async (req, res) => {
+  try {
+    const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl.trim() : '';
+    const match = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\r\n]+)$/i.exec(dataUrl);
+    if (!match) {
+      return res.status(400).json({ error: 'Please upload a valid PNG, JPEG, or WebP image.' });
+    }
+    const rawExt = match[1].toLowerCase();
+    const ext = rawExt === 'jpeg' ? 'jpg' : rawExt;
+    const buf = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+    if (buf.length === 0 || buf.length > 6 * 1024 * 1024) {
+      return res.status(400).json({ error: 'Custom artwork image must be under 6 MB.' });
+    }
+
+    // Verify image magic bytes to ensure only real PNG / JPEG / WebP images are stored
+    const isPng =
+      buf.length >= 8 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47;
+    const isJpg = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    const isWebp =
+      buf.length >= 12 &&
+      buf.toString('ascii', 0, 4) === 'RIFF' &&
+      buf.toString('ascii', 8, 12) === 'WEBP';
+    if ((ext === 'png' && !isPng) || (ext === 'jpg' && !isJpg) || (ext === 'webp' && !isWebp)) {
+      return res.status(400).json({ error: 'Uploaded file does not match its declared image format.' });
+    }
+
+    ensureCustomArtDir();
+    const filename = `${crypto.randomUUID()}.${ext}`;
+    const fullPath = path.join(CUSTOM_ART_DIR, filename);
+    await fs.promises.writeFile(fullPath, buf);
+    res.json({ ok: true, filename, url: `/api/custom-art/${filename}` });
+  } catch (err) {
+    console.error('Custom art upload error:', err);
+    res.status(500).json({ error: 'Failed to save custom artwork image.' });
+  }
+});
+
+app.get('/api/custom-art/:filename', (req, res) => {
+  const filename = String(req.params.filename || '');
+  if (!/^[a-f0-9-]+\.(png|jpg|jpeg|webp)$/i.test(filename)) {
+    return res.status(400).json({ error: 'Invalid artwork filename.' });
+  }
+  const fullPath = path.join(CUSTOM_ART_DIR, filename);
+  if (!fs.existsSync(fullPath)) {
+    return res.status(404).json({ error: 'Artwork not found.' });
+  }
+  const lower = filename.toLowerCase();
+  const contentType = lower.endsWith('.png')
+    ? 'image/png'
+    : lower.endsWith('.webp')
+      ? 'image/webp'
+      : 'image/jpeg';
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  fs.createReadStream(fullPath).pipe(res);
+});
+
 app.put('/api/vault/collection/:cardId', async (req, res) => {
   const { cardId } = req.params;
   const {
@@ -723,7 +799,7 @@ app.put('/api/vault/collection/:cardId', async (req, res) => {
     const nextPaid = computeAvgPurchasePrice(nextCopyPrices);
 
     const cardObj = card ? { ...card } : existing?.card;
-    if (cardObj?.id) {
+    if (cardObj?.id && !isProxyCardObj(cardObj)) {
       const cached = archidektMetaCache[cardObj.id];
       if (!cached || cached.priceFetchedAt === undefined) {
         // Never block a user's +1/-1 click on an external HTTP call — warm Archidekt price in background!
@@ -1279,19 +1355,20 @@ app.delete('/api/vault/wantlist/:itemId', (req, res) => {
 
 app.post('/api/vault/wantlist/:itemId/acquire', (req, res) => {
   const { itemId } = req.params;
-  const { purchasePriceUsd } = req.body || {};
+  const { purchasePriceUsd, card: cardOverride } = req.body || {};
   const idx = vault.wantList.findIndex((w) => w.id === itemId);
   if (idx === -1) return res.status(404).json({ error: 'Want list item not found' });
 
   const item = vault.wantList[idx];
+  const resolvedCard = cardOverride && cardOverride.id ? cardOverride : item.card;
   const now = new Date().toISOString();
-  const existing = vault.collection[item.card.id];
+  const existing = vault.collection[resolvedCard.id];
   const nextQty = (existing?.quantity || 0) + (item.preferFoil ? 0 : item.quantity);
   const nextFoil = (existing?.foilQuantity || 0) + (item.preferFoil ? item.quantity : 0);
   const addedPaid = sanitizePriceVal(purchasePriceUsd);
   const nextCopyPrices = adjustCopyPricesForQtyChange(existing, nextQty, nextFoil, addedPaid);
-  vault.collection[item.card.id] = {
-    card: item.card,
+  vault.collection[resolvedCard.id] = {
+    card: resolvedCard,
     quantity: nextQty,
     foilQuantity: nextFoil,
     purchasePriceUsd: computeAvgPurchasePrice(nextCopyPrices),
@@ -3120,15 +3197,15 @@ app.post('/api/archidekt/sync-prices', async (req, res) => {
     const uidSet = new Set();
 
     for (const entry of Object.values(vault.collection || {})) {
-      if (entry?.card?.id) uidSet.add(entry.card.id);
+      if (entry?.card?.id && !isProxyCardObj(entry.card)) uidSet.add(entry.card.id);
     }
     for (const deck of vault.decks || []) {
       for (const entry of deck.cards || []) {
-        if (entry?.card?.id) uidSet.add(entry.card.id);
+        if (entry?.card?.id && !isProxyCardObj(entry.card)) uidSet.add(entry.card.id);
       }
     }
     for (const item of vault.wantList || []) {
-      if (item?.card?.id) uidSet.add(item.card.id);
+      if (item?.card?.id && !isProxyCardObj(item.card)) uidSet.add(item.card.id);
     }
 
     const now = Date.now();
@@ -3148,19 +3225,31 @@ app.post('/api/archidekt/sync-prices', async (req, res) => {
 
     let updatedCards = 0;
     for (const entry of Object.values(vault.collection || {})) {
-      if (entry?.card?.id && applyArchidektPriceToCard(entry.card, archidektMetaCache[entry.card.id])) {
+      if (
+        entry?.card?.id &&
+        !isProxyCardObj(entry.card) &&
+        applyArchidektPriceToCard(entry.card, archidektMetaCache[entry.card.id])
+      ) {
         updatedCards++;
       }
     }
     for (const deck of vault.decks || []) {
       for (const entry of deck.cards || []) {
-        if (entry?.card?.id && applyArchidektPriceToCard(entry.card, archidektMetaCache[entry.card.id])) {
+        if (
+          entry?.card?.id &&
+          !isProxyCardObj(entry.card) &&
+          applyArchidektPriceToCard(entry.card, archidektMetaCache[entry.card.id])
+        ) {
           updatedCards++;
         }
       }
     }
     for (const item of vault.wantList || []) {
-      if (item?.card?.id && applyArchidektPriceToCard(item.card, archidektMetaCache[item.card.id])) {
+      if (
+        item?.card?.id &&
+        !isProxyCardObj(item.card) &&
+        applyArchidektPriceToCard(item.card, archidektMetaCache[item.card.id])
+      ) {
         updatedCards++;
       }
     }

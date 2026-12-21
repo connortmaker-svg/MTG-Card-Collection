@@ -28,6 +28,8 @@ import {
   Coins,
   Users,
   GitBranch,
+  Image as ImageIcon,
+  Upload,
 } from 'lucide-react';
 import { api } from '../../api';
 import type {
@@ -42,6 +44,7 @@ import { PaidCostDialog } from '../common/PaidCostDialog';
 import { computeCardStats } from '../../utils/cardStats';
 import {
   allowsMultipleCopies,
+  buildProxyCardData,
   formatUsd,
   getCardSpecialTag,
   getDeckKind,
@@ -49,9 +52,12 @@ import {
   getEntryTotalPaid,
   getExactOwnedCount,
   getOwnershipSummary,
+  getProxyArtMode,
+  isProxyCard,
   MANA_COLORS,
   RARITY_COLORS,
 } from '../../utils/mtg';
+import { uploadCustomCardArtFile } from '../../utils/customArt';
 
 const liveStatsClientCache = new Map<string, CardLiveStats>();
 
@@ -167,7 +173,10 @@ export const CardModal: React.FC<CardModalProps> = ({
     card: CardData;
     deltaNonFoil: number;
     deltaFoil: number;
+    initialProxyMode?: boolean;
   } | null>(null);
+  const [replacingCustomArt, setReplacingCustomArt] = useState(false);
+  const replaceArtInputRef = React.useRef<HTMLInputElement>(null);
 
   const selectedEntry = selectedCard ? collection[selectedCard.id] : undefined;
   const selectedCopyPricesKey = selectedEntry
@@ -239,7 +248,7 @@ export const CardModal: React.FC<CardModalProps> = ({
   }, [card?.oracleId]);
 
   useEffect(() => {
-    const id = selectedCard?.id;
+    const id = selectedCard?.proxySourceCardId || selectedCard?.id;
     setRulingsOpen(false);
     if (!id) {
       setLiveStats(null);
@@ -428,18 +437,49 @@ export const CardModal: React.FC<CardModalProps> = ({
     }
   };
 
-  const confirmPendingAddCost = async (paidPerCopy: number) => {
+  const confirmPendingAddCost = async (paidPerCopy: number, resolvedCard: CardData) => {
     if (!pendingAddCost) return;
-    const { card: target, deltaNonFoil, deltaFoil } = pendingAddCost;
-    const existing = collection[target.id];
+    const { deltaNonFoil, deltaFoil } = pendingAddCost;
+    const existing = collection[resolvedCard.id];
     const nextQty = Math.max(0, (existing?.quantity || 0) + deltaNonFoil);
     const nextFoil = Math.max(0, (existing?.foilQuantity || 0) + deltaFoil);
     setPendingAddCost(null);
-    await onUpdateCollection(target, nextQty, nextFoil, {
+    await onUpdateCollection(resolvedCard, nextQty, nextFoil, {
       addedCopyPriceUsd: paidPerCopy,
     });
     if (nextQty + nextFoil > 0) {
-      setSourceOwnedId(target.id);
+      setSourceOwnedId(resolvedCard.id);
+      if (resolvedCard.id !== selectedCard.id) {
+        setSelectedCard(resolvedCard);
+        setFlipped(false);
+      }
+    }
+  };
+
+  const handleReplaceProxyCustomArt = async (file: File) => {
+    if (!selectedCard || !isProxyCard(selectedCard)) return;
+    setReplacingCustomArt(true);
+    try {
+      const url = await uploadCustomCardArtFile(file);
+      const updatedCard = buildProxyCardData(selectedCard, {
+        proxyKind: 'custom-art',
+        customImageUrl: url,
+        customArtName: selectedCard.customArtName,
+        existingProxyId: selectedCard.id,
+      });
+      const existing = collection[selectedCard.id];
+      if (existing) {
+        await onUpdateCollection(updatedCard, existing.quantity, existing.foilQuantity, {
+          copyPrices: existing.copyPrices,
+        });
+      }
+      setSelectedCard(updatedCard);
+      setSwapNotice('Updated custom artwork!');
+      window.setTimeout(() => setSwapNotice(null), 2500);
+    } catch (err: unknown) {
+      setSwapNotice(err instanceof Error ? err.message : 'Failed to upload custom artwork.');
+    } finally {
+      setReplacingCustomArt(false);
     }
   };
 
@@ -751,9 +791,74 @@ export const CardModal: React.FC<CardModalProps> = ({
                 </div>
               </div>
 
+              {/* Proxy Status Banner + Replace Custom Art OR Add as Proxy button */}
+              {isProxyCard(selectedCard) ? (
+                <div className="rounded-[3px] border-2 border-[#6b3fa0] bg-[#f4ebff] p-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-arena text-[10px] font-black uppercase tracking-wider text-[#3b1560] flex items-center gap-1">
+                      <ImageIcon className="w-3.5 h-3.5 text-[#6b3fa0]" />
+                      {getProxyArtMode(selectedCard) === 'custom-art'
+                        ? 'Custom Artwork Proxy'
+                        : 'Official-Art Proxy'}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded-[2px] bg-[#5a2d82] text-[#f7f0ff] text-[9px] font-arena font-bold uppercase">
+                      Proxy $ Pool
+                    </span>
+                  </div>
+                  {selectedCard.customArtName && (
+                    <div className="text-[11px] font-semibold text-[#52396e]">
+                      Art: {selectedCard.customArtName}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    disabled={replacingCustomArt}
+                    onClick={() => replaceArtInputRef.current?.click()}
+                    className="w-full py-1.5 px-2.5 rounded-[2px] bg-[#6e124e] hover:bg-[#8a1a63] text-white border border-[#e39ac9]/60 text-[11px] font-arena font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {replacingCustomArt ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5" />
+                    )}
+                    {getProxyArtMode(selectedCard) === 'custom-art'
+                      ? 'Replace Custom Artwork'
+                      : 'Upload Custom Artwork'}
+                  </button>
+                  <input
+                    ref={replaceArtInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleReplaceProxyCustomArt(f);
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPendingAddCost({
+                      card: selectedCard,
+                      deltaNonFoil: 1,
+                      deltaFoil: 0,
+                      initialProxyMode: true,
+                    })
+                  }
+                  className="w-full py-1.5 px-2.5 rounded-[2px] bg-[#efe3ff] hover:bg-[#e1caff] text-[#3b1560] border border-[#8a52c4] text-[11px] font-arena font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-[#5a2d82]" />
+                  Add as Proxy / Custom Artwork
+                </button>
+              )}
+
               {/* What I Actually Paid vs Market Price (strictly per-card / per-copy for THIS printing) */}
               {ownership.exactTotal > 0 && (() => {
                 const copyPrices = getEntryCopyPrices(selectedEntry);
+                const selectedIsProxy = isProxyCard(selectedCard);
                 const marketTotal =
                   ownership.exactNonFoil * (selectedCard.priceUsd || 0) +
                   ownership.exactFoil * (selectedCard.priceUsdFoil ?? selectedCard.priceUsd ?? 0);
@@ -762,7 +867,7 @@ export const CardModal: React.FC<CardModalProps> = ({
                     ? selectedCard.priceUsdFoil ?? selectedCard.priceUsd
                     : selectedCard.priceUsd ?? selectedCard.priceUsdFoil;
                 const paidTotal = getEntryTotalPaid(selectedEntry);
-                const diff = paidTotal !== null ? marketTotal - paidTotal : null;
+                const diff = !selectedIsProxy && paidTotal !== null ? marketTotal - paidTotal : null;
                 const pct =
                   diff !== null && paidTotal !== null && paidTotal > 0
                     ? (diff / paidTotal) * 100
@@ -771,8 +876,14 @@ export const CardModal: React.FC<CardModalProps> = ({
                 return (
                   <div className="pt-2 border-t border-[#a9874f]/60 space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-arena text-[10px] font-bold uppercase tracking-wider text-[#4a2c0c]">
-                        WHAT I PAID ({selectedCard.setCode} #{selectedCard.collectorNumber})
+                      <span
+                        className={`font-arena text-[10px] font-bold uppercase tracking-wider ${
+                          selectedIsProxy ? 'text-[#431c66]' : 'text-[#4a2c0c]'
+                        }`}
+                      >
+                        {selectedIsProxy
+                          ? 'PROXY COST PAID (SEPARATE POOL)'
+                          : `WHAT I PAID (${selectedCard.setCode} #${selectedCard.collectorNumber})`}
                       </span>
                       <div className="flex items-center gap-2">
                         {paidSaved && (
@@ -2208,6 +2319,7 @@ export const CardModal: React.FC<CardModalProps> = ({
           card={pendingAddCost.card}
           isFoil={pendingAddCost.deltaFoil > 0}
           quantity={Math.max(1, pendingAddCost.deltaNonFoil + pendingAddCost.deltaFoil)}
+          initialProxyMode={Boolean(pendingAddCost.initialProxyMode)}
           confirmLabel="ADD COPY TO COLLECTION"
           onConfirm={confirmPendingAddCost}
           onCancel={() => setPendingAddCost(null)}

@@ -35,7 +35,9 @@ import {
   getCardSpecialTag,
   getEntryAvgPaid,
   getEntryTotalPaid,
+  getProxyArtMode,
   hasVariedCopyPrices,
+  isProxyCard,
 } from '../utils/mtg';
 
 const SellListModal = lazy(() =>
@@ -96,12 +98,14 @@ const CollectionGridTile = memo<CollectionGridTileProps>(
     onRequestCardByCardAdd,
   }) => {
     const c = entry.card;
+    const isProxy = isProxyCard(c);
+    const proxyMode = getProxyArtMode(c);
     const hasFoilOnly = entry.quantity === 0 && entry.foilQuantity > 0;
     const special = getCardSpecialTag(c);
     const avgPaid = getEntryAvgPaid(entry);
     const totalPaid = getEntryTotalPaid(entry);
     const showPaid = avgPaid !== null && totalPaid !== null;
-    const diffTotal = showPaid
+    const diffTotal = !isProxy && showPaid
       ? entry.quantity * (c.priceUsd || 0) +
         entry.foilQuantity * (c.priceUsdFoil ?? c.priceUsd ?? 0) -
         totalPaid
@@ -121,9 +125,13 @@ const CollectionGridTile = memo<CollectionGridTileProps>(
           className={`mtg-card-frame relative rounded-[11px] overflow-hidden aspect-[488/680] bg-[#140c06] border cursor-pointer shadow-md ${
             isSelectedToSell
               ? 'border-[#f3dc8f] ring-2 ring-[#f3dc8f]'
-              : hasFoilOnly
-                ? 'border-[#f3dc8f] foil-shimmer'
-                : 'border-[#6e5018]'
+              : isProxy
+                ? proxyMode === 'custom-art'
+                  ? 'border-[#d457a7] ring-1 ring-[#d457a7]/70'
+                  : 'border-[#9e6de0] ring-1 ring-[#9e6de0]/70'
+                : hasFoilOnly
+                  ? 'border-[#f3dc8f] foil-shimmer'
+                  : 'border-[#6e5018]'
           }`}
         >
           {(c.imageNormal || c.imageSmall) && (
@@ -142,11 +150,21 @@ const CollectionGridTile = memo<CollectionGridTileProps>(
             </span>
           )}
 
-          {special && (
+          {isProxy ? (
+            <span
+              className={`absolute top-1.5 left-1.5 px-1.5 py-0.5 text-[9px] font-arena font-bold uppercase rounded-[2px] border shadow ${
+                proxyMode === 'custom-art'
+                  ? 'bg-[#6e124e]/95 text-[#ffe6f6] border-[#f0a8d8]'
+                  : 'bg-[#5a2d82]/95 text-[#f7f0ff] border-[#cfa8ff]'
+              }`}
+            >
+              {proxyMode === 'custom-art' ? 'Custom Art' : 'Proxy'}
+            </span>
+          ) : special ? (
             <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 text-[9px] font-bold uppercase rounded-[2px] bg-[#1d3c5c]/95 text-[#e8f4ff] border border-[#9cc7ea]">
               {special}
             </span>
-          )}
+          ) : null}
 
           <div className="absolute top-1.5 right-1.5 flex flex-col gap-1 items-end">
             {entry.quantity > 0 && (
@@ -167,14 +185,20 @@ const CollectionGridTile = memo<CollectionGridTileProps>(
         <div className="rounded-[3px] bg-[#1f130a]/92 border border-[#6e5018] p-2 space-y-1.5 shadow">
           <div className="flex items-center justify-between gap-1 text-[11px] font-mono-num">
             <span className="font-bold text-[#f3dc8f] truncate">
-              {c.setCode} #{c.collectorNumber}
+              {isProxy && c.customArtName ? c.customArtName : `${c.setCode} #${c.collectorNumber}`}
             </span>
-            <span className="text-[#a3f0ae] font-semibold shrink-0" title="Market price (each)">
-              {formatUsd(hasFoilOnly ? c.priceUsdFoil ?? c.priceUsd : c.priceUsd)}
-            </span>
+            {isProxy ? (
+              <span className="text-[#d5b4ff] font-semibold shrink-0" title="Proxy cost paid (separate proxy pool)">
+                {showPaid ? formatUsd(totalPaid) : 'Proxy'}
+              </span>
+            ) : (
+              <span className="text-[#a3f0ae] font-semibold shrink-0" title="Market price (each)">
+                {formatUsd(hasFoilOnly ? c.priceUsdFoil ?? c.priceUsd : c.priceUsd)}
+              </span>
+            )}
           </div>
 
-          {showPaid && (
+          {showPaid && !isProxy && (
             <div className="flex items-center justify-between gap-1 text-[10px] font-mono-num border-t border-[#6e5018]/45 pt-1">
               <span className="text-[#e0cba0]">
                 {varied ? 'Avg ' : 'Paid '}
@@ -187,6 +211,16 @@ const CollectionGridTile = memo<CollectionGridTileProps>(
               >
                 {diffTotal >= 0 ? '+' : '-'}
                 {formatUsd(Math.abs(diffTotal))}
+              </span>
+            </div>
+          )}
+          {isProxy && (
+            <div className="flex items-center justify-between gap-1 text-[10px] font-mono-num border-t border-[#6e5018]/45 pt-1">
+              <span className="text-[#e2c9ff]">
+                {proxyMode === 'custom-art' ? 'Custom Art' : 'Official Art'}
+              </span>
+              <span className="text-[#cfa8ff] font-semibold">
+                {showPaid ? `Pool ${formatUsd(avgPaid)}/ea` : 'Proxy Pool'}
               </span>
             </div>
           )}
@@ -264,6 +298,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
   });
   const [foilOnly, setFoilOnly] = useState(false);
   const [notInDecksOnly, setNotInDecksOnly] = useState(false);
+  const [proxyFilter, setProxyFilter] = useState<'all' | 'real' | 'proxies' | 'custom-art'>('all');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
 
   // Sell / Buylist selection & modal state
@@ -278,9 +313,11 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
   const [preconOpen, setPreconOpen] = useState(false);
   const [preconToast, setPreconToast] = useState<string | null>(null);
   // Per-card PaidCostDialog state (card-by-card basis — never applied across printings)
-  const [pendingPaidAdd, setPendingPaidAdd] = useState<{ card: CardData; isFoil: boolean } | null>(
-    null
-  );
+  const [pendingPaidAdd, setPendingPaidAdd] = useState<{
+    card: CardData;
+    isFoil: boolean;
+    initialProxyMode?: boolean;
+  } | null>(null);
   // Unified Add Cards & Tools dropdowns
   const [importMenuOpen, setImportMenuOpen] = useState(false);
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
@@ -390,7 +427,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
         const c = entry.card;
         return {
           entry,
-          haystack: `${c.name} ${c.typeLine} ${c.oracleText} ${c.setName} ${c.setCode} ${c.collectorNumber}`.toLowerCase(),
+          haystack: `${c.name} ${c.typeLine} ${c.oracleText} ${c.setName} ${c.setCode} ${c.collectorNumber} ${c.customArtName || ''} ${isProxyCard(c) ? 'proxy' : ''}`.toLowerCase(),
           typeLower: (c.typeLine || '').toLowerCase(),
         };
       }),
@@ -400,7 +437,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
   // Reset pagination window whenever filters or view mode change
   useEffect(() => {
     setVisibleCount(PAGE_STEP);
-  }, [deferredFilters, foilOnly, notInDecksOnly, bulkFindIds, viewMode]);
+  }, [deferredFilters, foilOnly, notInDecksOnly, proxyFilter, bulkFindIds, viewMode]);
 
   const stats = useMemo(() => {
     let totalCopies = 0;
@@ -409,22 +446,35 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
     let totalPaid = 0;
     let trackedMarketValue = 0;
     let trackedPrintings = 0;
+    let proxyCopies = 0;
+    let proxyCustomArtCopies = 0;
+    let proxyTotalPaid = 0;
+    let proxyRefMarketValue = 0;
     const uniqueOracles = new Set<string>();
     for (const e of entries) {
       const copies = (e.quantity || 0) + (e.foilQuantity || 0);
-      totalCopies += copies;
-      foilCopies += e.foilQuantity || 0;
-      const entryMarket =
+      const entryPaid = getEntryTotalPaid(e);
+      const refMarket =
         (e.quantity || 0) * (e.card.priceUsd || 0) +
         (e.foilQuantity || 0) * (e.card.priceUsdFoil ?? e.card.priceUsd ?? 0);
-      totalValue += entryMarket;
-      const entryPaid = getEntryTotalPaid(e);
+      uniqueOracles.add(e.card.oracleId || e.card.name);
+
+      if (isProxyCard(e.card)) {
+        proxyCopies += copies;
+        if (getProxyArtMode(e.card) === 'custom-art') proxyCustomArtCopies += copies;
+        if (entryPaid !== null) proxyTotalPaid += entryPaid;
+        proxyRefMarketValue += refMarket;
+        continue;
+      }
+
+      totalCopies += copies;
+      foilCopies += e.foilQuantity || 0;
+      totalValue += refMarket;
       if (entryPaid !== null) {
         totalPaid += entryPaid;
-        trackedMarketValue += entryMarket;
+        trackedMarketValue += refMarket;
         trackedPrintings++;
       }
-      uniqueOracles.add(e.card.oracleId || e.card.name);
     }
     return {
       totalCopies,
@@ -436,6 +486,10 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
       trackedMarketValue,
       trackedPrintings,
       trackedNetDiff: trackedMarketValue - totalPaid,
+      proxyCopies,
+      proxyCustomArtCopies,
+      proxyTotalPaid,
+      proxyRefMarketValue,
     };
   }, [entries]);
 
@@ -455,6 +509,9 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
       const { entry: e, haystack, typeLower } = searchableEntries[i];
       const c = e.card;
       if (bulkFindIds && !bulkFindIds.has(c.id)) continue;
+      if (proxyFilter === 'real' && isProxyCard(c)) continue;
+      if (proxyFilter === 'proxies' && !isProxyCard(c)) continue;
+      if (proxyFilter === 'custom-art' && getProxyArtMode(c) !== 'custom-art') continue;
       if (foilOnly && (e.foilQuantity || 0) <= 0) continue;
       if (notInDecksOnly && getSpareCount(e) <= 0) continue;
       if (q && !haystack.includes(q)) continue;
@@ -556,9 +613,12 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
     []
   );
 
-  const requestCardByCardAdd = useCallback((card: CardData, isFoil: boolean) => {
-    setPendingPaidAdd({ card, isFoil });
-  }, []);
+  const requestCardByCardAdd = useCallback(
+    (card: CardData, isFoil: boolean, initialProxyMode = false) => {
+      setPendingPaidAdd({ card, isFoil, initialProxyMode });
+    },
+    []
+  );
 
   const handleBulkSubmit = async () => {
     if (!bulkText.trim()) return;
@@ -712,6 +772,26 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
                       </div>
                       <div className="text-[11px] text-[#5a4325]">
                         Type a card name or bottom set code
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setImportMenuOpen(false);
+                      setQuickAddOpen(true);
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#efe3ff] transition-colors flex items-start gap-2.5 cursor-pointer"
+                  >
+                    <Sparkles className="w-4 h-4 text-[#5a2d82] mt-0.5 shrink-0" />
+                    <div>
+                      <div className="font-arena text-xs font-bold text-[#431c66]">
+                        Add Proxy / Custom Artwork
+                      </div>
+                      <div className="text-[11px] text-[#5a4325]">
+                        Search any card &amp; add official-art or custom-art proxy
                       </div>
                     </div>
                   </button>
@@ -1095,9 +1175,9 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
       </div>
 
       {/* Parchment KPI Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
         <div className="arena-panel px-4 py-3">
-          <div className="text-[10px] font-arena font-bold uppercase tracking-widest text-[#5a4325]">Total Cards Owned</div>
+          <div className="text-[10px] font-arena font-bold uppercase tracking-widest text-[#5a4325]">Real Cards Owned</div>
           <div className="text-2xl font-mono-num font-bold text-[#2a1606] mt-0.5">{stats.totalCopies.toLocaleString()}</div>
         </div>
         <div className="arena-panel px-4 py-3">
@@ -1117,12 +1197,12 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
           </div>
         </div>
         <div className="arena-panel px-4 py-3">
-          <div className="text-[10px] font-arena font-bold uppercase tracking-widest text-[#5a4325]">Market Value</div>
+          <div className="text-[10px] font-arena font-bold uppercase tracking-widest text-[#5a4325]">Real Market Value</div>
           <div className="text-2xl font-mono-num font-bold text-[#2f6e3a] mt-0.5">{formatUsd(stats.totalValue)}</div>
         </div>
-        <div className="arena-panel px-4 py-3 col-span-2 sm:col-span-1">
+        <div className="arena-panel px-4 py-3">
           <div className="text-[10px] font-arena font-bold uppercase tracking-widest text-[#5a4325]">
-            Total Paid ({stats.trackedPrintings})
+            Real Paid ({stats.trackedPrintings})
           </div>
           {stats.trackedPrintings > 0 ? (
             <>
@@ -1144,6 +1224,30 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
             </div>
           )}
         </div>
+        <button
+          type="button"
+          onClick={() => setProxyFilter((prev) => (prev === 'proxies' ? 'all' : 'proxies'))}
+          title="Separate $ pool for Proxy & Custom Art cards — click to filter"
+          className={`arena-panel px-4 py-3 text-left transition-all cursor-pointer ${
+            proxyFilter === 'proxies' || proxyFilter === 'custom-art'
+              ? 'ring-2 ring-[#8a52c4]'
+              : 'hover:brightness-[1.03]'
+          }`}
+        >
+          <div className="text-[10px] font-arena font-bold uppercase tracking-widest text-[#431c66]">
+            Proxy $ Pool ({stats.proxyCopies})
+          </div>
+          <div className="text-2xl font-mono-num font-bold text-[#5a2d82] mt-0.5">
+            {formatUsd(stats.proxyTotalPaid)}
+          </div>
+          <div className="text-[11px] font-mono-num text-[#5a4325] mt-0.5">
+            {stats.proxyCopies > 0
+              ? stats.proxyCustomArtCopies > 0
+                ? `${stats.proxyCustomArtCopies} custom art • ref ${formatUsd(stats.proxyRefMarketValue)}`
+                : `Real ref: ${formatUsd(stats.proxyRefMarketValue)}`
+              : 'Separate from real $'}
+          </div>
+        </button>
       </div>
 
       {/* Dynamic Quick-Add Panel */}
@@ -1254,6 +1358,13 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
                       >
                         +1 ★
                       </button>
+                      <button
+                        onClick={() => requestCardByCardAdd(c, false, true)}
+                        title="Add as Official-Art Proxy or Custom Artwork Proxy (separate $ pool)"
+                        className="px-2 py-1.5 text-[10px] font-arena font-bold rounded-[2px] bg-[#5a2d82] hover:bg-[#703ba0] text-[#f7f0ff] border border-[#cfa8ff]/60 cursor-pointer"
+                      >
+                        Proxy
+                      </button>
                       {(nonFoil > 0 || foil > 0) && (
                         <button
                           onClick={() =>
@@ -1296,6 +1407,19 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
         ]}
         extraRight={
           <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={proxyFilter}
+              onChange={(e) =>
+                setProxyFilter(e.target.value as 'all' | 'real' | 'proxies' | 'custom-art')
+              }
+              title="Filter by Real Cards vs Proxies / Custom Art"
+              className="parch-input px-2.5 py-1.5 text-xs font-semibold cursor-pointer"
+            >
+              <option value="all">All Cards</option>
+              <option value="real">Real Cards Only</option>
+              <option value="proxies">Proxies Only ({stats.proxyCopies})</option>
+              <option value="custom-art">Custom Art Only ({stats.proxyCustomArtCopies})</option>
+            </select>
             <button
               onClick={() => setNotInDecksOnly((v) => !v)}
               className={`px-3 py-1.5 text-xs flex items-center gap-1 cursor-pointer ${
@@ -1497,14 +1621,17 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
               <tbody className="divide-y divide-[#a9874f]/45">
                 {visibleEntries.map((entry) => {
                   const c = entry.card;
+                  const isProxy = isProxyCard(c);
+                  const proxyMode = getProxyArtMode(c);
                   const isSelectedToSell = sellSelectedIds.has(c.id);
-                  const rowVal =
-                    entry.quantity * (c.priceUsd || 0) +
-                    entry.foilQuantity * (c.priceUsdFoil ?? c.priceUsd ?? 0);
+                  const rowVal = isProxy
+                    ? 0
+                    : entry.quantity * (c.priceUsd || 0) +
+                      entry.foilQuantity * (c.priceUsdFoil ?? c.priceUsd ?? 0);
                   const avgPaid = getEntryAvgPaid(entry);
                   const rowPaidTotal = getEntryTotalPaid(entry);
                   const hasPaid = avgPaid !== null && rowPaidTotal !== null;
-                  const rowDiff = rowPaidTotal !== null ? rowVal - rowPaidTotal : null;
+                  const rowDiff = !isProxy && rowPaidTotal !== null ? rowVal - rowPaidTotal : null;
                   return (
                     <tr
                       key={c.id}
@@ -1542,8 +1669,19 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
                             className="w-8 h-11 rounded object-cover border border-[#5c4318] shrink-0"
                           />
                           <div>
-                            <div className="font-semibold text-[#2a1606] group-hover:text-[#7a5414]">
-                              {c.name}
+                            <div className="font-semibold text-[#2a1606] group-hover:text-[#7a5414] flex items-center gap-1.5 flex-wrap">
+                              <span>{c.name}</span>
+                              {isProxy && (
+                                <span
+                                  className={`px-1.5 py-0.5 rounded-[2px] text-[9px] font-arena font-bold uppercase border ${
+                                    proxyMode === 'custom-art'
+                                      ? 'bg-[#6e124e] text-[#ffe6f6] border-[#f0a8d8]'
+                                      : 'bg-[#5a2d82] text-[#f7f0ff] border-[#cfa8ff]'
+                                  }`}
+                                >
+                                  {proxyMode === 'custom-art' ? 'Custom Art' : 'Proxy'}
+                                </span>
+                              )}
                             </div>
                             <div className="text-xs italic text-[#5a4325]">{c.typeLine}</div>
                           </div>
@@ -1892,12 +2030,13 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
         <PaidCostDialog
           card={pendingPaidAdd.card}
           isFoil={pendingPaidAdd.isFoil}
+          initialProxyMode={Boolean(pendingPaidAdd.initialProxyMode)}
           confirmLabel="ADD TO COLLECTION"
-          onConfirm={async (paidUsd) => {
+          onConfirm={async (paidUsd, resolvedCard) => {
             const target = pendingPaidAdd;
             setPendingPaidAdd(null);
             await adjustEntry(
-              target.card,
+              resolvedCard,
               target.isFoil ? 0 : 1,
               target.isFoil ? 1 : 0,
               paidUsd

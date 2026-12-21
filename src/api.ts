@@ -64,6 +64,12 @@ export const api = {
       body: JSON.stringify({ fromCardId, toCard }),
     }),
 
+  uploadCustomArt: (dataUrl: string) =>
+    apiJson<{ ok: boolean; url: string; filename: string }>('/api/vault/custom-art', {
+      method: 'POST',
+      body: JSON.stringify({ dataUrl }),
+    }),
+
   bulkAddCollectionText: (lines: string) =>
     apiJson<{
       ok: boolean;
@@ -169,14 +175,19 @@ export const api = {
       { method: 'DELETE' }
     ),
 
-  acquireWantListItem: (itemId: string, purchasePriceUsd?: number | null) =>
+  acquireWantListItem: (
+    itemId: string,
+    purchasePriceUsd?: number | null,
+    card?: CardData
+  ) =>
     apiJson<{ ok: boolean; collection: Record<string, CollectionEntry>; wantList: WantListItem[] }>(
       `/api/vault/wantlist/${encodeURIComponent(itemId)}/acquire`,
       {
         method: 'POST',
-        body: JSON.stringify(
-          purchasePriceUsd !== undefined ? { purchasePriceUsd } : {}
-        ),
+        body: JSON.stringify({
+          ...(purchasePriceUsd !== undefined ? { purchasePriceUsd } : {}),
+          ...(card ? { card } : {}),
+        }),
       }
     ),
 
