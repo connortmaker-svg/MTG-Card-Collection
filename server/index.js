@@ -4282,8 +4282,11 @@ app.all(/^\/api\/arena\/engine(\/.*)?$/, async (req, res) => {
     const subPath = req.path.replace(/^\/api\/arena\/engine/, '') || '/';
     const headers = {};
     for (const [k, v] of Object.entries(req.headers || {})) {
-      if (typeof v === 'string') headers[k.toLowerCase()] = v;
-      else if (Array.isArray(v)) headers[k.toLowerCase()] = v.join(', ');
+      const low = k.toLowerCase();
+      // Never forward the site's HTTP Basic Auth header into the Arena engine worker
+      if (low === 'authorization' && /^basic\s+/i.test(String(v || ''))) continue;
+      if (typeof v === 'string') headers[low] = v;
+      else if (Array.isArray(v)) headers[low] = v.join(', ');
     }
     const query = {};
     for (const [k, v] of Object.entries(req.query || {})) {

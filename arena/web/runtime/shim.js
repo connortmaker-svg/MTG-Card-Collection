@@ -146,7 +146,20 @@
     const cfg = await configP;
     if (cfg && cfg.server_mode && cfg.server_api_base) {
       const targetUrl = String(cfg.server_api_base).replace(/\/+$/, "") + url.pathname + url.search;
-      return realFetch(targetUrl, { ...(init || {}), credentials: "same-origin" });
+      const forwardInit = { ...(init || {}), credentials: "same-origin" };
+      const forwardHeaders = new Headers(
+        forwardInit.headers || (typeof input === "object" && input ? input.headers : undefined)
+      );
+      const authVal = forwardHeaders.get("authorization");
+      if (authVal && (/^bearer\s+/i.test(authVal) || authVal.trim().startsWith("seat-"))) {
+        // Carry the Arena seat token on X-Agent-Token instead of Authorization so we never
+        // overwrite the browser's cached HTTP Basic Auth header for the password-protected Vault!
+        const seatToken = authVal.replace(/^bearer\s+/i, "").trim();
+        if (seatToken) forwardHeaders.set("X-Agent-Token", seatToken);
+        forwardHeaders.delete("authorization");
+      }
+      forwardInit.headers = forwardHeaders;
+      return realFetch(targetUrl, forwardInit);
     }
     init = init || {};
     const headers = {};
