@@ -6,6 +6,7 @@ import crypto from 'crypto';
 import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 import { Worker as WorkerThread } from 'worker_threads';
+import { GauntletManager } from './gauntletManager.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -4274,6 +4275,62 @@ app.get('/api/arena/status', (req, res) => {
     version,
     arenaUrl: '/arena/',
   });
+});
+
+// =============================================================================
+// HEADLESS COMMANDER GAUNTLET SIMULATOR (Multi-Worker Ironsmith Benchmark)
+// =============================================================================
+const gauntletManager = new GauntletManager({
+  arenaWebDir: ARENA_WEB_DIR,
+  isArenaReady: isArenaEngineInstalled,
+});
+
+app.get('/api/arena/gauntlet/archetypes', (_req, res) => {
+  try {
+    const info = gauntletManager.getInfo();
+    return res.json({ ok: true, ...info });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load gauntlet archetypes.' });
+  }
+});
+
+app.post('/api/arena/gauntlet/start', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const deckName = String(body.deckName || 'Commander Deck').trim();
+    const cards = Array.isArray(body.cards) ? body.cards : [];
+    const gamesPerArchetype = Number(body.gamesPerArchetype) || 5;
+    const archetypeIds = Array.isArray(body.archetypeIds) ? body.archetypeIds : null;
+
+    if (cards.length < 15) {
+      return res.status(400).json({ error: 'Deck needs at least 15 cards to simulate in the Gauntlet.' });
+    }
+
+    const started = await gauntletManager.startJob({
+      deckName,
+      cards,
+      gamesPerArchetype,
+      archetypeIds,
+    });
+    return res.json(started);
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Could not start gauntlet simulation.' });
+  }
+});
+
+app.get('/api/arena/gauntlet/status/:jobId', (req, res) => {
+  const jobId = String(req.params.jobId || '').trim();
+  const status = gauntletManager.getJobStatus(jobId);
+  if (!status) {
+    return res.status(404).json({ error: 'Gauntlet simulation job not found or expired.' });
+  }
+  return res.json(status);
+});
+
+app.post('/api/arena/gauntlet/cancel/:jobId', (req, res) => {
+  const jobId = String(req.params.jobId || '').trim();
+  const cancelled = gauntletManager.cancelJob(jobId);
+  return res.json({ ok: true, cancelled });
 });
 
 // Server-side Battle Arena HTTP+JSON API proxy -> dedicated Node worker thread (keeps Express 100% responsive!)

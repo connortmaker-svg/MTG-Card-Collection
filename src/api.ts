@@ -408,4 +408,48 @@ export const api = {
       version: string;
       arenaUrl: string;
     }>('/api/arena/status?warm=1'),
+
+  // Headless Commander Gauntlet Simulator
+  getGauntletArchetypes: () =>
+    apiJson<{
+      ok: boolean;
+      ready: boolean;
+      workerCount: number;
+      categories: import('./types').GauntletCategoryInfo[];
+      archetypes: import('./types').GauntletArchetypeInfo[];
+    }>('/api/arena/gauntlet/archetypes'),
+
+  startGauntlet: (payload: {
+    deckId?: string;
+    deckName: string;
+    cards: {
+      name: string;
+      quantity: number;
+      isCommander?: boolean;
+      isMaybeboard?: boolean;
+    }[];
+    gamesPerArchetype?: number;
+    archetypeIds?: string[];
+  }) =>
+    apiJson<{
+      ok: boolean;
+      jobId: string;
+      totalGames: number;
+      workerCount: number;
+      status: import('./types').GauntletJobStatus;
+    }>('/api/arena/gauntlet/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getGauntletStatus: (jobId: string) =>
+    apiJson<import('./types').GauntletJobStatus>(
+      `/api/arena/gauntlet/status/${encodeURIComponent(jobId)}`
+    ),
+
+  cancelGauntlet: (jobId: string) =>
+    apiJson<{ ok: boolean; cancelled: boolean }>(
+      `/api/arena/gauntlet/cancel/${encodeURIComponent(jobId)}`,
+      { method: 'POST' }
+    ),
 };

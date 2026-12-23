@@ -33,6 +33,7 @@ import {
   Printer,
   FileText,
   Users,
+  BarChart3,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
@@ -105,6 +106,11 @@ const UpdateWhatIfDecklistModal = lazy(() =>
 const PromoteToPhysicalModal = lazy(() =>
   import('../components/deck/PromoteToPhysicalModal').then((m) => ({
     default: m.PromoteToPhysicalModal,
+  }))
+);
+const DeckGauntletModal = lazy(() =>
+  import('../components/deck/DeckGauntletModal').then((m) => ({
+    default: m.DeckGauntletModal,
   }))
 );
 import {
@@ -568,6 +574,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
   const [printStatsCardOpen, setPrintStatsCardOpen] = useState(false);
   const [updateDecklistOpen, setUpdateDecklistOpen] = useState(false);
   const [promoteModalOpen, setPromoteModalOpen] = useState(false);
+  const [gauntletModalOpen, setGauntletModalOpen] = useState(false);
   const [deckMenuOpen, setDeckMenuOpen] = useState(false);
   const deckMenuRef = useRef<HTMLDivElement>(null);
   const [applyWhatIfState, setApplyWhatIfState] = useState<{
@@ -1610,6 +1617,18 @@ export const DecksView: React.FC<DecksViewProps> = ({
               </button>
             )}
 
+            {/* 2b. Simulate 100-Battle Power Gauntlet (all deck types) */}
+            {activeDeck.cards.length >= 15 && (
+              <button
+                onClick={() => setGauntletModalOpen(true)}
+                title="Simulate 100 headless battles against 20 standardized Commander strategies to measure statistical power level"
+                className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <BarChart3 className="w-3.5 h-3.5 text-[#f3dc8f]" />
+                Simulate
+              </button>
+            )}
+
             {/* 3. What-If Copy (Physical) / Apply to Physical (What-If) / Promote to Physical (Sandbox) / Battle Arena (Friend) */}
             {isPhysical ? (
               <button
@@ -1694,6 +1713,28 @@ export const DecksView: React.FC<DecksViewProps> = ({
                         <X className="w-4 h-4" />
                       </button>
                     </div>
+
+                    {activeDeck.cards.length >= 15 && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setDeckMenuOpen(false);
+                          setGauntletModalOpen(true);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <BarChart3 className="w-4 h-4 text-[#1f5c3a] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#2a1606]">
+                            Power Gauntlet (100 Battles)
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Headless statistical benchmark vs 20 standard archetypes
+                          </div>
+                        </div>
+                      </button>
+                    )}
 
                     {activeDeck.cards.length > 0 && onOpenBattleArena && (
                       <button
@@ -2996,6 +3037,16 @@ export const DecksView: React.FC<DecksViewProps> = ({
                   : `${isFriend ? "Friend's" : isWhatIf ? 'What-If' : 'Sandbox'} decklist updated!`
               );
             }}
+          />
+        </Suspense>
+      )}
+
+      {gauntletModalOpen && (
+        <Suspense fallback={null}>
+          <DeckGauntletModal
+            open={gauntletModalOpen}
+            deck={activeDeck}
+            onClose={() => setGauntletModalOpen(false)}
           />
         </Suspense>
       )}

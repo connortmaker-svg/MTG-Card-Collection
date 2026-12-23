@@ -135,6 +135,132 @@ export interface CommanderDeck {
   updatedAt: string;
 }
 
+export type GauntletCategoryId =
+  | 'aggro'
+  | 'midrange'
+  | 'engines'
+  | 'graveyard'
+  | 'control_combo';
+
+export interface GauntletCategoryInfo {
+  id: GauntletCategoryId;
+  name: string;
+  description: string;
+}
+
+export interface GauntletArchetypeInfo {
+  id: string;
+  name: string;
+  category: GauntletCategoryId;
+  commander: string;
+  colorIdentity: string[];
+  targetBracket: number;
+  description: string;
+}
+
+export interface GauntletArchetypeResult {
+  id: string;
+  name: string;
+  category: GauntletCategoryId;
+  commander: string;
+  colorIdentity: string[];
+  description: string;
+  gamesTotal: number;
+  gamesCompleted: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  winRate: number;
+  avgTurn: number;
+  avgWinTurn: number | null;
+  avgLossTurn: number | null;
+  avgLifeOnWin: number | null;
+  playWins: number;
+  playGames: number;
+  drawWins: number;
+  drawGames: number;
+  commanderDamageWins: number;
+  millLosses: number;
+  turnCapDraws: number;
+}
+
+export interface GauntletCategoryResult {
+  id: GauntletCategoryId;
+  name: string;
+  description: string;
+  wins: number;
+  losses: number;
+  draws: number;
+  gamesCompleted: number;
+  winRate: number;
+}
+
+export interface GauntletSummary {
+  deckName: string;
+  commanderName: string;
+  gamesPerArchetype: number;
+  totalGames: number;
+  completedGames: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  turnCapDraws: number;
+  winRate: number;
+  effectiveWinRate: number;
+  ciLow: number;
+  ciHigh: number;
+  powerScore: number;
+  estimatedTier: string;
+  estimatedBracket: number;
+  avgTurn: number;
+  avgWinTurn: number | null;
+  avgLossTurn: number | null;
+  fastestWinTurn: number | null;
+  avgLifeOnWin: number | null;
+  avgUserMulligans: number;
+  playWinRate: number | null;
+  playGames: number;
+  drawWinRate: number | null;
+  drawGames: number;
+  commanderDamageWins: number;
+  failedDeckCards: string[];
+  categories: GauntletCategoryResult[];
+  archetypes: GauntletArchetypeResult[];
+  strengths: {
+    id: string;
+    name: string;
+    winRate: number;
+    wins: number;
+    losses: number;
+    draws: number;
+  }[];
+  weaknesses: {
+    id: string;
+    name: string;
+    winRate: number;
+    wins: number;
+    losses: number;
+    draws: number;
+  }[];
+  completedAt?: string;
+  elapsedMs: number;
+}
+
+export interface GauntletJobStatus {
+  ok: boolean;
+  jobId: string;
+  phase: 'queued' | 'compiling' | 'simulating' | 'done' | 'cancelled' | 'error';
+  workerCount: number;
+  compileDone: number;
+  compileTotal: number;
+  completedGames: number;
+  totalGames: number;
+  elapsedMs: number;
+  etaMs: number | null;
+  error?: string | null;
+  summary: GauntletSummary;
+}
+
 export interface WantListItem {
   id: string;
   card: CardData;
