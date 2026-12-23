@@ -33,10 +33,12 @@ import type {
   GauntletSummary,
 } from '../../types';
 import { ColorIdentityPips } from '../common/ManaCost';
+import { computeDeckCardSignature } from './DeckGauntletCard';
 
 interface DeckGauntletModalProps {
   open: boolean;
   deck: CommanderDeck;
+  onSaveReport?: (summary: GauntletSummary) => void | Promise<void>;
   onClose: () => void;
 }
 
@@ -137,7 +139,12 @@ function powerBadgeStyle(score: number): {
   };
 }
 
-export const DeckGauntletModal: React.FC<DeckGauntletModalProps> = ({ open, deck, onClose }) => {
+export const DeckGauntletModal: React.FC<DeckGauntletModalProps> = ({
+  open,
+  deck,
+  onSaveReport,
+  onClose,
+}) => {
   const [engineReady, setEngineReady] = useState<boolean>(true);
   const [workerCount, setWorkerCount] = useState<number>(4);
   const [categories, setCategories] = useState<GauntletCategoryInfo[]>([]);
@@ -161,6 +168,9 @@ export const DeckGauntletModal: React.FC<DeckGauntletModalProps> = ({ open, deck
   const [sortMode, setSortMode] = useState<SortMode>('best');
 
   const pollTimerRef = useRef<number | null>(null);
+  const persistedJobRef = useRef<string | null>(null);
+  const onSaveReportRef = useRef(onSaveReport);
+  onSaveReportRef.current = onSaveReport;
 
   const playableCards = useMemo(
     () => deck.cards.filter((c) => !c.isMaybeboard && c.quantity > 0),
@@ -171,10 +181,18 @@ export const DeckGauntletModal: React.FC<DeckGauntletModalProps> = ({ open, deck
     [playableCards]
   );
 
-  // Load saved report + gauntlet archetype list when modal opens
+  // Load saved report (deck.gauntletReport first, fallback to localStorage) + gauntlet archetypes on open
   useEffect(() => {
     if (!open) return;
-    setSavedSummary(loadSavedReport(deck.id));
+    if (deck.gauntletReport) {
+      setSavedSummary(deck.gauntletReport);
+    } else {
+      const local = loadSavedReport(deck.id);
+      setSavedSummary(local);
+      if (local && onSaveReportRef.current) {
+        void onSaveReportRef.current(local);
+      }
+    }
     setError(null);
 
     let cancelled = false;
@@ -221,8 +239,16 @@ export const DeckGauntletModal: React.FC<DeckGauntletModalProps> = ({ open, deck
         if (cancelled) return;
         setJobStatus(st);
         if (st.phase === 'done' || (st.phase === 'cancelled' && st.completedGames > 0)) {
-          setSavedSummary(st.summary);
-          saveReport(deck.id, st.summary);
+          const enriched: GauntletSummary = {
+            ...st.summary,
+            deckCardSignature: computeDeckCardSignature(deck.cards),
+          };
+          setSavedSummary(enriched);
+          saveReport(deck.id, enriched);
+          if (persistedJobRef.current !== jobId && onSaveReportRef.current) {
+            persistedJobRef.current = jobId;
+            void onSaveReportRef.current(enriched);
+          }
         }
         if (st.phase === 'error' && st.error) {
           setError(st.error);
@@ -303,14 +329,22 @@ export const DeckGauntletModal: React.FC<DeckGauntletModalProps> = ({ open, deck
       if (st) {
         setJobStatus(st);
         if (st.completedGames > 0) {
-          setSavedSummary(st.summary);
-          saveReport(deck.id, st.summary);
+          const enriched: GauntletSummary = {
+            ...st.summary,
+            deckCardSignature: computeDeckCardSignature(deck.cards),
+          };
+          setSavedSummary(enriched);
+          saveReport(deck.id, enriched);
+          if (persistedJobRef.current !== jobId && onSaveReportRef.current) {
+            persistedJobRef.current = jobId;
+            void onSaveReportRef.current(enriched);
+          }
         }
       }
     } catch {
       // ignore cancel errors
     }
-  }, [jobId, deck.id]);
+  }, [jobId, deck.id, deck.cards]);
 
   const toggleArchetype = (id: string) => {
     setSelectedIds((prev) => {

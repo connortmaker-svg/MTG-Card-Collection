@@ -712,6 +712,22 @@ export const DeckGallery: React.FC<DeckGalleryProps> = ({
                       <span className="px-1.5 py-0.5 rounded-[2px] font-mono-num text-[10px] font-bold bg-[#fbf3dc] border border-[#a9874f] text-[#7a1d14]">
                         Salt {st.saltScore.toFixed(2)}
                       </span>
+                      {deck.gauntletReport && (
+                        <span
+                          title={`Gauntlet Power ${deck.gauntletReport.powerScore}/100 (${deck.gauntletReport.wins}W-${deck.gauntletReport.losses}L${
+                            deck.gauntletReport.draws > 0 ? `-${deck.gauntletReport.draws}D` : ''
+                          } across ${deck.gauntletReport.completedGames} battles)`}
+                          className={`px-1.5 py-0.5 rounded-[2px] font-arena text-[9px] font-bold border ${
+                            deck.gauntletReport.powerScore >= 73
+                              ? 'bg-[#1a402b] border-[#4ade80] text-[#ecfdf5]'
+                              : deck.gauntletReport.powerScore >= 54
+                                ? 'bg-[#1b3557] border-[#60a5fa] text-[#eff6ff]'
+                                : 'bg-[#4d3515] border-[#f59e0b] text-[#fffbeb]'
+                          }`}
+                        >
+                          Sim {deck.gauntletReport.powerScore} · {deck.gauntletReport.effectiveWinRate.toFixed(0)}%
+                        </span>
+                      )}
                     </div>
                     {kind === 'collection' ? (
                       <button

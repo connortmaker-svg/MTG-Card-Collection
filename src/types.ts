@@ -131,6 +131,7 @@ export interface CommanderDeck {
   coverArt?: string;
   cards: DeckCardEntry[];
   tokens?: DeckTokenEntry[];
+  gauntletReport?: GauntletSummary | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -243,6 +244,7 @@ export interface GauntletSummary {
     draws: number;
   }[];
   completedAt?: string;
+  deckCardSignature?: string;
   elapsedMs: number;
 }
 

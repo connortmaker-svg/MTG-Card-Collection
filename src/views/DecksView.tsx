@@ -51,6 +51,7 @@ import type {
 import { formatGiveawayDecklistText } from '../utils/preconDeconstruct';
 import { ColorIdentityPips } from '../components/common/ManaCost';
 import { DeckCardPreviewPanel, DeckStatsTopBar } from '../components/deck/DeckStatsPanel';
+import { DeckGauntletCard } from '../components/deck/DeckGauntletCard';
 import { DeckGallery } from '../components/deck/DeckGallery';
 
 const ArchidektExportModal = lazy(() =>
@@ -1625,7 +1626,12 @@ export const DecksView: React.FC<DecksViewProps> = ({
                 className="arena-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 cursor-pointer"
               >
                 <BarChart3 className="w-3.5 h-3.5 text-[#f3dc8f]" />
-                Simulate
+                <span>Simulate</span>
+                {activeDeck.gauntletReport && (
+                  <span className="px-1.5 py-0.25 rounded-[2px] bg-[#2a1606]/70 border border-[#c9a24a]/70 text-[10px] font-mono-num font-bold text-[#f3dc8f]">
+                    Pwr {activeDeck.gauntletReport.powerScore}
+                  </span>
+                )}
               </button>
             )}
 
@@ -2617,6 +2623,26 @@ export const DecksView: React.FC<DecksViewProps> = ({
       {/* ALL DECK STATS AT THE TOP (Legality, Bracket, Salt Score, Types, Mana Curve, Pips, Roles) */}
       <DeckStatsTopBar stats={deckStats} />
 
+      {/* SIMULATED POWER GAUNTLET RESULTS (Persisted directly on the deck) */}
+      {activeDeck.gauntletReport && (
+        <DeckGauntletCard
+          report={activeDeck.gauntletReport}
+          deckCards={activeDeck.cards}
+          onOpenGauntlet={() => setGauntletModalOpen(true)}
+          onClearReport={async () => {
+            if (window.confirm('Remove the saved Gauntlet simulation stats from this deck?')) {
+              await onUpdateDeck(activeDeck.id, { gauntletReport: null });
+              try {
+                localStorage.removeItem(`mtg_gauntlet_report_v1:${activeDeck.id}`);
+              } catch {
+                // ignore
+              }
+              showToast('Removed saved Gauntlet stats.');
+            }
+          }}
+        />
+      )}
+
       {/* Ownership & Maybeboard Filter Strip */}
       <div className="arena-panel p-2.5 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-1 bg-[#e6d5ad] p-1 rounded-[3px] border border-[#a9874f] text-xs">
@@ -3046,6 +3072,12 @@ export const DecksView: React.FC<DecksViewProps> = ({
           <DeckGauntletModal
             open={gauntletModalOpen}
             deck={activeDeck}
+            onSaveReport={async (summary) => {
+              await onUpdateDeck(activeDeck.id, { gauntletReport: summary });
+              showToast(
+                `Saved Gauntlet stats to "${activeDeck.name}" (Power ${summary.powerScore}/100 · ${summary.effectiveWinRate.toFixed(1)}% WR).`
+              );
+            }}
             onClose={() => setGauntletModalOpen(false)}
           />
         </Suspense>

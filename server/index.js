@@ -1138,6 +1138,9 @@ app.put('/api/vault/decks/:deckId', (req, res) => {
   if (req.body.ownerName === '' || req.body.ownerName === null) {
     delete updated.ownerName;
   }
+  if (req.body.gauntletReport === null) {
+    delete updated.gauntletReport;
+  }
   vault.decks[idx] = updated;
   saveVault(vault);
   res.json({ ok: true, deck: updated });
