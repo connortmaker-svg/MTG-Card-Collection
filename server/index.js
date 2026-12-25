@@ -754,6 +754,49 @@ app.get('/api/custom-art/:filename', (req, res) => {
   fs.createReadStream(fullPath).pipe(res);
 });
 
+// Strict allowlisted same-origin Scryfall card image proxy (prevents canvas CORS taint during full-deck image export)
+app.get('/api/scryfall-image', async (req, res) => {
+  try {
+    const rawUrl = String(req.query.url || '').trim();
+    if (!rawUrl) {
+      return res.status(400).json({ error: 'Missing url parameter.' });
+    }
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return res.status(400).json({ error: 'Invalid image URL.' });
+    }
+    if (
+      parsed.protocol !== 'https:' ||
+      (parsed.hostname !== 'cards.scryfall.io' && parsed.hostname !== 'c1.scryfall.com')
+    ) {
+      return res.status(403).json({ error: 'Only Scryfall card image URLs are allowed.' });
+    }
+    const upstream = await fetch(parsed.toString(), {
+      headers: {
+        'User-Agent': SCRYFALL_HEADERS['User-Agent'],
+        Accept: 'image/jpeg,image/png,image/webp,*/*',
+      },
+    });
+    if (!upstream.ok) {
+      return res.status(upstream.status).end();
+    }
+    const ct = upstream.headers.get('content-type') || 'image/jpeg';
+    if (!/^image\//i.test(ct)) {
+      return res.status(400).end();
+    }
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    res.setHeader('Content-Type', ct);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.send(buf);
+  } catch (err) {
+    console.error('Scryfall image proxy error:', err?.message || err);
+    return res.status(502).end();
+  }
+});
+
 app.put('/api/vault/collection/:cardId', async (req, res) => {
   const { cardId } = req.params;
   const {

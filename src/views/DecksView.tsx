@@ -34,6 +34,7 @@ import {
   FileText,
   Users,
   BarChart3,
+  Image as ImageIcon,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
@@ -112,6 +113,11 @@ const PromoteToPhysicalModal = lazy(() =>
 const DeckGauntletModal = lazy(() =>
   import('../components/deck/DeckGauntletModal').then((m) => ({
     default: m.DeckGauntletModal,
+  }))
+);
+const DeckVisualExportModal = lazy(() =>
+  import('../components/deck/DeckVisualExportModal').then((m) => ({
+    default: m.DeckVisualExportModal,
   }))
 );
 import {
@@ -576,6 +582,7 @@ export const DecksView: React.FC<DecksViewProps> = ({
   const [updateDecklistOpen, setUpdateDecklistOpen] = useState(false);
   const [promoteModalOpen, setPromoteModalOpen] = useState(false);
   const [gauntletModalOpen, setGauntletModalOpen] = useState(false);
+  const [visualExportOpen, setVisualExportOpen] = useState(false);
   const [deckMenuOpen, setDeckMenuOpen] = useState(false);
   const deckMenuRef = useRef<HTMLDivElement>(null);
   const [applyWhatIfState, setApplyWhatIfState] = useState<{
@@ -1939,6 +1946,28 @@ export const DecksView: React.FC<DecksViewProps> = ({
                         role="menuitem"
                         onClick={() => {
                           setDeckMenuOpen(false);
+                          setVisualExportOpen(true);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
+                      >
+                        <ImageIcon className="w-4 h-4 text-[#7a5414] mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-arena text-xs font-bold text-[#2a1606]">
+                            Export Full Deck Image &amp; Paper Sheet
+                          </div>
+                          <div className="text-[11px] text-[#5a4325]">
+                            Scrollable all-cards PNG/JPEG or printable paper sheet
+                          </div>
+                        </div>
+                      </button>
+                    )}
+
+                    {activeDeck.cards.length > 0 && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setDeckMenuOpen(false);
                           setArchidektExportOpen(true);
                         }}
                         className="w-full text-left px-3 py-2 rounded-[2px] hover:bg-[#e3c575] transition-colors flex items-start gap-2.5 cursor-pointer"
@@ -3063,6 +3092,17 @@ export const DecksView: React.FC<DecksViewProps> = ({
                   : `${isFriend ? "Friend's" : isWhatIf ? 'What-If' : 'Sandbox'} decklist updated!`
               );
             }}
+          />
+        </Suspense>
+      )}
+
+      {visualExportOpen && deckStats && (
+        <Suspense fallback={null}>
+          <DeckVisualExportModal
+            open={visualExportOpen}
+            deck={activeDeck}
+            deckStats={deckStats}
+            onClose={() => setVisualExportOpen(false)}
           />
         </Suspense>
       )}
