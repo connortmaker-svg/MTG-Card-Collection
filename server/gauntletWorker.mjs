@@ -74,6 +74,24 @@ function fallbackOutput(prompt) {
       },
     };
   }
+  if (t === 'chooseFromSelection') {
+    const min = Number(prompt.input.minChoices ?? prompt.input.min ?? 0);
+    const items = prompt.input.options || prompt.input.choices || [];
+    const indices = [];
+    for (let i = 0; i < Math.min(min, items.length); i++) indices.push(i);
+    return { type: 'chooseFromSelection', output: { type: 'selectionDecision', chosenIndices: indices } };
+  }
+  if (t === 'chooseCards') {
+    const min = Number(prompt.input.min ?? 0);
+    const ids = (prompt.input.cards || prompt.input.validCardIds || [])
+      .slice(0, min)
+      .map((c) => (typeof c === 'string' ? c : c.id));
+    return { type: 'chooseCards', output: { type: 'chooseCardsDecision', chosenCardIds: ids } };
+  }
+  if (t === 'chooseNumber') {
+    const min = Number(prompt.input.min ?? 0);
+    return { type: 'chooseNumber', output: { type: 'numberDecision', chosenNumber: min } };
+  }
   return null;
 }
 
@@ -112,7 +130,7 @@ function extractCommanderDamageMax(playerObj) {
 async function runSingleBattle(
   userDeckEngine,
   oppDeckEngine,
-  { seed, userFirst, jobId, maxTurns = 24, maxSteps = 1800, maxGameMs = 25000 }
+  { seed, userFirst, jobId, maxTurns = 30, maxSteps = 2000, maxGameMs = 32000 }
 ) {
   const startMs = Date.now();
   const userIdx = userFirst ? 0 : 1;
@@ -135,7 +153,12 @@ async function runSingleBattle(
     decks: orderedDecks,
   };
 
+  // CRITICAL: clear cached WASM views & history before starting each match on the warm engine!
+  engine.changed();
+  engine.history = [];
+  engine.pregame = null;
   engine.start(cfg);
+  engine.changed();
 
   const sb = new StateBuilder({
     ids,
@@ -171,6 +194,8 @@ async function runSingleBattle(
   let repeats = 0;
   let payRun = 0;
   let lastPaySeat = null;
+  let recentPayCancels = 0;
+  let lastCancelTurn = -1;
   let turn = 1;
   let cancelled = false;
   let hitCap = false;
@@ -214,17 +239,35 @@ async function runSingleBattle(
         repeats = 0;
         continue;
       }
+      // Unrecoverable stuck prompt loop (e.g. mandatory choice with no valid engine transition) -> pass/cap
+      hitCap = true;
+      break;
     }
 
     if (ptype !== 'payManaCost') seat.lastAutoPay = null;
     payRun = ptype === 'payManaCost' && lastPaySeat === seat ? payRun + 1 : 0;
     lastPaySeat = ptype === 'payManaCost' ? seat : null;
-    if (payRun >= 20) {
+    if (payRun >= 12) {
       engine.respond(pend.p, pend.prompt.promptId, {
         type: 'payManaCost',
         output: { type: 'cancel' },
       });
+      if (turn === lastCancelTurn) recentPayCancels++;
+      else {
+        lastCancelTurn = turn;
+        recentPayCancels = 1;
+      }
       payRun = 0;
+      continue;
+    }
+
+    // If a seat keeps cancelling unpayable spells in the same turn, force a clean pass on chooseAction
+    if (ptype === 'chooseAction' && turn === lastCancelTurn && recentPayCancels >= 3) {
+      engine.respond(pend.p, pend.prompt.promptId, {
+        type: 'chooseAction',
+        output: { type: 'pass' },
+      });
+      recentPayCancels = 0;
       continue;
     }
 
@@ -322,8 +365,35 @@ async function runSingleBattle(
       winMethod = 'draw';
     }
   } else {
-    outcome = 'draw';
-    winMethod = 'turn_cap';
+    // If a slow board stall hits the turn/time cap, adjudicate only if one side has a clear commanding lead
+    const bfScore = (pid) => {
+      const bf = zones.find((z) => z.zone === 'battlefield' && z.ownerId === pid);
+      const hand = zones.find((z) => z.zone === 'hand' && z.ownerId === pid);
+      let power = 0;
+      let nonLands = 0;
+      for (const c of bf?.cards || []) {
+        const types = c.types || [];
+        if (types.includes('Creature')) {
+          power += Math.max(0, parseInt(String(c.power ?? '0'), 10) || 0);
+        }
+        if (!types.includes('Land')) nonLands++;
+      }
+      const handCount = Number(hand?.count ?? hand?.cards?.length ?? 0);
+      return power * 1.8 + nonLands * 1.5 + handCount * 1.2;
+    };
+    const userScore = userLife + bfScore(`player-${userIdx}`);
+    const oppScore = oppLife + bfScore(`player-${oppIdx}`);
+    const diff = userScore - oppScore;
+    if (diff >= 16) {
+      outcome = 'win';
+      winMethod = 'adjudicated_win';
+    } else if (diff <= -16) {
+      outcome = 'loss';
+      winMethod = 'adjudicated_loss';
+    } else {
+      outcome = 'draw';
+      winMethod = 'turn_cap';
+    }
   }
 
   return {

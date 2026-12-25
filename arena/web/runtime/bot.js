@@ -279,24 +279,110 @@ function bestLand(options, state, card) {
 
 function attacks(p, state) {
   const out = [];
-  const myLife = me(state)?.life ?? 20;
-  const defsLife = new Map(opponents(state).map((o) => [o.id, o.life]));
-  for (const a of p.attackers || []) {
+  const mePlayer = me(state);
+  const myLife = mePlayer?.life ?? 20;
+  const opps = opponents(state);
+  const defsLife = new Map(opps.map((o) => [o.id, o.life]));
+  const allAttackers = p.attackers || [];
+  if (!allAttackers.length) return out;
+
+  // Group eligible positive-power attackers by their preferred player target (lowest life)
+  const primaryTarget = (a) => {
+    const players = a.can_attack.filter((t) => /^p\d+$/.test(t)).sort((x, y) => (defsLife.get(x) ?? 99) - (defsLife.get(y) ?? 99));
+    return players[0] || a.can_attack[0];
+  };
+
+  // Pre-evaluate alpha-strike lethality & board advantage against each defender
+  const lethalTargets = new Set();
+  const swarmTargets = new Set();
+  const byTarget = new Map();
+  for (const a of allAttackers) {
+    const t = primaryTarget(a);
+    if (!t) continue;
+    if (!byTarget.has(t)) byTarget.set(t, []);
+    byTarget.get(t).push(a);
+  }
+
+  for (const [tid, group] of byTarget.entries()) {
+    const def = state?.players.find((x) => x.id === tid);
+    if (!def) continue;
+    const blockers = creatures(def).filter((c) => !c.tapped);
+    const flyBlockers = blockers.filter((b) => /flying|reach/i.test(b.keywords || "")).length;
+    const pos = group.filter((a) => num(a.power) > 0);
+    if (!pos.length) continue;
+
+    // Estimate guaranteed damage through optimal chump blocking (evasive attackers bypass ground blockers)
+    const flyers = pos.filter((a) => /flying/i.test(a.keywords || "")).sort((x, y) => num(y.power) - num(x.power));
+    const ground = pos.filter((a) => !/flying/i.test(a.keywords || "")).sort((x, y) => num(y.power) - num(x.power));
+    const unblockedFlyDmg = flyers.slice(flyBlockers).reduce((s, a) => s + num(a.power), 0);
+    const remGroundBlockers = Math.max(0, blockers.length - Math.min(flyBlockers, flyers.length));
+    const unblockedGroundDmg = ground.slice(remGroundBlockers).reduce((s, a) => s + num(a.power), 0);
+    // Add trample spillover from blocked trample creatures
+    const trampleBonus = ground.slice(0, remGroundBlockers).reduce((s, a) => {
+      if (!/trample/i.test(a.keywords || "")) return s;
+      return s + Math.max(0, num(a.power) - 3);
+    }, 0);
+
+    if (unblockedFlyDmg + unblockedGroundDmg + trampleBonus >= def.life) {
+      lethalTargets.add(tid);
+    }
+
+    const myTotalPow = pos.reduce((s, a) => s + num(a.power), 0);
+    const defTotalPow = blockers.reduce((s, b) => s + Math.max(0, num(b.power)), 0);
+    if (pos.length >= blockers.length + 2 && myTotalPow > defTotalPow) {
+      swarmTargets.add(tid);
+    }
+  }
+
+  const oppCrackback = opps.reduce((max, o) => {
+    const pow = creatures(o).filter((c) => !c.tapped).reduce((s, c) => s + Math.max(0, num(c.power)), 0);
+    return Math.max(max, pow);
+  }, 0);
+  const keepHome = myLife <= Math.max(8, oppCrackback);
+
+  for (const a of allAttackers) {
     if (a.must_attack) { out.push({ attacker: a.id, defender: a.can_attack[0] }); continue; }
     const pw = num(a.power), tg = num(a.toughness);
     if (pw <= 0) continue;
-    // attack the player with the lowest life it can reach
-    const players = a.can_attack.filter((t) => /^p\d+$/.test(t)).sort((x, y) => (defsLife.get(x) ?? 99) - (defsLife.get(y) ?? 99));
-    const target = players[0] || a.can_attack[0];
+    const target = primaryTarget(a);
     if (!target) continue;
+
+    // Alpha-strike lethal always swings everything!
+    if (lethalTargets.has(target)) {
+      out.push({ attacker: a.id, defender: target });
+      continue;
+    }
+
     const def = state?.players.find((x) => x.id === target);
     const blockers = creatures(def).filter((c) => !c.tapped);
-    const killers = blockers.filter((b) => num(b.power) >= tg);
-    const totalPower = (p.attackers || []).reduce((s, x) => s + Math.max(0, num(x.power)), 0);
-    const lethal = def && totalPower >= def.life + blockers.reduce((s, b) => s + 0 * num(b.toughness), 0) && blockers.length === 0;
-    const safe = killers.length === 0 || /flying/.test(a.keywords || "") && !blockers.some((b) => /flying|reach/.test(b.keywords || ""));
-    const keepHome = myLife <= 6 && opponents(state).some((o) => creatures(o).reduce((s, c) => s + num(c.power), 0) >= myLife);
-    if (lethal || (safe && !keepHome)) out.push({ attacker: a.id, defender: target });
+    const kw = String(a.keywords || "").toLowerCase();
+    const isFlying = /flying/.test(kw);
+    const isIndestructible = /indestructible/.test(kw);
+    const isFirstStrike = /first strike|double strike/.test(kw);
+    const isDeathtouch = /deathtouch/.test(kw);
+    const isMenace = /menace/.test(kw);
+    const isVigilance = /vigilance/.test(kw);
+    const isTrample = /trample/.test(kw);
+
+    const relevantBlockers = isFlying ? blockers.filter((b) => /flying|reach/i.test(b.keywords || "")) : blockers;
+    const canBeBlocked = isMenace ? relevantBlockers.length >= 2 : relevantBlockers.length >= 1;
+    const killers = relevantBlockers.filter((b) => {
+      if (isIndestructible) return false;
+      if (isFirstStrike && !/first strike|double strike/i.test(b.keywords || "") && pw >= num(b.toughness)) return false;
+      return num(b.power) >= tg || /deathtouch/i.test(b.keywords || "");
+    });
+
+    const safe = !canBeBlocked || killers.length === 0 || isDeathtouch;
+    const favorablePressure =
+      swarmTargets.has(target) &&
+      (pw >= 2 || isTrample) &&
+      (relevantBlockers.length <= 1 || pw >= Math.max(2, ...relevantBlockers.map((b) => num(b.toughness))));
+
+    // Vigilance creatures can attack safely even when low on life because they still block!
+    const allowedByLife = !keepHome || isVigilance;
+    if (allowedByLife && (safe || favorablePressure)) {
+      out.push({ attacker: a.id, defender: target });
+    }
   }
   return out;
 }

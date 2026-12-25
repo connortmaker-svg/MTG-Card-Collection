@@ -235,6 +235,9 @@ export class Engine {
   }
 
   start(cfg) {
+    this.changed();
+    this.history = [];
+    this.pregame = null;
     this.cfg = cfg;
     this.players = cfg.names.length;
     const decks = cfg.decks.map((d, i) => ({ name: d.name || "deck " + i, cards: d.main, commanders: d.commanders?.length ? d.commanders : undefined }));
