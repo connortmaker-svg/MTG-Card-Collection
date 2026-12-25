@@ -30,6 +30,7 @@ import {
   GitBranch,
   Image as ImageIcon,
   Upload,
+  Palette,
 } from 'lucide-react';
 import { api } from '../../api';
 import type {
@@ -127,6 +128,7 @@ interface CardModalProps {
     mode: 'put_all' | 'fill_existing'
   ) => Promise<void>;
   onSwapPrintingInDeck?: (newCard: CardData) => void;
+  onOpenInProxyStudio?: (card: CardData) => void;
 }
 
 export const CardModal: React.FC<CardModalProps> = ({
@@ -147,6 +149,7 @@ export const CardModal: React.FC<CardModalProps> = ({
   onSetDeckPrintingQty,
   onApplyOwnedPrintingsToDeck,
   onSwapPrintingInDeck,
+  onOpenInProxyStudio,
 }) => {
   const [selectedCard, setSelectedCard] = useState<CardData | null>(card);
   const [tab, setTab] = useState<'details' | 'printings'>(initialTab);
@@ -825,6 +828,19 @@ export const CardModal: React.FC<CardModalProps> = ({
                       ? 'Replace Custom Artwork'
                       : 'Upload Custom Artwork'}
                   </button>
+                  {onOpenInProxyStudio && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onOpenInProxyStudio(selectedCard);
+                        onClose();
+                      }}
+                      className="w-full py-1.5 px-2.5 rounded-[2px] bg-[#3b250e] hover:bg-[#523415] text-[#f6e3b3] border border-[#c9a24a] text-[11px] font-arena font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Palette className="w-3.5 h-3.5 text-[#f3dc8f]" />
+                      Edit Art &amp; Frame in Proxy Studio
+                    </button>
+                  )}
                   <input
                     ref={replaceArtInputRef}
                     type="file"
@@ -838,21 +854,36 @@ export const CardModal: React.FC<CardModalProps> = ({
                   />
                 </div>
               ) : (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setPendingAddCost({
-                      card: selectedCard,
-                      deltaNonFoil: 1,
-                      deltaFoil: 0,
-                      initialProxyMode: true,
-                    })
-                  }
-                  className="w-full py-1.5 px-2.5 rounded-[2px] bg-[#efe3ff] hover:bg-[#e1caff] text-[#3b1560] border border-[#8a52c4] text-[11px] font-arena font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Sparkles className="w-3.5 h-3.5 text-[#5a2d82]" />
-                  Add as Proxy / Custom Artwork
-                </button>
+                <div className="space-y-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPendingAddCost({
+                        card: selectedCard,
+                        deltaNonFoil: 1,
+                        deltaFoil: 0,
+                        initialProxyMode: true,
+                      })
+                    }
+                    className="w-full py-1.5 px-2.5 rounded-[2px] bg-[#efe3ff] hover:bg-[#e1caff] text-[#3b1560] border border-[#8a52c4] text-[11px] font-arena font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-[#5a2d82]" />
+                    Add as Proxy / Custom Artwork
+                  </button>
+                  {onOpenInProxyStudio && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onOpenInProxyStudio(selectedCard);
+                        onClose();
+                      }}
+                      className="w-full py-1.5 px-2.5 rounded-[2px] bg-[#f7edd2] hover:bg-[#ecdcb2] text-[#3f2509] border border-[#b5965e] text-[11px] font-arena font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Palette className="w-3.5 h-3.5 text-[#8a5d10]" />
+                      Design Custom Proxy in Proxy Studio
+                    </button>
+                  )}
+                </div>
               )}
 
               {/* What I Actually Paid vs Market Price (strictly per-card / per-copy for THIS printing) */}

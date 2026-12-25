@@ -16,11 +16,14 @@ import type {
 import { TopNav } from './components/common/TopNav';
 import { HomeView } from './views/HomeView';
 import {
+  buildProxyCardData,
   getDeckKind,
   getExactOwnedCount,
   getOwnershipSummary,
   getPrimaryCardType,
+  isProxyCard,
 } from './utils/mtg';
+import type { ProxySavePayload } from './views/ProxyStudioView';
 
 // Code-split heavy views and modals (keeps tesseract.js & modals out of the initial startup bundle)
 const CollectionView = lazy(() =>
@@ -31,6 +34,9 @@ const DecksView = lazy(() =>
 );
 const DeckbuildingView = lazy(() =>
   import('./views/DeckbuildingView').then((m) => ({ default: m.DeckbuildingView }))
+);
+const ProxyStudioView = lazy(() =>
+  import('./views/ProxyStudioView').then((m) => ({ default: m.ProxyStudioView }))
 );
 const ArenaView = lazy(() =>
   import('./views/ArenaView').then((m) => ({ default: m.ArenaView }))
@@ -143,6 +149,7 @@ export function App() {
     totalPaidUsd?: number | null;
   } | null>(null);
   const [arenaInitialDeck, setArenaInitialDeck] = useState<CommanderDeck | null>(null);
+  const [proxyStudioInitialCard, setProxyStudioInitialCard] = useState<CardData | null>(null);
   const [cardMeta, setCardMeta] = useState<Record<string, ArchidektCardMeta>>({});
 
   // Global Card Inspector / Printings Modal State
@@ -1116,6 +1123,136 @@ export function App() {
     }
   };
 
+  // Distinct proxy count across Collection & Decks (shown on Proxies nav tab)
+  const proxiesCount = useMemo(() => {
+    const ids = new Set<string>();
+    for (const entry of Object.values(vault.collection)) {
+      if (isProxyCard(entry.card) && (entry.quantity || 0) + (entry.foilQuantity || 0) > 0) {
+        ids.add(entry.card.id);
+      }
+    }
+    for (const deck of vault.decks) {
+      for (const entry of deck.cards) {
+        if (isProxyCard(entry.card) && entry.quantity > 0) {
+          ids.add(entry.card.id);
+        }
+      }
+    }
+    return ids.size;
+  }, [vault.collection, vault.decks]);
+
+  // Save rendered Proxy Studio artwork to Vault (updates existing proxy everywhere OR creates a new custom proxy)
+  const handleSaveProxyToVault = async (payload: ProxySavePayload): Promise<CardData> => {
+    const uploaded = await api.uploadCustomArt(payload.renderedDataUrl);
+    const artUrl = uploaded.url;
+
+    let proxyCard: CardData;
+    if (payload.baseCard) {
+      proxyCard = buildProxyCardData(payload.baseCard, {
+        proxyKind: 'custom-art',
+        customImageUrl: artUrl,
+        customArtName: payload.customArtName,
+        existingProxyId: payload.updateExistingProxyId || undefined,
+      });
+    } else {
+      const rand = Math.random().toString(36).slice(2, 8);
+      const customId = payload.updateExistingProxyId || `proxy:custom:blank:${Date.now().toString(36)}-${rand}`;
+      const mc = payload.config.manaCost || '';
+      const cols: string[] = [];
+      if (/W/i.test(mc)) cols.push('W');
+      if (/U/i.test(mc)) cols.push('U');
+      if (/B/i.test(mc)) cols.push('B');
+      if (/R/i.test(mc)) cols.push('R');
+      if (/G/i.test(mc)) cols.push('G');
+      proxyCard = {
+        id: customId,
+        oracleId: customId,
+        name: payload.config.name.trim() || payload.config.nickname.trim() || 'Custom Proxy',
+        manaCost: mc,
+        cmc: 0,
+        typeLine: payload.config.typeLine.trim() || 'Creature',
+        oracleText: payload.config.oracleText || '',
+        flavorText: payload.config.flavorText || undefined,
+        colors: cols,
+        colorIdentity: cols,
+        rarity: payload.config.rarity || 'rare',
+        setCode: (payload.config.setCode || 'PRX').toUpperCase(),
+        setName: 'Custom Proxy Studio',
+        collectorNumber: payload.config.collectorNumber || '001',
+        releasedAt: new Date().toISOString().slice(0, 10),
+        artist: payload.customArtName || 'Custom Artwork',
+        layout: 'normal',
+        power: payload.config.power || undefined,
+        toughness: payload.config.toughness || undefined,
+        loyalty: payload.config.loyalty || undefined,
+        imageNormal: artUrl,
+        imageLarge: artUrl,
+        imageSmall: artUrl,
+        artCrop: artUrl,
+        priceUsd: null,
+        priceUsdFoil: null,
+        finishes: ['nonfoil'],
+        commanderLegal: 'legal',
+        isProxy: true,
+        proxyKind: 'custom-art',
+        customArtName: payload.customArtName || 'Custom Proxy Art',
+      };
+    }
+
+    if (payload.updateExistingProxyId) {
+      const targetId = payload.updateExistingProxyId;
+      const existingEntry = vault.collection[targetId];
+      if (existingEntry) {
+        await handleUpdateCollection(
+          proxyCard,
+          existingEntry.quantity,
+          existingEntry.foilQuantity,
+          { copyPrices: existingEntry.copyPrices }
+        );
+      }
+      // Propagate the new digital artwork to every deck containing this proxy card
+      const affectedDecks = vault.decks.filter((d) =>
+        d.cards.some((e) => e.card.id === targetId)
+      );
+      for (const d of affectedDecks) {
+        const nextCards = d.cards.map((e) =>
+          e.card.id === targetId ? { ...e, card: proxyCard } : e
+        );
+        const upd = await api.updateDeck(d.id, { cards: nextCards });
+        setVault((prev) => ({
+          ...prev,
+          decks: upd.decks || replaceSingleDeck(prev.decks, upd.deck),
+        }));
+      }
+      flashToast(`Updated digital proxy art for "${proxyCard.name}"!`);
+      return proxyCard;
+    }
+
+    // Saving a new custom-art proxy printing into Collection
+    const qty = Math.max(1, payload.addQuantity || 1);
+    await handleUpdateCollection(proxyCard, qty, 0);
+
+    // Optionally swap into the deck the user picked the card from
+    if (payload.swapIntoDeck) {
+      const targetDeck = vault.decks.find((d) => d.id === payload.swapIntoDeck?.deckId);
+      if (targetDeck) {
+        const nextCards = targetDeck.cards.map((e) =>
+          e.card.id === payload.swapIntoDeck?.replaceCardId
+            ? { ...e, card: proxyCard, isFoil: false }
+            : e
+        );
+        const deckRes = await api.updateDeck(targetDeck.id, { cards: nextCards });
+        setVault((prev) => ({
+          ...prev,
+          decks: deckRes.decks || replaceSingleDeck(prev.decks, deckRes.deck),
+        }));
+      }
+    }
+
+    flashToast(`Saved custom-art proxy "${proxyCard.name}" to your Collection!`);
+    return proxyCard;
+  };
+
   return (
     <div className="min-h-screen flex flex-col">
       <TopNav
@@ -1126,6 +1263,7 @@ export function App() {
         }}
         collectionCount={totalOwnedCount}
         decksCount={vault.decks.length}
+        proxiesCount={proxiesCount}
         wantListCount={vault.wantList.length}
       />
 
@@ -1271,6 +1409,14 @@ export function App() {
                 onSavePreconDeconstructDeck={handleSavePreconDeconstructDeck}
                 onFinalizedPreconVault={handleFinalizedPreconVault}
               />
+            ) : activeTab === 'proxies' ? (
+              <ProxyStudioView
+                collection={vault.collection}
+                decks={vault.decks}
+                initialCard={proxyStudioInitialCard}
+                onClearInitialCard={() => setProxyStudioInitialCard(null)}
+                onSaveProxyToVault={handleSaveProxyToVault}
+              />
             ) : activeTab === 'arena' ? (
               <ArenaView
                 decks={vault.decks}
@@ -1337,6 +1483,10 @@ export function App() {
             onSetDeckPrintingQty={handleSetDeckPrintingQty}
             onApplyOwnedPrintingsToDeck={handleApplyOwnedPrintingsToDeck}
             onSwapPrintingInDeck={inspected.onSwapPrinting}
+            onOpenInProxyStudio={(targetCard) => {
+              setProxyStudioInitialCard(targetCard);
+              setActiveTab('proxies');
+            }}
           />
         )}
 

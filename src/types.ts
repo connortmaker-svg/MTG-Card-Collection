@@ -283,7 +283,15 @@ export interface VaultData {
   wantList: WantListItem[];
 }
 
-export type ActiveTab = 'home' | 'collection' | 'decks' | 'deckbuilding' | 'arena' | 'explorer' | 'wantlist';
+export type ActiveTab =
+  | 'home'
+  | 'collection'
+  | 'decks'
+  | 'deckbuilding'
+  | 'proxies'
+  | 'arena'
+  | 'explorer'
+  | 'wantlist';
 
 export interface ArchidektCardMeta {
   salt: number;
