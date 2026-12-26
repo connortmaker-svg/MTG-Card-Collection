@@ -4347,6 +4347,7 @@ app.post('/api/arena/gauntlet/start', async (req, res) => {
     const cards = Array.isArray(body.cards) ? body.cards : [];
     const gamesPerArchetype = Number(body.gamesPerArchetype) || 5;
     const archetypeIds = Array.isArray(body.archetypeIds) ? body.archetypeIds : null;
+    const engineMode = body.engineMode === 'wasm' ? 'wasm' : 'fast';
 
     if (cards.length < 15) {
       return res.status(400).json({ error: 'Deck needs at least 15 cards to simulate in the Gauntlet.' });
@@ -4357,6 +4358,7 @@ app.post('/api/arena/gauntlet/start', async (req, res) => {
       cards,
       gamesPerArchetype,
       archetypeIds,
+      engineMode,
     });
     return res.json(started);
   } catch (err) {

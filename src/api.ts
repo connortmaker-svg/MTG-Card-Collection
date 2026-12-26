@@ -414,6 +414,7 @@ export const api = {
     apiJson<{
       ok: boolean;
       ready: boolean;
+      wasmReady?: boolean;
       workerCount: number;
       categories: import('./types').GauntletCategoryInfo[];
       archetypes: import('./types').GauntletArchetypeInfo[];
@@ -430,10 +431,12 @@ export const api = {
     }[];
     gamesPerArchetype?: number;
     archetypeIds?: string[];
+    engineMode?: 'fast' | 'wasm';
   }) =>
     apiJson<{
       ok: boolean;
       jobId: string;
+      engineMode?: 'fast' | 'wasm';
       totalGames: number;
       workerCount: number;
       status: import('./types').GauntletJobStatus;

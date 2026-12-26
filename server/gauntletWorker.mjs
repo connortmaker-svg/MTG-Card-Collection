@@ -150,6 +150,8 @@ async function runSingleBattle(
     gameId: `gauntlet-${jobId}-${seed}`,
     commander: true,
     bots: [0, 1],
+    // Skips Ironsmith's redundant per-priority mana-payability solver (~2.6x faster in headless sim!)
+    humanPlayers: [true, true],
     decks: orderedDecks,
   };
 

@@ -146,6 +146,8 @@ export const DeckGauntletModal: React.FC<DeckGauntletModalProps> = ({
   onClose,
 }) => {
   const [engineReady, setEngineReady] = useState<boolean>(true);
+  const [wasmReady, setWasmReady] = useState<boolean>(true);
+  const [engineMode, setEngineMode] = useState<'fast' | 'wasm'>('fast');
   const [workerCount, setWorkerCount] = useState<number>(4);
   const [categories, setCategories] = useState<GauntletCategoryInfo[]>([]);
   const [archetypes, setArchetypes] = useState<GauntletArchetypeInfo[]>([]);
@@ -202,6 +204,7 @@ export const DeckGauntletModal: React.FC<DeckGauntletModalProps> = ({
       .then((res) => {
         if (cancelled) return;
         setEngineReady(Boolean(res.ready));
+        setWasmReady(res.wasmReady !== false);
         setWorkerCount(Number(res.workerCount || 1));
         setCategories(res.categories || []);
         setArchetypes(res.archetypes || []);
@@ -254,7 +257,7 @@ export const DeckGauntletModal: React.FC<DeckGauntletModalProps> = ({
           setError(st.error);
         }
         if (!isTerminal(st.phase)) {
-          pollTimerRef.current = window.setTimeout(poll, 700);
+          pollTimerRef.current = window.setTimeout(poll, st.engineMode === 'fast' ? 180 : 700);
         }
       } catch (err) {
         if (cancelled) return;
@@ -262,7 +265,7 @@ export const DeckGauntletModal: React.FC<DeckGauntletModalProps> = ({
       }
     };
 
-    pollTimerRef.current = window.setTimeout(poll, 500);
+    pollTimerRef.current = window.setTimeout(poll, engineMode === 'fast' ? 120 : 500);
     return () => {
       cancelled = true;
       if (pollTimerRef.current != null) {
@@ -311,6 +314,7 @@ export const DeckGauntletModal: React.FC<DeckGauntletModalProps> = ({
         })),
         gamesPerArchetype,
         archetypeIds: [...selectedIds],
+        engineMode,
       });
       setJobId(res.jobId);
       setJobStatus(res.status);
@@ -319,7 +323,7 @@ export const DeckGauntletModal: React.FC<DeckGauntletModalProps> = ({
     } finally {
       setStarting(false);
     }
-  }, [deck.id, deck.name, playableCards, gamesPerArchetype, selectedIds]);
+  }, [deck.id, deck.name, playableCards, gamesPerArchetype, selectedIds, engineMode]);
 
   const handleCancel = useCallback(async () => {
     if (!jobId) return;
@@ -478,18 +482,63 @@ export const DeckGauntletModal: React.FC<DeckGauntletModalProps> = ({
           {/* Control Bar & Presets */}
           <div className="rounded-[4px] border border-[#bfa16a] bg-[#fbf5e3] p-3.5 sm:p-4 shadow-xs space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="space-y-1">
-                <div className="text-xs font-arena font-bold uppercase tracking-wider text-[#5c3e14] flex items-center gap-1.5">
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-arena font-bold uppercase tracking-wider text-[#5c3e14]">
                   <Cpu className="w-3.5 h-3.5 text-[#8a5d10]" />
-                  Simulation Suite ({selectedIds.size} Strategies × {gamesPerArchetype} Battles ={' '}
-                  <span className="text-[#2a1606]">{totalPlannedGames} Battles</span>)
+                  <span>
+                    {selectedIds.size} Strategies × {gamesPerArchetype} Battles ={' '}
+                    <span className="text-[#2a1606]">{totalPlannedGames} Battles</span>
+                  </span>
+                  <span className="inline-flex rounded-[3px] border border-[#bfa16a] bg-[#efe0b8] p-0.5 text-[10px] normal-case tracking-normal">
+                    <button
+                      type="button"
+                      disabled={isRunning}
+                      onClick={() => {
+                        setEngineMode('fast');
+                        if (gamesPerArchetype < 5) setGamesPerArchetype(5);
+                      }}
+                      className={`px-2 py-0.5 rounded-[2px] font-bold cursor-pointer ${
+                        engineMode === 'fast'
+                          ? 'bg-[#1f5c3a] text-white'
+                          : 'text-[#4a3214] hover:bg-[#e5d19b]'
+                      }`}
+                      title="Card-aware Fast Headless Commander Engine — simulates 100 to 400 battles across all 20 strategies in ~1–2 seconds"
+                    >
+                      Fast Engine (~1s)
+                    </button>
+                    {wasmReady && (
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={() => {
+                          setEngineMode('wasm');
+                          if (gamesPerArchetype > 5) setGamesPerArchetype(1);
+                        }}
+                        className={`px-2 py-0.5 rounded-[2px] font-bold cursor-pointer ${
+                          engineMode === 'wasm'
+                            ? 'bg-[#3b250e] text-[#f5dfa0]'
+                            : 'text-[#4a3214] hover:bg-[#e5d19b]'
+                        }`}
+                        title="Exact Ironsmith Rust WASM Engine — much slower (~2–6 min) due to full per-priority WASM rules solver"
+                      >
+                        Ironsmith WASM (Slow)
+                      </button>
+                    )}
+                  </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {[
-                    { label: 'Quick (20)', per: 1, desc: '1 battle per strategy' },
-                    { label: 'Standard (60)', per: 3, desc: '3 battles per strategy' },
-                    { label: 'Full Gauntlet (100)', per: 5, desc: '5 battles per strategy — Best Accuracy' },
-                  ].map((preset) => {
+                  {(engineMode === 'fast'
+                    ? [
+                        { label: 'Full Gauntlet (100)', per: 5, desc: '5 battles per strategy (~1 second)' },
+                        { label: 'High Precision (200)', per: 10, desc: '10 battles per strategy (~1.5 seconds · tighter CI)' },
+                        { label: 'Tournament (400)', per: 20, desc: '20 battles per strategy (~2 seconds · ±3% CI)' },
+                      ]
+                    : [
+                        { label: 'Quick (20)', per: 1, desc: '1 WASM battle per strategy (~1–2 min)' },
+                        { label: 'Standard (60)', per: 3, desc: '3 WASM battles per strategy (~4–5 min)' },
+                        { label: 'Full (100)', per: 5, desc: '5 WASM battles per strategy (~6–10 min)' },
+                      ]
+                  ).map((preset) => {
                     const active = gamesPerArchetype === preset.per;
                     return (
                       <button

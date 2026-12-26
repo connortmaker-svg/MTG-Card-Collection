@@ -197,6 +197,7 @@ export interface GauntletCategoryResult {
 }
 
 export interface GauntletSummary {
+  engineMode?: 'fast' | 'wasm';
   deckName: string;
   commanderName: string;
   gamesPerArchetype: number;
@@ -251,6 +252,7 @@ export interface GauntletSummary {
 export interface GauntletJobStatus {
   ok: boolean;
   jobId: string;
+  engineMode?: 'fast' | 'wasm';
   phase: 'queued' | 'compiling' | 'simulating' | 'done' | 'cancelled' | 'error';
   workerCount: number;
   compileDone: number;

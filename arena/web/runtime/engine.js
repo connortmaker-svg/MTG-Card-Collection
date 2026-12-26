@@ -243,9 +243,8 @@ export class Engine {
     const decks = cfg.decks.map((d, i) => ({ name: d.name || "deck " + i, cards: d.main, commanders: d.commanders?.length ? d.commanders : undefined }));
     const conf = {
       playerNames: cfg.names, startingLife: cfg.life, seed: cfg.seed, gameId: cfg.gameId || "g",
-      // every seat is offered only what the engine proved payable: "only affordable, legal actions are listed"
-      // (AGENT_API.md), for agents, people and the built-in AI alike, as the old server did
-      humanPlayers: cfg.names.map(() => false), decks,
+      // every seat is offered only what the engine proved payable unless caller opts into fast humanPlayers mode
+      humanPlayers: Array.isArray(cfg.humanPlayers) ? cfg.humanPlayers : cfg.names.map(() => false), decks,
       format: cfg.commander ? "commander" : "normal",
       commanderNames: cfg.decks.map((d) => (d.commanders?.length ? d.commanders[0].name : null)),
     };

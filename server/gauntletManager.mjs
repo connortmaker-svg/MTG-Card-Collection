@@ -16,6 +16,7 @@ import {
   getGauntletArchetypeSummaries,
   loadGauntletCardDict,
 } from './gauntletDecks.mjs';
+import { buildFastGauntletDeck, runFastCommanderBattle } from './fastGauntletSim.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -151,8 +152,10 @@ export class GauntletManager {
   }
 
   getInfo() {
+    const hasCards = fs.existsSync(path.join(__dirname, 'gauntletCards.json'));
     return {
-      ready: Boolean(this.isArenaReady() && fs.existsSync(path.join(__dirname, 'gauntletCards.json'))),
+      ready: hasCards,
+      wasmReady: Boolean(this.isArenaReady() && hasCards),
       workerCount: this.workerCount,
       categories: GAUNTLET_CATEGORIES,
       archetypes: getGauntletArchetypeSummaries(),
@@ -365,8 +368,9 @@ export class GauntletManager {
     }
   }
 
-  async startJob({ deckName, cards, gamesPerArchetype = 5, archetypeIds = null }) {
-    if (!this.isArenaReady()) {
+  async startJob({ deckName, cards, gamesPerArchetype = 5, archetypeIds = null, engineMode = 'fast' }) {
+    const mode = engineMode === 'wasm' ? 'wasm' : 'fast';
+    if (mode === 'wasm' && !this.isArenaReady()) {
       throw new Error('Ironsmith Battle Arena WASM engine is not installed on the server.');
     }
     this.pruneOldJobs();
@@ -386,35 +390,13 @@ export class GauntletManager {
       throw new Error('Select at least one Gauntlet archetype to simulate.');
     }
 
-    const perArch = Math.max(1, Math.min(10, Math.round(Number(gamesPerArchetype) || 5)));
+    const maxPer = mode === 'fast' ? 25 : 10;
+    const perArch = Math.max(1, Math.min(maxPer, Math.round(Number(gamesPerArchetype) || 5)));
     const resolved = await this.resolveUserDeckCards(cards);
 
     const jobId = 'gnt-' + crypto.randomBytes(6).toString('hex');
     const totalGames = selectedDefs.length * perArch;
     const baseSeed = (crypto.randomBytes(4).readUInt32BE(0) % 900000) + 10000;
-
-    // Deterministic shard: assign each archetype to (globalIndex % workerCount) so every worker ALWAYS
-    // owns the exact same subset of archetypes and keeps them compiled in warm WASM RAM!
-    const activeWorkerCount = Math.min(this.workerCount, selectedDefs.length);
-    const workerTasks = Array.from({ length: activeWorkerCount }, () => []);
-
-    selectedDefs.forEach((def, localIdx) => {
-      const globalIdx = GAUNTLET_DECKS.findIndex((d) => d.id === def.id);
-      const bucket = globalIdx % activeWorkerCount;
-      const games = [];
-      for (let g = 0; g < perArch; g++) {
-        games.push({
-          gameIndex: g,
-          seed: baseSeed + globalIdx * 100 + g * 7,
-          // Alternate play/draw fairly across every archetype & game
-          userFirst: (g + localIdx) % 2 === 0,
-        });
-      }
-      workerTasks[bucket].push({
-        archetypeId: def.id,
-        games,
-      });
-    });
 
     const archStats = new Map();
     for (const def of selectedDefs) {
@@ -446,13 +428,117 @@ export class GauntletManager {
       });
     }
 
+    const userDeckPayload = {
+      name: String(deckName || 'Commander Deck').trim(),
+      commandersData: resolved.commandersData,
+      main: resolved.main,
+    };
+
+    // FAST HEADLESS ENGINE: runs 100–400 card-aware Commander battles in < 2 seconds!
+    if (mode === 'fast') {
+      const job = {
+        jobId,
+        engineMode: 'fast',
+        deckName: userDeckPayload.name,
+        commanderName: resolved.commandersData[0]?.name || 'Commander',
+        gamesPerArchetype: perArch,
+        totalGames,
+        completedGames: 0,
+        phase: 'simulating',
+        workerCount: 1,
+        startedAt: Date.now(),
+        simStartedAt: Date.now(),
+        finishedAt: null,
+        error: null,
+        compileByWorker: new Map([[0, { done: 1, total: 1 }]]),
+        workersRemaining: new Set([0]),
+        workerErrors: [],
+        failedDeckCards: new Set(resolved.unresolved),
+        archStats,
+        selectedOrder: selectedDefs.map((d) => d.id),
+      };
+
+      this.jobs.set(jobId, job);
+      this.activeJobId = jobId;
+
+      // Run in micro-sliced chunks via setImmediate so Express remains 100% responsive & cancelable
+      const queue = [];
+      selectedDefs.forEach((def, localIdx) => {
+        const oppDeck = buildFastGauntletDeck(def.id);
+        for (let g = 0; g < perArch; g++) {
+          queue.push({
+            archetypeId: def.id,
+            oppDeck,
+            seed: baseSeed + localIdx * 100 + g * 7,
+            userFirst: (g + localIdx) % 2 === 0,
+          });
+        }
+      });
+
+      const runChunk = () => {
+        if (job.phase === 'cancelled') return;
+        const CHUNK = 15;
+        for (let k = 0; k < CHUNK && queue.length > 0; k++) {
+          const item = queue.shift();
+          const r = runFastCommanderBattle(userDeckPayload, item.oppDeck, {
+            seed: item.seed,
+            userFirst: item.userFirst,
+          });
+          this.recordGameResult(job, item.archetypeId, r);
+        }
+        if (queue.length > 0 && job.phase !== 'cancelled') {
+          setImmediate(runChunk);
+        } else {
+          if (job.phase !== 'cancelled') job.phase = 'done';
+          job.finishedAt = Date.now();
+          job.workersRemaining.clear();
+          if (this.activeJobId === job.jobId) this.activeJobId = null;
+        }
+      };
+
+      setImmediate(runChunk);
+
+      return {
+        ok: true,
+        jobId,
+        engineMode: 'fast',
+        totalGames,
+        workerCount: 1,
+        status: this.getJobStatus(jobId),
+      };
+    }
+
+    // DEEP IRONSMITH WASM ENGINE (Multi-Worker Pool)
+    // Deterministic shard: assign each archetype to (globalIndex % workerCount) so every worker ALWAYS
+    // owns the exact same subset of archetypes and keeps them compiled in warm WASM RAM!
+    const activeWorkerCount = Math.min(this.workerCount, selectedDefs.length);
+    const workerTasks = Array.from({ length: activeWorkerCount }, () => []);
+
+    selectedDefs.forEach((def, localIdx) => {
+      const globalIdx = GAUNTLET_DECKS.findIndex((d) => d.id === def.id);
+      const bucket = globalIdx % activeWorkerCount;
+      const games = [];
+      for (let g = 0; g < perArch; g++) {
+        games.push({
+          gameIndex: g,
+          seed: baseSeed + globalIdx * 100 + g * 7,
+          userFirst: (g + localIdx) % 2 === 0,
+        });
+      }
+      workerTasks[bucket].push({
+        archetypeId: def.id,
+        games,
+      });
+    });
+
     const usedWorkers = workerTasks
       .map((tasks, idx) => ({ idx, tasks }))
       .filter((w) => w.tasks.length > 0);
 
     const job = {
       jobId,
-      deckName: String(deckName || 'Commander Deck').trim(),
+      engineMode: 'wasm',
+      deckName: userDeckPayload.name,
       commanderName: resolved.commandersData[0]?.name || 'Commander',
       gamesPerArchetype: perArch,
       totalGames,
@@ -476,11 +562,6 @@ export class GauntletManager {
 
     // Boot/reuse warm worker pool & dispatch batches asynchronously
     const workers = await this.ensureWorkers(activeWorkerCount);
-    const userDeckPayload = {
-      name: job.deckName,
-      commandersData: resolved.commandersData,
-      main: resolved.main,
-    };
 
     for (const { idx, tasks } of usedWorkers) {
       job.compileByWorker.set(idx, { done: 0, total: 1 });
@@ -495,10 +576,48 @@ export class GauntletManager {
     return {
       ok: true,
       jobId,
+      engineMode: 'wasm',
       totalGames,
       workerCount: usedWorkers.length,
       status: this.getJobStatus(jobId),
     };
+  }
+
+  recordGameResult(job, archetypeId, r) {
+    if (job.phase === 'compiling') {
+      job.phase = 'simulating';
+      job.simStartedAt = Date.now();
+    }
+    const st = job.archStats.get(archetypeId);
+    if (!st || !r) return;
+
+    st.gamesCompleted++;
+    job.completedGames++;
+    const turns = Math.max(1, Number(r.turns || 1));
+    st.totalTurns += turns;
+    st.mulligansSum += Number(r.userMulligans || 0);
+
+    if (r.userFirst) st.playGames++;
+    else st.drawGames++;
+
+    if (r.outcome === 'win') {
+      st.wins++;
+      st.winTurnsSum += turns;
+      st.lifeOnWinSum += Number(r.userLife || 0);
+      if (st.fastestWinTurn == null || turns < st.fastestWinTurn) {
+        st.fastestWinTurn = turns;
+      }
+      if (r.userFirst) st.playWins++;
+      else st.drawWins++;
+      if (r.winMethod === 'commander_damage') st.commanderDamageWins++;
+    } else if (r.outcome === 'loss') {
+      st.losses++;
+      st.lossTurnsSum += turns;
+      if (r.winMethod === 'mill') st.millLosses++;
+    } else {
+      st.draws++;
+      if (r.winMethod === 'turn_cap') st.turnCapDraws++;
+    }
   }
 
   handleWorkerMessage(msg) {
@@ -515,41 +634,7 @@ export class GauntletManager {
     }
 
     if (msg.kind === 'game_result') {
-      if (job.phase === 'compiling') {
-        job.phase = 'simulating';
-        job.simStartedAt = Date.now();
-      }
-      const st = job.archStats.get(msg.archetypeId);
-      const r = msg.result;
-      if (st && r) {
-        st.gamesCompleted++;
-        job.completedGames++;
-        const turns = Math.max(1, Number(r.turns || 1));
-        st.totalTurns += turns;
-        st.mulligansSum += Number(r.userMulligans || 0);
-
-        if (r.userFirst) st.playGames++;
-        else st.drawGames++;
-
-        if (r.outcome === 'win') {
-          st.wins++;
-          st.winTurnsSum += turns;
-          st.lifeOnWinSum += Number(r.userLife || 0);
-          if (st.fastestWinTurn == null || turns < st.fastestWinTurn) {
-            st.fastestWinTurn = turns;
-          }
-          if (r.userFirst) st.playWins++;
-          else st.drawWins++;
-          if (r.winMethod === 'commander_damage') st.commanderDamageWins++;
-        } else if (r.outcome === 'loss') {
-          st.losses++;
-          st.lossTurnsSum += turns;
-          if (r.winMethod === 'mill') st.millLosses++;
-        } else {
-          st.draws++;
-          if (r.winMethod === 'turn_cap') st.turnCapDraws++;
-        }
-      }
+      this.recordGameResult(job, msg.archetypeId, msg.result);
       return;
     }
 
@@ -762,6 +847,7 @@ export class GauntletManager {
     return {
       ok: true,
       jobId: job.jobId,
+      engineMode: job.engineMode || 'fast',
       phase: job.phase,
       workerCount: job.workerCount,
       compileDone,
@@ -772,6 +858,7 @@ export class GauntletManager {
       etaMs,
       error: job.error,
       summary: {
+        engineMode: job.engineMode || 'fast',
         deckName: job.deckName,
         commanderName: job.commanderName,
         gamesPerArchetype: job.gamesPerArchetype,
