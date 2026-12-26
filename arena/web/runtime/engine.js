@@ -137,7 +137,7 @@ export function shuffle(list, rand) {
  */
 // Pool of warm WasmGame instances that retain their compiled card registry across matches (0 ms re-registration!)
 const warmPool = [];
-const MAX_WARM_POOL = 2;
+const MAX_WARM_POOL = 4;
 
 export class Engine {
   constructor(mod, existingGame = null, registeredNames = null) {
@@ -202,7 +202,7 @@ export class Engine {
   }
 
   /** register(), a few unique uncompiled cards at a time, awaiting pause() between them. */
-  async registerInChunks(decks, pause, size = 10, onProgress = null) {
+  async registerInChunks(decks, pause, size = 20, onProgress = null) {
     const seen = new Set(), cards = [];
     for (const d of decks) {
       for (const c of [...d.commanders, ...d.main]) {

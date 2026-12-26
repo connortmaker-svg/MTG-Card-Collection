@@ -54,16 +54,17 @@ export class Arena {
   }
 
   /** Removes a game and recycles its warm WasmGame registry so future matches start instantly. */
-  discard(g) {
+  discard(g, immediate = false) {
     this.games.delete(g.id);
-    // (after the loop has let go of it)
-    setTimeout(() => {
+    const release = () => {
       try {
         if (g.engine?.recycle) g.engine.recycle();
         else g.engine?.free();
       } catch { /* freed */ }
       g.engine = null;
-    }, 300);
+    };
+    if (immediate) release();
+    else setTimeout(release, 120);
   }
 
   bridgeBase() { return `http://localhost:${BRIDGE_PORT}`; }
@@ -321,7 +322,8 @@ export class Arena {
     const over = old.isOver();
     const g = await this.gameLike(old, over);
     g.origin = "Rematch of " + old.id;
-    if (over) this.discard(old);
+    // Recycle finished engine synchronously BEFORE created(g) calls Engine.create() -> 0ms recompile on rematch!
+    if (over) this.discard(old, true);
     const m = await this.created(g);
     m.closed = over ? old.id : null;
     m.tokens_carried = over;
@@ -332,10 +334,11 @@ export class Arena {
     const at = int(b, "at");
     if (at == null) throw new ApiError(400, 'Give "at": the timeline moment (its "i") to branch from.');
     const bp = old.timeline.branchPoint(at);
-    if (!bp || !old.engine) throw new ApiError(400, "That moment can't be branched from (it is before the first turn). Pick another moment.");
+    const hist = old.engine?.history || old.finalHistory;
+    if (!bp || !hist) throw new ApiError(400, "That moment can't be branched from (it is before the first turn). Pick another moment.");
     const g = await this.gameLike(old, false);
     g.seed = old.seed;
-    g.branch = { history: old.engine.history.slice(0, bp.hist), first: old.firstSeat, round: bp.round };
+    g.branch = { history: hist.slice(0, bp.hist), first: old.firstSeat, round: bp.round };
     g.origin = `Branch of ${old.id} at round ${bp.round} (${bp.active}'s turn, ${String(bp.phase).replace("main1", "first main phase").replace("main2", "second main phase").replace(/_/g, " ")})`;
     const m = await this.created(g);
     m.stack_dropped = false;

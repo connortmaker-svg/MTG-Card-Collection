@@ -19,35 +19,40 @@ export class Timeline {
   constructor(session) { this.session = session; this.snaps = []; this.lastJson = null; this.lastBoard = null; this.next = 0; }
 
   /** Records the board if it changed. */
-  capture() {
+  capture(force = false, fastBoardSig = null) {
     const s = this.session;
     let state;
     try { state = s.stateFor(null); } catch { return; }
     if (!state) return;
     const json = JSON.stringify(state);
-    if (json === this.lastJson) return;
-    const { priority_player, ...board } = state;
-    void priority_player;
-    const boardJson = JSON.stringify(board);
+    if (!force && json === this.lastJson) return;
     this.lastJson = json;
+    const boardKey = fastBoardSig || (() => {
+      const { priority_player, ...board } = state;
+      void priority_player;
+      return JSON.stringify(board);
+    })();
     const last = this.snaps[this.snaps.length - 1];
-    if (boardJson === this.lastBoard && last) {
+    if (!force && boardKey === this.lastBoard && last) {
       // only priority moved on: keep the moment, but at the latest point (a branch starts from there)
-      last.hist = s.engine.history.length;
+      last.hist = s.engine ? s.engine.history.length : last.hist;
       last.data = json; last.gz = null;
       return;
     }
-    this.lastBoard = boardJson;
+    this.lastBoard = boardKey;
     const active = state.players.find((p) => p.id === state.active_player)?.name || null;
     if (this.snaps.length >= MAX_SNAPSHOTS) this.thin();
     const snap = {
       index: this.next++, time: Date.now(), turn: state.turn, round: state.round, phase: state.phase, active,
-      activitySeq: s.activitySeq, logSize: s.logSize(), hist: s.engine.history.length, stackBusy: state.stack.length > 0,
+      activitySeq: s.activitySeq, logSize: s.logSize(), hist: s.engine ? s.engine.history.length : (s.finalHistory?.length || 0), stackBusy: state.stack.length > 0,
       data: json, gz: null,
     };
     this.snaps.push(snap);
-    // the one before is final now: keep it compressed
-    if (last && last.data && !last.gz) { const l = last; gzip(l.data).then((z) => { if (l.data && typeof z !== "string") { l.gz = z; l.data = null; } }); }
+    // Defer gzip compression until snapshot count grows large (zero compression CPU during normal matches!)
+    if (this.snaps.length >= 250 && last && last.data && !last.gz) {
+      const l = last;
+      gzip(l.data).then((z) => { if (l.data && typeof z !== "string") { l.gz = z; l.data = null; } });
+    }
   }
 
   /** Drops every other snapshot from the older half, so a very long game keeps its shape within the cap. */

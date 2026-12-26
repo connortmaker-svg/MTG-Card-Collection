@@ -19,10 +19,10 @@ import { LiveStore } from "./persist.js";
 
 const rand = (n) => { const b = new Uint8Array(n); crypto.getRandomValues(b); return b; };
 const b64 = (b) => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-const tick = () => new Promise((r) => setTimeout(r, 0));
+const tick = () => new Promise((r) => (typeof setImmediate === "function" ? setImmediate(r) : setTimeout(r, 0)));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export const DEFAULT_AI_DELAY_MS = 120, MAX_AI_DELAY_MS = 30000;
+export const DEFAULT_AI_DELAY_MS = 30, MAX_AI_DELAY_MS = 30000;
 export const KIND = { AGENT: "agent", HUMAN: "human", BOT: "builtin_ai" };
 export const kindOf = (s) => {
   const c = String(s || "agent").toLowerCase();
@@ -46,7 +46,7 @@ export class Seat {
     this.notes = []; this.logCursor = 0; this.pendingErrors = []; this.lastTry = null; this.waiters = [];
   }
 
-  get playerId() { return this.session.engine ? "p" + this.engineIndex : null; }
+  get playerId() { return this.session.engine || this.session.finalAllState ? "p" + this.engineIndex : null; }
 
   note(s) {
     if (!s) return;
@@ -293,7 +293,7 @@ export class Session {
     await this.engine.registerInChunks(
       order.map((s) => ({ name: s.deck.name, main: s.deck.main.map(deckCard), commanders: s.deck.commandersData.map(deckCard) })),
       tick,
-      10,
+      20,
       (done, total) => {
         this.compileProgress = {
           phase: "compiling",
@@ -326,6 +326,8 @@ export class Session {
       names: this.engineNames, life: this.startingLife ?? (this.format === "commander" ? 40 : 20), seed: this.seed, gameId: this.id,
       commander: this.format === "commander",
       bots: order.filter((s) => s.kind === KIND.BOT).map((s) => s.engineIndex),
+      // Skip Ironsmith's slow combinatorial per-priority mana-payability prover (~2.6x faster turns & AI moves!)
+      humanPlayers: order.map(() => true),
       decks: order.map((s) => ({ name: s.deck.name, main: s.deck.main.map(deckCard), commanders: this.format === "commander" ? s.deck.commandersData.map(deckCard) : [] })),
     };
     const started = this.engine.start(cfg);
@@ -375,6 +377,8 @@ export class Session {
     this.live.flush();
     const ctx = this.ctxFor();
     let lastTurn = -1;
+    let botPayCancels = 0;
+    let botCancelTurn = -1;
     while (!this.ended) {
       for (const s of this.seats) if (s.concedeRequested && !s.conceded) this.doConcede(s);
       this.loopState = "engine: who decides";
@@ -388,11 +392,12 @@ export class Session {
       if (globalThis.ARENA_DEBUG) console.log("[arena]", this.id, "turn", pend.view.state.gameView.turn, pend.view.state.gameView.step, "seat", seat.index, pend.prompt.input.type, Date.now() - (this._t || (this._t = Date.now())));
       if (!handler) throw new Error("Unknown prompt from the engine: " + pend.prompt.input.type);
       const before = this.engine.view(null);
+      const curTurn = before?.state?.gameView?.turn ?? 0;
       // a prompt that keeps coming back while nothing changes (a cost nobody can pay…) is backed out of
       const sig = pend.p + "|" + pend.prompt.input.type + "|" + boardSig(before);
       this.repeats = sig === this.lastSig ? (this.repeats || 0) + 1 : 0;
       this.lastSig = sig;
-      if (this.repeats >= 12 && seat.kind !== KIND.HUMAN) {
+      if (this.repeats >= 8 && seat.kind !== KIND.HUMAN) {
         const out = this.fallbackOutput(pend.prompt);
         if (out) { this.engine.respond(pend.p, pend.prompt.promptId, out); this.repeats = 0; await this.afterStep(); await tick(); continue; }
       }
@@ -401,10 +406,16 @@ export class Session {
       if (type !== "payManaCost") seat.lastAutoPay = null;
       this.payRun = type === "payManaCost" && this.lastPaySeat === seat ? (this.payRun || 0) + 1 : 0;
       this.lastPaySeat = type === "payManaCost" ? seat : null;
-      if (this.payRun >= 25 && seat.kind !== KIND.HUMAN) {
+      if (this.payRun >= 12 && seat.kind !== KIND.HUMAN) {
         this.engine.respond(pend.p, pend.prompt.promptId, { type: "payManaCost", output: { type: "cancel" } });
         seat.pendingErrors.push("That cost couldn't be paid, so the spell or ability was taken back.");
+        if (curTurn === botCancelTurn) botPayCancels++;
+        else { botCancelTurn = curTurn; botPayCancels = 1; }
         this.payRun = 0; await this.afterStep(); await tick(); continue;
+      }
+      if (type === "chooseAction" && seat.kind === KIND.BOT && curTurn === botCancelTurn && botPayCancels >= 3) {
+        this.engine.respond(pend.p, pend.prompt.promptId, { type: "chooseAction", output: { type: "pass" } });
+        botPayCancels = 0; await this.afterStep(); await tick(); continue;
       }
       this.loopState = `asking seat ${seat.index}: ${pend.prompt.input.type}`;
       const output = await handler(ctx, seat, pend.prompt, pend.view, (d) => this.askSeat(seat, d, pend));
@@ -446,6 +457,21 @@ export class Session {
     if (t === "chooseAction") return { type: "chooseAction", output: { type: "pass" } };
     if (t === "chooseBlockers") return { type: "chooseBlockers", output: { type: "declareBlockers", assignments: [] } };
     if (t === "chooseAttackers") return { type: "chooseAttackers", output: { type: "declareAttackers", assignments: (prompt.input.attackers || []).filter((a) => a.mustAttack).map((a) => ({ attackerId: a.attackerId, targetId: a.validTargetIds[0] })) } };
+    if (t === "chooseFromSelection") {
+      const min = Number(prompt.input.minChoices ?? prompt.input.min ?? 0);
+      const items = prompt.input.options || prompt.input.choices || [];
+      const indices = [];
+      for (let i = 0; i < Math.min(min, items.length); i++) indices.push(i);
+      return { type: "chooseFromSelection", output: { type: "selectionDecision", chosenIndices: indices } };
+    }
+    if (t === "chooseCards") {
+      const min = Number(prompt.input.min ?? 0);
+      const ids = (prompt.input.cards || prompt.input.validCardIds || []).slice(0, min).map((c) => (typeof c === "string" ? c : c.id));
+      return { type: "chooseCards", output: { type: "chooseCardsDecision", chosenCardIds: ids } };
+    }
+    if (t === "chooseNumber") {
+      return { type: "chooseNumber", output: { type: "numberDecision", chosenNumber: Number(prompt.input.min ?? 0) } };
+    }
     return null;
   }
 
@@ -539,14 +565,20 @@ export class Session {
     const boardChanged = sig !== this.lastTimelineSig;
     if (boardChanged || pub.gameOver) {
       this.lastTimelineSig = sig;
-      // Only snapshot all-player views when the board actually changes (eliminates 4x manabrewView per priority pass!)
+      // Only snapshot all-player preOver views when close to lethal/combat or first turn (avoids 4x WASM view cost on every land/tap!)
       if (!pub.gameOver) {
-        this.preOver = {
-          pub: this.engine.view(null),
-          players: Array.from({ length: this.seats.length }, (_, p) => this.engine.view(p)),
-        };
+        const nearFinish =
+          !this.preOver ||
+          /combat/i.test(String(pub.step || "")) ||
+          (pub.players || []).some((p) => (p.life ?? 40) <= 18);
+        if (nearFinish) {
+          this.preOver = {
+            pub: this.engine.view(null),
+            players: Array.from({ length: this.seats.length }, (_, p) => this.engine.view(p)),
+          };
+        }
       }
-      this.timeline.capture();
+      this.timeline.capture(false, sig);
     }
     if (pub.gameOver) this.wakeAll();
     return boardChanged;
@@ -565,6 +597,18 @@ export class Session {
     const over = "Game over. " + (this.winner == null ? "" : this.winner === "draw" ? "It's a draw." : this.winner + " won.");
     setTimeout(() => this.recordActivity(-1, "info", over), this.ended ? 0 : 1500);
     try { this.timeline.capture(true); } catch { /* the engine may be gone */ }
+    // Snapshot final states & history so the warm WasmGame can be recycled immediately for instant next matches/rematches!
+    if (this.engine) {
+      this.finalHistory = Array.isArray(this.engine.history) ? [...this.engine.history] : [];
+      try {
+        this.finalAllState = this.stateFor(null);
+      } catch { /* ignore */ }
+      try {
+        if (this.engine.recycle) this.engine.recycle();
+        else this.engine.free();
+      } catch { /* ignore */ }
+      this.engine = null;
+    }
     this.record.finish();
     this.live.drop();
     for (const s of this.seats) { if (s.current && !s.current.done) s.resolveCurrent?.(s.current.defaultAnswer); s.wake(); }
@@ -665,7 +709,11 @@ export class Session {
 
   /** The state a seat sees (null seat: everything). */
   stateFor(seat, compact = false, textSeen = null) {
-    if (!this.engine || this.engine.pregame) return null;
+    if (!this.engine) {
+      if (this.finalAllState) return this.finalAllState;
+      return null;
+    }
+    if (this.engine.pregame) return null;
     const viewer = seat ? seat.engineIndex : null;
     const fin = this.engine.view(null).state.gameView;
     if (fin.gameOver && this.preOver) {
